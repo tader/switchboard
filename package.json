@@ -25,5 +25,6 @@
     "@types/ws": "^8.18.2",
     "typescript": "^5.9.0"
   },
-  "managedUpgradeProtocol": 1
+  "managedUpgradeProtocol": 1,
+  "license": "MIT"
 }

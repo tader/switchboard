@@ -1,0 +1,115 @@
+{
+  "mode": "after",
+  "base": "/switchboard/",
+  "browser": "158.0.8127.88",
+  "zoom": [
+    {
+      "route": "",
+      "width": 320,
+      "document": 320
+    },
+    {
+      "route": "plugins/",
+      "width": 320,
+      "document": 320
+    },
+    {
+      "route": "docs/",
+      "width": 320,
+      "document": 320
+    },
+    {
+      "route": "docs/getting-started/",
+      "width": 320,
+      "document": 320
+    },
+    {
+      "route": "docs/authoring/",
+      "width": 320,
+      "document": 320
+    },
+    {
+      "route": "docs/install/docker-compose/",
+      "width": 320,
+      "document": 320
+    },
+    {
+      "route": "docs/github/",
+      "width": 320,
+      "document": 320
+    },
+    {
+      "route": "docs/install/macos/",
+      "width": 320,
+      "document": 320
+    },
+    {
+      "route": "docs/mcp/",
+      "width": 320,
+      "document": 320
+    },
+    {
+      "route": "docs/install/source/",
+      "width": 320,
+      "document": 320
+    },
+    {
+      "route": "docs/install/windows/",
+      "width": 320,
+      "document": 320
+    },
+    {
+      "route": "license/",
+      "width": 320,
+      "document": 320
+    }
+  ],
+  "contents": [
+    {
+      "width": 320,
+      "visible": true,
+      "open": false
+    },
+    {
+      "width": 390,
+      "visible": true,
+      "open": false
+    },
+    {
+      "width": 768,
+      "visible": true,
+      "open": false
+    },
+    {
+      "width": 1024,
+      "visible": true,
+      "open": false
+    },
+    {
+      "width": 1440,
+      "visible": true,
+      "open": true
+    }
+  ],
+  "code": {
+    "buttonBefore": {
+      "x": 197.828125,
+      "y": 399.765625,
+      "width": 94.984375,
+      "height": 44
+    },
+    "buttonAfter": {
+      "x": 197.828125,
+      "y": 399.765625,
+      "width": 94.984375,
+      "height": 44
+    },
+    "colors": {
+      "outline": "rgb(199, 210, 254)",
+      "background": "rgba(0, 0, 0, 0)",
+      "pre": "rgb(24, 24, 27)"
+    },
+    "focused": true,
+    "focusContrast": 11.88
+  }
+}

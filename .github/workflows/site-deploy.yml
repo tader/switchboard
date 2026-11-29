@@ -1,0 +1,63 @@
+name: Publish reviewed public site
+on:
+  workflow_dispatch:
+    inputs:
+      reviewed_sha:
+        description: Full reviewed commit SHA on main
+        required: true
+      origin:
+        description: Approved public origin
+        required: true
+        default: https://tader.github.io
+      base_path:
+        description: Leading and trailing slash
+        required: true
+        default: /switchboard/
+permissions:
+  contents: read
+concurrency:
+  group: public-site-deploy
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main' && vars.SITE_PUBLICATION_APPROVED == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Check approved revision
+        env:
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+        run: |
+          [[ "$REVIEWED_SHA" =~ ^[a-f0-9]{40}$ ]]
+          git merge-base --is-ancestor "$REVIEWED_SHA" origin/main
+          git checkout --detach "$REVIEWED_SHA"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+      - run: npm ci && npm run build && npm run check
+        working-directory: site
+        env:
+          SITE_ORIGIN: ${{ inputs.origin }}
+          SITE_BASE_PATH: ${{ inputs.base_path }}
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site/dist
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy explicitly approved artifact
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+# Configure independent environment reviewers before setting SITE_PUBLICATION_APPROVED.
+# This workflow does not enable Pages, bind a domain, change DNS, or refresh source.

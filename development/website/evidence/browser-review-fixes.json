@@ -1,0 +1,308 @@
+{
+  "samples": [
+    {
+      "width": 320,
+      "route": "",
+      "overflow": false
+    },
+    {
+      "width": 320,
+      "route": "plugins/",
+      "overflow": false
+    },
+    {
+      "width": 320,
+      "route": "docs/",
+      "overflow": false
+    },
+    {
+      "width": 320,
+      "route": "docs/getting-started/",
+      "overflow": false
+    },
+    {
+      "width": 320,
+      "route": "docs/authoring/",
+      "overflow": false
+    },
+    {
+      "width": 320,
+      "route": "docs/install/docker-compose/",
+      "overflow": false
+    },
+    {
+      "width": 320,
+      "route": "docs/github/",
+      "overflow": false
+    },
+    {
+      "width": 320,
+      "route": "docs/install/macos/",
+      "overflow": false
+    },
+    {
+      "width": 320,
+      "route": "docs/mcp/",
+      "overflow": false
+    },
+    {
+      "width": 320,
+      "route": "docs/install/source/",
+      "overflow": false
+    },
+    {
+      "width": 320,
+      "route": "docs/install/windows/",
+      "overflow": false
+    },
+    {
+      "width": 320,
+      "route": "license/",
+      "overflow": false
+    },
+    {
+      "width": 390,
+      "route": "",
+      "overflow": false
+    },
+    {
+      "width": 390,
+      "route": "plugins/",
+      "overflow": false
+    },
+    {
+      "width": 390,
+      "route": "docs/",
+      "overflow": false
+    },
+    {
+      "width": 390,
+      "route": "docs/getting-started/",
+      "overflow": false
+    },
+    {
+      "width": 390,
+      "route": "docs/authoring/",
+      "overflow": false
+    },
+    {
+      "width": 390,
+      "route": "docs/install/docker-compose/",
+      "overflow": false
+    },
+    {
+      "width": 390,
+      "route": "docs/github/",
+      "overflow": false
+    },
+    {
+      "width": 390,
+      "route": "docs/install/macos/",
+      "overflow": false
+    },
+    {
+      "width": 390,
+      "route": "docs/mcp/",
+      "overflow": false
+    },
+    {
+      "width": 390,
+      "route": "docs/install/source/",
+      "overflow": false
+    },
+    {
+      "width": 390,
+      "route": "docs/install/windows/",
+      "overflow": false
+    },
+    {
+      "width": 390,
+      "route": "license/",
+      "overflow": false
+    },
+    {
+      "width": 768,
+      "route": "",
+      "overflow": false
+    },
+    {
+      "width": 768,
+      "route": "plugins/",
+      "overflow": false
+    },
+    {
+      "width": 768,
+      "route": "docs/",
+      "overflow": false
+    },
+    {
+      "width": 768,
+      "route": "docs/getting-started/",
+      "overflow": false
+    },
+    {
+      "width": 768,
+      "route": "docs/authoring/",
+      "overflow": false
+    },
+    {
+      "width": 768,
+      "route": "docs/install/docker-compose/",
+      "overflow": false
+    },
+    {
+      "width": 768,
+      "route": "docs/github/",
+      "overflow": false
+    },
+    {
+      "width": 768,
+      "route": "docs/install/macos/",
+      "overflow": false
+    },
+    {
+      "width": 768,
+      "route": "docs/mcp/",
+      "overflow": false
+    },
+    {
+      "width": 768,
+      "route": "docs/install/source/",
+      "overflow": false
+    },
+    {
+      "width": 768,
+      "route": "docs/install/windows/",
+      "overflow": false
+    },
+    {
+      "width": 768,
+      "route": "license/",
+      "overflow": false
+    },
+    {
+      "width": 1024,
+      "route": "",
+      "overflow": false
+    },
+    {
+      "width": 1024,
+      "route": "plugins/",
+      "overflow": false
+    },
+    {
+      "width": 1024,
+      "route": "docs/",
+      "overflow": false
+    },
+    {
+      "width": 1024,
+      "route": "docs/getting-started/",
+      "overflow": false
+    },
+    {
+      "width": 1024,
+      "route": "docs/authoring/",
+      "overflow": false
+    },
+    {
+      "width": 1024,
+      "route": "docs/install/docker-compose/",
+      "overflow": false
+    },
+    {
+      "width": 1024,
+      "route": "docs/github/",
+      "overflow": false
+    },
+    {
+      "width": 1024,
+      "route": "docs/install/macos/",
+      "overflow": false
+    },
+    {
+      "width": 1024,
+      "route": "docs/mcp/",
+      "overflow": false
+    },
+    {
+      "width": 1024,
+      "route": "docs/install/source/",
+      "overflow": false
+    },
+    {
+      "width": 1024,
+      "route": "docs/install/windows/",
+      "overflow": false
+    },
+    {
+      "width": 1024,
+      "route": "license/",
+      "overflow": false
+    },
+    {
+      "width": 1440,
+      "route": "",
+      "overflow": false
+    },
+    {
+      "width": 1440,
+      "route": "plugins/",
+      "overflow": false
+    },
+    {
+      "width": 1440,
+      "route": "docs/",
+      "overflow": false
+    },
+    {
+      "width": 1440,
+      "route": "docs/getting-started/",
+      "overflow": false
+    },
+    {
+      "width": 1440,
+      "route": "docs/authoring/",
+      "overflow": false
+    },
+    {
+      "width": 1440,
+      "route": "docs/install/docker-compose/",
+      "overflow": false
+    },
+    {
+      "width": 1440,
+      "route": "docs/github/",
+      "overflow": false
+    },
+    {
+      "width": 1440,
+      "route": "docs/install/macos/",
+      "overflow": false
+    },
+    {
+      "width": 1440,
+      "route": "docs/mcp/",
+      "overflow": false
+    },
+    {
+      "width": 1440,
+      "route": "docs/install/source/",
+      "overflow": false
+    },
+    {
+      "width": 1440,
+      "route": "docs/install/windows/",
+      "overflow": false
+    },
+    {
+      "width": 1440,
+      "route": "license/",
+      "overflow": false
+    }
+  ],
+  "axe": "24 page/width audits passed",
+  "interactions": "search, clear, URL reload, copy, keyboard menu, skip link, complete docs path, 200% text/spacing, 404 passed",
+  "browser": "158.0.8127.88",
+  "base": "/switchboard/"
+}
