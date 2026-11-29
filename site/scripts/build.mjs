@@ -12,7 +12,7 @@ const esc = (s) =>
         c
       ],
   );
-const origin = new URL(process.env.SITE_ORIGIN || "https://sb.tader.nl");
+const origin = new URL(process.env.SITE_ORIGIN || "https://tader.github.io");
 if (
   !["https:", "http:"].includes(origin.protocol) ||
   origin.pathname !== "/" ||
@@ -22,7 +22,7 @@ if (
   origin.password
 )
   throw Error("SITE_ORIGIN must be an HTTP(S) origin");
-const base = process.env.SITE_BASE_PATH || "/";
+const base = process.env.SITE_BASE_PATH || "/switchboard/";
 if (!/^\/(?:[A-Za-z0-9_-]+\/)*$/.test(base))
   throw Error("SITE_BASE_PATH needs leading and trailing slashes");
 const url = (p) => base + p.replace(/^\//, "");
@@ -57,7 +57,7 @@ const link = (label, p, current) =>
   `<a ${p === current ? 'aria-current="page"' : ""} href="${url(p)}">${label}</a>`;
 const header = (current) =>
   `<a class="skip" href="#main">Skip to content</a><header class="header"><a class="brand" href="${url("")}"><span class="mark" aria-hidden="true">s·b</span>Switchboard</a><nav class="desktop-nav" aria-label="Main">${nav.map(([a, b]) => link(a, b, current)).join("")}<a href="https://github.com/tader/switchboard">Source code</a></nav><details class="mobile-nav"><summary>Menu</summary><nav aria-label="Mobile">${nav.map(([a, b]) => link(a, b, current)).join("")}<a href="https://github.com/tader/switchboard">Source code</a></nav></details></header>`;
-const footer = `<footer><a class="brand" href="${url("")}">Switchboard</a><p>Self-hosted only. Run it on infrastructure you control.</p><a href="https://github.com/tader/switchboard">View the source</a><a href="https://github.com/tader/switchboard/issues">Report an issue</a></footer>`;
+const footer = `<footer><a class="brand" href="${url("")}">Switchboard</a><p>Self-hosted only. Run it on infrastructure you control.</p><a href="${url("license/")}">MIT license</a><a href="https://github.com/tader/switchboard">View the source</a><a href="https://github.com/tader/switchboard/issues">Report an issue</a></footer>`;
 const shell = (title, description, route, body) =>
   `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · Switchboard</title><meta name="description" content="${esc(description)}"><meta property="og:title" content="${esc(title)} · Switchboard"><meta property="og:description" content="${esc(description)}"><meta property="og:type" content="website"><link rel="canonical" href="${origin.origin}${url(route)}"><link rel="icon" href="${url("assets/favicon.svg")}" type="image/svg+xml"><link rel="stylesheet" href="${url("assets/style.css")}"><script src="${url("assets/site.js")}" defer></script></head><body>${header(route)}${body}${footer}</body></html>`;
 const figure = (name, alt, caption) =>
@@ -118,7 +118,7 @@ await page(
   "",
   "Connect your services to scripts and agents",
   "Switchboard handles sign-in and token refresh from your own self-hosted instance.",
-  `<main id="main"><section class="hero wrap"><div class="hero-copy"><p class="eyebrow">YOUR SERVICES. YOUR INSTANCE.</p><h1>Connect your services to scripts and agents.</h1><p class="lead">Sign in once. Switchboard adds credentials and refreshes tokens, so your scripts and AI tools can get to work.</p><p class="scope">Self-hosted only. Source available on GitHub.</p><div class="actions"><a class="button primary" href="${url("docs/getting-started/")}">Get started</a><a class="button" href="${url("plugins/")}">Browse plugins</a></div></div><div class="hero-image">${figure("connections", "Connections in a real Switchboard demo instance", "Your connections, ready for scripts and agents. Demo installation.")}</div></section><section class="flow-strip wrap" aria-label="How it works"><p><strong>Scripts & agents</strong><span>One Switchboard token</span></p><span aria-hidden="true">→</span><p><strong>Your Switchboard</strong><span>Sign-in, refresh and access</span></p><span aria-hidden="true">→</span><p><strong>Your services</strong><span>Credentials stay on your instance</span></p></section><section class="wrap console-section"><div><p class="eyebrow">SEE WHAT GETS CALLED</p><h2>Make a call.<br>Keep the context.</h2><p>Build a request in the console before using it in a script. Choose a connection, inspect the response, and find the call again in Activity.</p><a class="text-link" href="${url("docs/github/")}">Connect GitHub and verify a read</a></div>${figure("console", "Switchboard console returning a successful read from a public demo API", "A real console call with synthetic demo data. No private account is shown.")}</section><section class="wrap section"><div class="section-heading"><div><p class="eyebrow">EXTEND YOUR INSTANCE</p><h2>Start with the services you use.</h2></div><a class="text-link" href="${url("plugins/")}">Browse all ${plugins.length} plugins</a></div><p>Install from the official curated registry. Some services need provider configuration or a particular operating system.</p><ul class="plugin-preview">${rows(plugins.filter((p) => ["github", "gmail", "outlook-mail", "home-assistant"].includes(p.id)).slice(0, 4))}</ul></section><section class="wrap section"><p class="eyebrow">RUN IT YOUR WAY</p><h2>Choose where Switchboard lives.</h2><p>On your computer or your server. There is no hosted Switchboard service.</p>${installs()}</section><section class="wrap author-callout"><div><h2>Your API can be a plugin.</h2><p>Define a service, choose an authentication method, and let Switchboard handle the credentials.</p></div><a class="button" href="${url("docs/authoring/")}">Write your first plugin</a></section></main>`,
+  `<main id="main"><section class="hero wrap"><div class="hero-copy"><p class="eyebrow">YOUR SERVICES. YOUR INSTANCE.</p><h1>Connect your services to scripts and agents.</h1><p class="lead">Sign in once. Switchboard adds credentials and refreshes tokens, so your scripts and AI tools can get to work.</p><p class="scope">Open source. Self-hosted only.</p><div class="actions"><a class="button primary" href="${url("docs/getting-started/")}">Get started</a><a class="button" href="${url("plugins/")}">Browse plugins</a></div></div><div class="hero-image">${figure("connections", "Connections in a real Switchboard demo instance", "Your connections, ready for scripts and agents. Demo installation.")}</div></section><section class="flow-strip wrap" aria-label="How it works"><p><strong>Scripts & agents</strong><span>One Switchboard token</span></p><span aria-hidden="true">→</span><p><strong>Your Switchboard</strong><span>Sign-in, refresh and access</span></p><span aria-hidden="true">→</span><p><strong>Your services</strong><span>Credentials stay on your instance</span></p></section><section class="wrap console-section"><div><p class="eyebrow">SEE WHAT GETS CALLED</p><h2>Make a call.<br>Keep the context.</h2><p>Build a request in the console before using it in a script. Choose a connection, inspect the response, and find the call again in Activity.</p><a class="text-link" href="${url("docs/github/")}">Connect GitHub and verify a read</a></div>${figure("console", "Switchboard console returning a successful read from a public demo API", "A real console call with synthetic demo data. No private account is shown.")}</section><section class="wrap section"><div class="section-heading"><div><p class="eyebrow">EXTEND YOUR INSTANCE</p><h2>Start with the services you use.</h2></div><a class="text-link" href="${url("plugins/")}">Browse all ${plugins.length} plugins</a></div><p>Install from the official curated registry. Some services need provider configuration or a particular operating system.</p><ul class="plugin-preview">${rows(plugins.filter((p) => ["github", "gmail", "outlook-mail", "home-assistant"].includes(p.id)).slice(0, 4))}</ul></section><section class="wrap section"><p class="eyebrow">RUN IT YOUR WAY</p><h2>Choose where Switchboard lives.</h2><p>On your computer or your server. There is no hosted Switchboard service.</p>${installs()}</section><section class="wrap author-callout"><div><h2>Your API can be a plugin.</h2><p>Define a service, choose an authentication method, and let Switchboard handle the credentials.</p></div><a class="button" href="${url("docs/authoring/")}">Write your first plugin</a></section></main>`,
 );
 await page(
   "plugins/",
@@ -192,6 +192,21 @@ for (const filename of (await readdir(path.join(root, "content"))).filter((n) =>
     docsBody(fields.route, html, toc),
   );
 }
+const licenseText = await readFile(path.join(root, "../LICENSE"), "utf8");
+await writeFile(path.join(dist, "license.txt"), licenseText);
+await page(
+  "license/",
+  "MIT License",
+  "Switchboard is open source under the MIT License.",
+  `<main id="main" class="wrap section"><article class="license-article"><h1>MIT License</h1><p>Switchboard is open source and self-hosted only. <a href="${url("license.txt")}">Download the license text</a>.</p>${licenseText
+    .trim()
+    .split(/\n\n/)
+    .slice(1)
+    .map((block) => `<p>${esc(block)}</p>`)
+    .join(
+      "",
+    )}<p>Plugins are maintained separately; check each repository’s license and notices.</p></article></main>`,
+);
 await page(
   "404.html",
   "Page not found",

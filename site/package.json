@@ -10,5 +10,6 @@
   },
   "devDependencies": {
     "marked": "17.0.1"
-  }
+  },
+  "license": "MIT"
 }

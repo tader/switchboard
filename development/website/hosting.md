@@ -1,38 +1,24 @@
-# Hosting proposal — approval required
+# GitHub Pages — publish after independent review
 
-Owner: Mika coordinates independent review, then asks Thomas to confirm the reviewed commit and concrete hosting/DNS diff. No Pages setting, domain binding, DNS record or repository publication variable was changed during implementation.
+Thomas approved GitHub Pages at its default project URL on 29 November 2026. Production is `https://tader.github.io/switchboard/`, with origin `https://tader.github.io` and base path `/switchboard/`. The earlier custom-domain/DNS proposal is superseded; no DNS or custom-domain work remains in scope.
 
-## Reviewable deployment
+Mika coordinates independent review of the draft PR and final commit. This implementation does not enable Pages or deploy before that review.
 
-- Repository: `tader/switchboard`; independent static output: `site/dist/`.
-- Initial origin: `https://sb.tader.nl`, base path `/`. A later domain move changes `SITE_ORIGIN` in the manual dispatch, not application code. Project Pages uses `https://tader.github.io` with `/switchboard/`.
-- Deploy only a reviewed full SHA present on main. The manual workflow builds the checked-in registry snapshot at that SHA; it never refreshes or deploys different registry content silently.
-- Build CI has read-only repository access and uploads an artifact. Daily/on-demand refresh creates a candidate artifact; failed refresh exits nonzero before replacing the snapshot and cannot affect the existing deployment. Maintainers review and commit accepted registry updates. This review gate means daily refresh is not automatic daily publication.
-- `site-deploy.yml` is workflow-dispatch only, requires `SITE_PUBLICATION_APPROVED=true`, confirmation text `publish-reviewed-site`, a reviewed SHA, and a `github-pages` environment. It never changes DNS or enables Pages.
-- Before enabling the variable, Thomas must approve hosting, and a maintainer must configure required reviewers for the environment, including Thomas. Keep a draft implementation PR to avoid the repository's automatic merge until review is complete.
+## Deployment
 
-## DNS and HTTPS change to confirm
+1. Complete independent review, accept the PR, and merge the reviewed code to main.
+2. Enable Actions-based GitHub Pages for `tader/switchboard`. Use the default project URL; do not configure a custom domain.
+3. Configure the `github-pages` environment with required independent reviewers. Set repository variable `SITE_PUBLICATION_APPROVED=true` only after review.
+4. Dispatch `site-deploy.yml` from main with the full reviewed SHA and the default origin/base. The workflow verifies that SHA is an ancestor of main and builds the checked-in registry snapshot. It never refreshes registry content during deployment.
+5. An independent reviewer approves the environment deployment. No additional hosting/DNS confirmation is needed: Thomas has already approved this hosting target.
+6. Verify the returned deployment URL is `https://tader.github.io/switchboard/`. Check HTTPS, home, Plugins, every direct installation/guide URL, images, search, copy, fragments and 404 behavior under `/switchboard/`. Record the deployed SHA and results on TDR-27.
 
-Architecture observed Cloudflare wildcard-like answers and HTTPS 404 on 29 November 2026. This is historical evidence, not a zone inventory. Before approval, the zone owner must export the current explicit `sb` record if any, wildcard inheritance, proxy mode and TTL, and confirm no service currently owns this hostname.
+Read-only site CI builds both root and production project paths. Daily/on-demand registry refresh uploads a validated candidate; it cannot deploy. Maintainers review and commit the accepted snapshot before publishing it. Failed refresh leaves the checked-in snapshot and live deployment untouched. The UI shows provenance and warns if stale.
 
-Proposed diff after that check:
-
-1. Enable GitHub Pages with GitHub Actions as its build source on `tader/switchboard`.
-2. Verify `tader.nl` ownership for the GitHub owner if required, using GitHub's exact supplied TXT value. Preserve existing TXT records.
-3. Bind `sb.tader.nl` as the repository Pages custom domain.
-4. Create/replace only explicit `sb` with CNAME `tader.github.io.`, DNS-only, TTL 300 seconds. Remove conflicting explicit A/AAAA only if present and confirmed. Leave wildcard and sibling names unchanged.
-5. Set the approval variable, dispatch the reviewed SHA with the approved origin/base, approve the environment deployment, wait for a valid Pages certificate, and enable Enforce HTTPS.
-
-The confirmation request must include the actual reviewed SHA, artifact/PR, exact before/after zone records, ownership TXT if needed, proxy change and TTL. This file is a proposal; it does not authorize those changes.
-
-## Launch verification and rollback
-
-Check authoritative and public DNS; verify certificate name, chain and expiry; confirm HTTP redirects to HTTPS. Externally load home, plugins, every direct guide, images, code copy, search and a missing URL. Confirm no mixed content, internal instance URLs mistaken for the public domain, or token-bearing assets.
-
-For a content regression redeploy the previous reviewed SHA. For failed DNS/TLS cutover restore the exported records, proxy mode and TTL, or remove the new explicit record if the prior state was wildcard inheritance. Verify prior behavior after propagation before releasing the Pages domain binding. Keep the previous site/domain serving through a later domain move and redirect it only after the replacement works.
+For a regression, dispatch the previous reviewed main SHA with the same origin/base and independently approve that deployment. A later domain move remains configurable using `SITE_ORIGIN` and `SITE_BASE_PATH`, but is outside this delivery.
 
 ## License
 
-The core license source is unresolved. Copy currently says self-hosted and source available; it does not claim an open-source license. Thomas must identify/add the intended license and Mika must verify it before changing that claim. This remains an acceptance gap.
+Thomas approved standard MIT. The root `LICENSE` uses copyright 2026 Thomas A. de Ruiter (the public owner profile); first repository commits are from 2026. Core, web and site package/lockfile metadata declare MIT, without changing third-party package notices. The site renders the exact root license text and links a plain-text copy. Public plugin licensing is separate work under TDR-28; no blanket plugin license claim is made.
 
-Primary hosting references: [custom Pages workflows](https://docs.github.com/en/pages/getting-started-with-github-pages/using-custom-workflows-with-github-pages), [domain verification](https://docs.github.com/en/pages/configuring-a-custom-domain-for-your-github-pages-site/verifying-your-custom-domain-for-github-pages), [domain configuration](https://docs.github.com/en/pages/configuring-a-custom-domain-for-your-github-pages-site/managing-a-custom-domain-for-your-github-pages-site), [HTTPS](https://docs.github.com/en/pages/getting-started-with-github-pages/securing-your-github-pages-site-with-https).
+Primary references: [custom Pages workflows](https://docs.github.com/en/pages/getting-started-with-github-pages/using-custom-workflows-with-github-pages), [Pages HTTPS](https://docs.github.com/en/pages/getting-started-with-github-pages/securing-your-github-pages-site-with-https), [standard MIT text](https://opensource.org/license/mit).

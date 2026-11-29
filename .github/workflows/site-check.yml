@@ -1,10 +1,10 @@
 name: Public site
 on:
   pull_request:
-    paths: ["site/**", ".github/workflows/site-*.yml"]
+    paths: ["site/**", "LICENSE", ".github/workflows/site-*.yml"]
   push:
     branches: [main]
-    paths: ["site/**", ".github/workflows/site-*.yml"]
+    paths: ["site/**", "LICENSE", ".github/workflows/site-*.yml"]
   schedule:
     - cron: "23 6 * * *"
   workflow_dispatch:
@@ -28,15 +28,19 @@ jobs:
         working-directory: site
         env:
           GH_TOKEN: ${{ github.token }}
-      - run: npm run build && npm run check
+      - name: Verify domain root override
+        run: npm run build && npm run check
         working-directory: site
+        env:
+          SITE_ORIGIN: https://example.com
+          SITE_BASE_PATH: /
       - name: Verify project base path
         run: npm run build && npm run check
         working-directory: site
         env:
           SITE_ORIGIN: https://tader.github.io
           SITE_BASE_PATH: /switchboard/
-      - name: Build root artifact
+      - name: Build production artifact
         run: npm run build
         working-directory: site
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
