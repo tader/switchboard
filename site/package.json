@@ -1,0 +1,14 @@
+{
+  "name": "switchboard-site",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "check": "node --test scripts/*.test.mjs && node scripts/check.mjs",
+    "refresh": "node scripts/refresh.mjs",
+    "preview": "node scripts/preview.mjs"
+  },
+  "devDependencies": {
+    "marked": "17.0.1"
+  }
+}
