@@ -17,8 +17,8 @@ Start with a running instance and an administrator account. You will install the
 If the catalog is rate-limited before you have a connection, retry after the reset or use your instance administrator’s bootstrap GitHub credential. The optional desktop download token is a separate fallback described below.
 
 <figure>
-  <a href="/assets/community.png"><img src="/assets/community.png" width="1216" height="440" alt="GitHub in the real Switchboard Community plugin list, with its official repository and Install action" loading="lazy"></a>
-  <figcaption>Find GitHub in Community. Captured on a fresh demo instance. <a href="/assets/community.png">View full size</a></figcaption>
+  <a href="/assets/community.png"><picture><source media="(max-width: 44rem)" srcset="/assets/community-mobile.png" width="358" height="89"><img src="/assets/community.png" width="1216" height="440" alt="GitHub in the real Switchboard Community plugin list, marked Available with its row-level install action" loading="lazy"></picture></a>
+  <figcaption>GitHub is Available before installation. Choose the Install action on its row (the download icon on small screens). Captured on a fresh demo instance. <a href="/assets/community.png">View full size</a></figcaption>
 </figure>
 
 ## Create a connection

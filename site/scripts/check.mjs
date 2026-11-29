@@ -21,7 +21,9 @@ for (const route of [...routes, "404.html"]) {
   );
   const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]);
   assert.equal(ids.length, new Set(ids).size, "Duplicate anchor");
-  for (const [, attr, value] of html.matchAll(/\b(href|src)="([^"]+)"/g)) {
+  for (const [, attr, value] of html.matchAll(
+    /\b(href|src|srcset)="([^"]+)"/g,
+  )) {
     if (!value.startsWith("/") && !value.startsWith("#")) continue;
     assert(!value.startsWith("//"), "Protocol-relative link");
     let [pathname, fragment] = value.split("#");

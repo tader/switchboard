@@ -47,7 +47,17 @@ for (const pre of document.querySelectorAll("pre")) {
   const status = document.createElement("span");
   status.className = "copy-status";
   status.setAttribute("role", "status");
-  pre.after(status);
+  const block = document.createElement("div");
+  block.className = "code-block";
+  const toolbar = document.createElement("div");
+  toolbar.className = "code-toolbar";
+  toolbar.append(button);
+  pre.before(block);
+  block.append(toolbar, pre);
+  block.after(status);
+  pre.tabIndex = 0;
+  pre.setAttribute("role", "region");
+  pre.setAttribute("aria-label", "Scrollable code example");
   button.addEventListener("click", async () => {
     try {
       await navigator.clipboard.writeText(code.textContent);
@@ -61,7 +71,6 @@ for (const pre of document.querySelectorAll("pre")) {
       selection.addRange(range);
     }
   });
-  pre.prepend(button);
 }
 const menu = document.querySelector(".mobile-nav");
 menu?.addEventListener("keydown", (event) => {
@@ -75,4 +84,14 @@ menu?.addEventListener("keydown", (event) => {
 if (matchMedia("(max-width: 64rem)").matches) {
   const docs = document.querySelector(".docs-sidebar details");
   if (docs) docs.open = false;
+}
+
+const contents = document.querySelector(".toc details");
+if (contents) {
+  const rail = matchMedia("(min-width: 80rem)");
+  const syncContents = () => {
+    contents.open = rail.matches;
+  };
+  syncContents();
+  rail.addEventListener("change", syncContents);
 }

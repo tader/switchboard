@@ -10,3 +10,7 @@ All PNGs are unaltered browser captures of a real disposable Switchboard instanc
 | `github-rate-limit.png` | `/console`, response area for `/rate_limit` | 445 × 420 | GitHub guide: actual authenticated limit, remaining, reset and successful status; transient quota values are illustrative |
 
 Alt text and adjacent captions are in the HTML templates/Markdown. Every screenshot has a full-size link and intrinsic dimensions. Command text and verification outcomes remain in HTML. The home demo is the authoring guide's public no-auth service, rather than a personal GitHub account. Native first-run captures remain an explicit review follow-up.
+
+## Independent-review correction
+
+Community was recaptured before GitHub installation on a new disposable instance; the visible state is **Available**, with its row-level Install action. The caption identifies the narrow download icon. New responsive sources are `community-mobile.png` (358 × 89, actual table at a 390 × 844 viewport) and `connections-mobile.png` (390 × 460, actual mobile Connections view). The mobile images and corrected full frames were visually inspected. Both remain unaltered captures of the actual console; no controls or status were painted over.

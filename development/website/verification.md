@@ -1,6 +1,6 @@
 # Implementation verification — 29 November 2026
 
-Core baseline: `d1e089ff2db5aef6250082306a6745b0a1926cc5` (0.17.1). Host: macOS 27.2, Apple Silicon. Site implementation is isolated in `site/`; no product code changed. The approved design and architecture handoffs are recorded on TDR-27.
+Core baseline: `d1e089ff2db5aef6250082306a6745b0a1926cc5` (0.17.1). Host: macOS 27.2, Apple Silicon. Site implementation is isolated in `site/`; no product code changed. The approved design and architecture handoffs are recorded on TDR-27. For the subsequent independent-review corrections and stronger reflow/scrolling checks, see `review-fixes.md`.
 
 ## Completed checks
 

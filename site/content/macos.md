@@ -30,6 +30,8 @@ Default data lives in `~/.switchboard`. Keep that folder and its encryption key 
 
 Use **Continue Account Setup** to reopen the account form. For an expired link on an older server, restart Switchboard to obtain a fresh one.
 
+If setup stops while looking up server releases because GitHub's anonymous API limit is exhausted (HTTP 403 with no requests remaining), either wait for the limit to reset and retry **Set Up Switchboard**, or save an optional GitHub token in **Settings → Updates** and retry setup. This can happen even when all runtime assets are already published; it is separate from an incomplete release.
+
 If a runtime is missing, wait for the core release assets to finish publishing, then retry. Under **Settings → Updates → Server**, use **Check for updates…** or **Advanced → Maintenance → Reinstall Selected Release**. Reinstallation preserves data; keep backups before recovery. An occupied port is a separate problem: choose a free port or stop the process you own that uses it. Do not delete ownership leases.
 
 The optional GitHub token in **Settings → Updates** raises release-download limits. It does not create a GitHub service connection. After changing it, stop and start the server to apply its plugin-install fallback.

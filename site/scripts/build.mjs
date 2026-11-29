@@ -61,7 +61,7 @@ const footer = `<footer><a class="brand" href="${url("")}">Switchboard</a><p>Sel
 const shell = (title, description, route, body) =>
   `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · Switchboard</title><meta name="description" content="${esc(description)}"><meta property="og:title" content="${esc(title)} · Switchboard"><meta property="og:description" content="${esc(description)}"><meta property="og:type" content="website"><link rel="canonical" href="${origin.origin}${url(route)}"><link rel="icon" href="${url("assets/favicon.svg")}" type="image/svg+xml"><link rel="stylesheet" href="${url("assets/style.css")}"><script src="${url("assets/site.js")}" defer></script></head><body>${header(route)}${body}${footer}</body></html>`;
 const figure = (name, alt, caption) =>
-  `<figure><a href="${url(`assets/${name}.png`)}" aria-label="Open full-size screenshot: ${esc(alt)}"><img src="${url(`assets/${name}.png`)}" width="${name === "connections" ? 1216 : 895}" height="${name === "connections" ? 400 : 600}" alt="${esc(alt)}" loading="lazy"></a><figcaption>${caption} <a href="${url(`assets/${name}.png`)}">View full size</a></figcaption></figure>`;
+  `<figure><a href="${url(`assets/${name}.png`)}" aria-label="Open full-size screenshot: ${esc(alt)}"><picture>${name === "connections" ? `<source media="(max-width: 44rem)" srcset="${url("assets/connections-mobile.png")}" width="390" height="460">` : ""}<img src="${url(`assets/${name}.png`)}" width="${name === "connections" ? 1216 : 895}" height="${name === "connections" ? 400 : 600}" alt="${esc(alt)}" loading="lazy"></picture></a><figcaption>${caption} <a href="${url(`assets/${name}.png`)}">View full size</a></figcaption></figure>`;
 const installs = () =>
   `<div class="installs">${[
     [
@@ -129,7 +129,7 @@ await page(
 const docsSidebar = (current) =>
   `<aside class="docs-sidebar"><details open><summary>Documentation</summary><nav aria-label="Documentation">${guideNav.map(([a, b]) => link(a, b, current)).join("")}</nav></details></aside>`;
 const docsBody = (route, html, toc = "") =>
-  `<main id="main" class="wrap docs-layout">${docsSidebar(route)}<article><p class="breadcrumb"><a href="${url("docs/")}">Docs</a> / ${route.includes("install/") ? "Installation" : "Guide"}</p>${html}</article>${toc}</main>`;
+  `<main id="main" class="wrap docs-layout">${docsSidebar(route)}<div class="doc-reader">${toc}<article><p class="breadcrumb"><a href="${url("docs/")}">Docs</a> / ${route.includes("install/") ? "Installation" : "Guide"}</p>${html}</article></div></main>`;
 await page(
   "docs/",
   "Documentation",
@@ -183,8 +183,9 @@ for (const filename of (await readdir(path.join(root, "content"))).filter((n) =>
   let html = marked.parse(markdown, { renderer });
   html = html
     .replaceAll('href="/', 'href="' + base)
-    .replaceAll('src="/', 'src="' + base);
-  const toc = `<aside class="toc"><details open><summary>On this page</summary><nav aria-label="On this page">${headings.map(([id, label]) => `<a href="#${id}">${label}</a>`).join("")}</nav></details></aside>`;
+    .replaceAll('src="/', 'src="' + base)
+    .replaceAll('srcset="/', 'srcset="' + base);
+  const toc = `<aside class="toc"><details><summary>On this page</summary><nav aria-label="On this page">${headings.map(([id, label]) => `<a href="#${id}">${label}</a>`).join("")}</nav></details></aside>`;
   await page(
     fields.route,
     fields.title,
