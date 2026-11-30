@@ -236,7 +236,7 @@ test('case-sensitive APFS reclaims case-only siblings of protected releases', {
   } finally { lease(); }
 });
 
-test('macOS supervisor reclaims obsolete files without stopping the confirmed server', { ...native, timeout: 20_000 }, async t => {
+test('macOS supervisor retries a temporarily unreadable root after restart', { ...native, timeout: 45_000 }, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'native-retention-'));
   const f = fixture(root);
   const history = addHistoryFixtures(f);
@@ -257,24 +257,61 @@ test('macOS supervisor reclaims obsolete files without stopping the confirmed se
   await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve()));
   f.settings.appUrl = `http://127.0.0.1:${address.port}`;
   f.settings.env.SWITCHBOARD_PORT = String(address.port);
-  const supervisor = spawn(process.execPath, ['updater/desktop.ts'], { stdio: ['pipe', 'pipe', 'pipe'] });
-  let stdout = '', stderr = '';
-  supervisor.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
-  supervisor.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
-  const closed = new Promise<void>(resolve => supervisor.once('close', () => resolve()));
-  t.after(async () => {
-    if (supervisor.exitCode === null) supervisor.stdin.end(JSON.stringify({ action: 'quit' }) + '\n');
-    await closed;
+  const releases = path.join(f.stateDir, 'releases');
+  const rollback = JSON.parse(fs.readFileSync(f.pending, 'utf8'));
+  const releaseIdentity = rollback.sweepRoots.releases;
+  rollback.sweep = [{ path: 'releases/obsolete', rootIdentity: releaseIdentity, identity: sweepIdentity(f.obsolete) }];
+  atomic(f.pending, rollback);
+  t.after(() => {
+    fs.chmodSync(releases, 0o700);
     fs.rmSync(root, { recursive: true, force: true });
   });
-  supervisor.stdin.write(JSON.stringify({ action: 'start', settings: f.settings }) + '\n');
-  for (let count = 0; count < 100 && fs.existsSync(f.pending); count++) {
-    await new Promise(resolve => setTimeout(resolve, 50));
+  function start() {
+    const supervisor = spawn(process.execPath, ['updater/desktop.ts'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '', stderr = '';
+    supervisor.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
+    supervisor.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+    const closed = new Promise<void>(resolve => supervisor.once('close', () => resolve()));
+    const stop = async () => {
+      if (supervisor.exitCode === null && !supervisor.stdin.writableEnded) {
+        supervisor.stdin.end(JSON.stringify({ action: 'quit' }) + '\n');
+      }
+      await closed;
+    };
+    supervisor.stdin.write(JSON.stringify({ action: 'start', settings: f.settings }) + '\n');
+    return { stdout: () => stdout, stderr: () => stderr, stop };
   }
-  assert.match(stdout, /"event":"started"/, stderr);
-  assert.ok(!fs.existsSync(f.obsolete) && !fs.existsSync(f.pending), stderr);
-  assert.equal(JSON.parse(fs.readFileSync(f.success, 'utf8')).previous, f.previous);
-  assert.equal(await (await fetch(f.settings.appUrl + '/readyz')).text(), 'ready');
+  async function waitFor(check: () => boolean) {
+    for (let count = 0; count < 100 && !check(); count++) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  }
+
+  fs.chmodSync(releases, 0o100);
+  assert.throws(() => fs.readdirSync(releases), { code: 'EACCES' });
+  const first = start();
+  try {
+    await waitFor(() => first.stdout().includes('retention-warning'));
+    assert.match(first.stdout(), /"event":"started"/, first.stderr());
+    assert.match(first.stdout(), /"event":"retention-warning"/, first.stderr());
+    assert.ok(fs.existsSync(f.obsolete) && fs.existsSync(f.pending));
+    const deferred = JSON.parse(fs.readFileSync(f.pending, 'utf8'));
+    assert.equal(deferred.sweepRoots.releases, releaseIdentity);
+    assert.deepEqual(deferred.sweep, rollback.sweep);
+    assert.equal(JSON.parse(fs.readFileSync(f.success, 'utf8')).previous, f.previous);
+    assert.equal(fs.readFileSync(path.join(f.backup, 'secret.key'), 'utf8'), 'synthetic key');
+    assert.equal(await (await fetch(f.settings.appUrl + '/readyz')).text(), 'ready');
+  } finally { await first.stop(); }
+
+  fs.chmodSync(releases, 0o700);
+  assert.equal(sweepIdentity(releases), releaseIdentity);
+  const restarted = start();
+  try {
+    await waitFor(() => !fs.existsSync(f.pending));
+    assert.match(restarted.stdout(), /"event":"started"/, restarted.stderr());
+    assert.ok(!fs.existsSync(f.obsolete) && !fs.existsSync(f.pending), restarted.stderr());
+    assert.equal(await (await fetch(f.settings.appUrl + '/readyz')).text(), 'ready');
+  } finally { await restarted.stop(); }
   assert.ok(!fs.existsSync(history.good));
   assert.ok(!fs.existsSync(history.former));
   assert.ok([history.heldBackup, history.heldRelease, history.lateRelease].every(target => fs.existsSync(target)));

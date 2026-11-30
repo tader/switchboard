@@ -142,12 +142,21 @@ export function finishNativeRetention(s: Settings, current: string, journal?: Jo
     .filter((p): p is string => !!p).flatMap(pathKeys);
   let warning = false;
   const plan: NonNullable<Retention['sweep']> = [];
+  const deferred = new Set<string>();
   for (const folder of ['backups', 'releases']) {
     const rootIdentity = sweepRoots[folder];
     if (typeof rootIdentity !== 'string') continue;
     const root = path.join(state, folder);
-    if (!stat(root)) continue;
-    const inventory = sweep.listChildren(state, folder, rootIdentity);
+    let inventory;
+    try {
+      if (!stat(root)) continue;
+      inventory = sweep.listChildren(state, folder, rootIdentity);
+    } catch {
+      deferred.add(folder);
+      warning = true;
+      console.error('Could not enumerate an updater sweep root. Cleanup will retry.');
+      continue;
+    }
     if (!inventory) {
       warning = true;
       console.error('Skipping an unsafe or substituted updater sweep root.');
@@ -161,10 +170,11 @@ export function finishNativeRetention(s: Settings, current: string, journal?: Jo
       plan.push({ path: folder + '/' + name, identity, rootIdentity });
     }
   }
-  retention.sweep = plan;
+  const deferredWork = (retention.sweep ?? []).filter(entry => deferred.has(entry.path.split('/')[0]!));
+  retention.sweep = [...plan, ...deferredWork];
   atomic(file, retention);
   if (!sameRecord(observed, replacement)) atomic(successPath, replacement);
-  const unfinished: typeof plan = [];
+  const unfinished = deferredWork;
   for (const artifact of plan) {
     const [folder, name] = artifact.path.split('/') as [string, string];
     const root = path.join(state, folder);
@@ -191,7 +201,7 @@ export function finishNativeRetention(s: Settings, current: string, journal?: Jo
       console.error('An updater artifact could not be removed. Cleanup will retry.');
     }
   }
-  if (unfinished.length) {
+  if (unfinished.length || deferred.size) {
     retention.sweep = unfinished;
     atomic(file, retention);
   } else {

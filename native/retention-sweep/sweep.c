@@ -12,8 +12,8 @@
 
 static int same_mount(int parent, int child) {
     struct statfs from, to;
-    return fstatfs(parent, &from) == 0 && fstatfs(child, &to) == 0 &&
-        memcmp(&from.f_fsid, &to.f_fsid, sizeof from.f_fsid) == 0 &&
+    if (fstatfs(parent, &from) < 0 || fstatfs(child, &to) < 0) return -1;
+    return memcmp(&from.f_fsid, &to.f_fsid, sizeof from.f_fsid) == 0 &&
         strcmp(from.f_mntonname, to.f_mntonname) == 0;
 }
 
@@ -36,7 +36,7 @@ static int remove_entry(int parent, const char *name, const struct stat *expecte
     if (S_ISDIR(before.st_mode)) {
         int child = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (child < 0) return errno;
-        if (fstat(child, &after) < 0 || !matches(&after, &before) || !same_mount(parent, child)) {
+        if (fstat(child, &after) < 0 || !matches(&after, &before) || same_mount(parent, child) != 1) {
             close(child);
             return EXDEV;
         }
@@ -75,7 +75,7 @@ static int sweep(const char *state, const char *kind, const char *name,
     char actual[128];
     error = 0;
     if (fstat(root, &root_info) < 0) error = errno;
-    else if (!same_mount(parent, root)) error = EXDEV;
+    else if (same_mount(parent, root) != 1) error = EXDEV;
     else {
         identity(&root_info, actual);
         if (strcmp(actual, root_id) != 0) error = ESTALE;
@@ -126,19 +126,27 @@ static napi_value list_children(napi_env env, napi_callback_info info) {
     int parent = open(values[0], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (parent < 0) goto failure;
     int root = openat(parent, values[1], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int open_error = errno;
     struct stat root_info;
     char actual[128];
-    long sensitive = -1;
-    if (root >= 0 && fstat(root, &root_info) == 0 && same_mount(parent, root)) {
-        identity(&root_info, actual);
-        if (strcmp(actual, values[2]) == 0) sensitive = fpathconf(root, _PC_CASE_SENSITIVE);
+    if (root < 0) {
+        close(parent);
+        if (open_error == ENOENT || open_error == ENOTDIR || open_error == ELOOP) goto skipped;
+        goto failure;
     }
+    int mount = same_mount(parent, root);
     close(parent);
-    if (sensitive < 0) {
-        if (root >= 0) close(root);
-        napi_get_null(env, &result);
-        return result;
+    if (mount < 0 || fstat(root, &root_info) < 0) {
+        close(root);
+        goto failure;
     }
+    identity(&root_info, actual);
+    if (!mount || strcmp(actual, values[2]) != 0) {
+        close(root);
+        goto skipped;
+    }
+    long sensitive = fpathconf(root, _PC_CASE_SENSITIVE);
+    if (sensitive < 0) { close(root); goto failure; }
     DIR *stream = fdopendir(root);
     if (!stream) { close(root); goto failure; }
     napi_create_object(env, &result);
@@ -172,6 +180,9 @@ static napi_value list_children(napi_env env, napi_callback_info info) {
         napi_set_named_property(env, entry, "identity", value);
         napi_set_element(env, entries, index++, entry);
     }
+skipped:
+    napi_get_null(env, &result);
+    return result;
 invalid:
     napi_throw_type_error(env, NULL, "Invalid retention inventory arguments");
     return NULL;
