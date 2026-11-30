@@ -391,7 +391,13 @@ export async function startConnect(
   const method = methodId ? findMethod(service, methodId) : undefined;
   if (!method) throw badRequest(`Unknown sign-in method "${methodId}"`);
   if (method.unavailable) throw badRequest(method.unavailable);
-  if (existingRow && usesProviderBrowser(method) && !existingRow.account_id) throw badRequest(missingReconnectIdentity);
+  if (existingRow && usesProviderBrowser(method) && !existingRow.account_id) {
+    const scope = existing?.serviceId === 'mcp' && existing.methodId === 'oauth' ? existing.credentials?.requiredScope : undefined;
+    if (typeof scope === 'string' && scope.length <= 8192 && /^[!#-\[\]-~]+(?: +[!#-\[\]-~]+)*$/.test(scope)) {
+      throw badRequest(`Switchboard can’t verify the original provider account. Choose Connect → MCP server → OAuth and enter the same MCP endpoint and client settings. Under Advanced → Scopes, add ${scope} alongside any existing scopes. After approval, update anything that uses the old connection.`);
+    }
+    throw badRequest(missingReconnectIdentity);
+  }
   if (existingRow) connectionChanged(existingRow.id);
   if (input.browserProfileId && !method.browserProfile) throw badRequest('This sign-in method does not support browser profiles');
   if (existingRow && method.browserProfile) { registerBrowserProfile(existingRow, method, plugins.services.get(service.id)!.pluginId); existing!.browserProfileId = existingRow.browser_profile_id; }

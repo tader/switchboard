@@ -63,18 +63,18 @@ const server = http.createServer(async (req, res) => {
     if (params.get('grant_type') === 'refresh_token') {
       refreshes++;
       if (rejectRefresh) return json(400, { error: 'invalid_grant' });
-      return json(200, { access_token: `fresh-${refreshes}`, refresh_token: 'refresh-secret', expires_in: 3600, token_type: 'Bearer' });
+      return json(200, { access_token: `fresh-${refreshes}${params.get('refresh_token') === 'write-refresh' ? '-write' : ''}`, refresh_token: params.get('refresh_token'), expires_in: 3600, token_type: 'Bearer' });
     }
     redeemed++;
     assert.ok(params.get('code_verifier'));
-    return json(200, { access_token: 'initial-secret', refresh_token: 'refresh-secret', expires_in: 1, token_type: 'Bearer' });
+    return json(200, { access_token: 'initial-secret', refresh_token: params.get('code') === 'approved-write' ? 'write-refresh' : 'refresh-secret', expires_in: 1, token_type: 'Bearer' });
   }
   if (req.method === 'DELETE') { sessionsClosed++; res.writeHead(200); return res.end(); }
   if (req.method === 'GET') { res.writeHead(405); return res.end(); }
   let msg: any;
   try { msg = JSON.parse(raw); } catch { return json(400, {}); }
   seen.push({ path: url.pathname, method: msg.method, auth: req.headers.authorization, key: req.headers['x-api-key'] as string | undefined, body: msg });
-  if (url.pathname === '/oauth/mcp' && requireExtraScope && req.headers.authorization?.startsWith('Bearer fresh-')) return json(403, {}, { 'www-authenticate': 'Bearer error="insufficient_scope", scope="tools.write"' });
+  if (url.pathname === '/oauth/mcp' && requireExtraScope && req.headers.authorization?.startsWith('Bearer fresh-') && !req.headers.authorization.endsWith('-write')) return json(403, {}, { 'www-authenticate': 'Bearer error="insufficient_scope", scope="tools.write"' });
   if (url.pathname === '/oauth/mcp' && (!req.headers.authorization?.startsWith('Bearer fresh-') || req.headers.authorization === rejectedToken)) return json(401, {}, { 'www-authenticate': `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource/oauth/mcp"` });
   if (url.pathname === '/redirect') { res.writeHead(307, { location: `${base}/leak` }); return res.end(); }
   const modern = msg.params?._meta?.['io.modelcontextprotocol/protocolVersion'] === '2026-07-28';
@@ -347,14 +347,41 @@ test('upstream MCP OAuth: additional consent requires a new connection when iden
   await executeMcp(owner, conn.id, { operation: 'tools/list' });
   requireExtraScope = true;
   try {
-    await assert.rejects(executeMcp(owner, conn.id, { operation: 'tools/call', name: 'echo' }), /additional scopes/);
-    assert.equal(decrypt(getConnectionRow(owner.id, conn.id).credentials_enc).requiredScope, 'tools.write');
+    const full = createToken(owner.id, 'scope-recovery-owner', null).secret;
+    const restricted = createToken(owner.id, 'scope-recovery-restricted', [conn.id]).secret;
+    const stranger = createToken(other.id, 'scope-recovery-stranger', null).secret;
+    const post = (route: string, token: string, body: object = {}) => app.request(`/api/connections/${conn.id}/${route}`, {
+      method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const denied = await post('mcp/tools/call', restricted, { name: 'echo' });
+    assert.equal(denied.status, 403);
+    assert.match((await denied.json() as { error: string }).error, /choose Reconnect for instructions/);
     const original = getConnectionRow(owner.id, conn.id);
-    await assert.rejects(startConnect(owner, { service: 'mcp', connection: conn.id, config: conn.config }), /verify the original provider account/);
-    const consent = await startConnect(owner, { service: 'mcp', method: 'oauth', config: { ...conn.config, scope: 'tools.write' } });
-    if (consent.status !== 'redirect') throw new Error('Expected consent redirect');
-    assert.ok(new URL(consent.url).searchParams.get('scope')?.includes('tools.write'));
-    const replacement = await completeRedirect(consent.flowId, { state: consent.flowId, code: 'good', iss: base }, owner);
+    assert.equal(decrypt(original.credentials_enc).requiredScope, 'tools.write');
+    assert.doesNotMatch(original.status_message, /tools\.write/);
+    for (const [token, status] of [[restricted, 403], [stranger, 404]] as const) {
+      const forbidden = await post('reconnect', token);
+      assert.equal(forbidden.status, status);
+      assert.doesNotMatch(await forbidden.text(), /tools\.write/);
+    }
+    const guidance = await post('reconnect', full);
+    assert.equal(guidance.status, 400);
+    const { error } = await guidance.json() as { error: string };
+    assert.match(error, /verify the original provider account/);
+    const scope = error.match(/Under Advanced → Scopes, add (.+) alongside/)?.[1];
+    assert.equal(scope, 'tools.write');
+    const connectResponse = await app.request('/api/connections', {
+      method: 'POST', headers: { authorization: `Bearer ${full}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ service: 'mcp', method: 'oauth', config: { ...conn.config, scope } }),
+    });
+    assert.equal(connectResponse.status, 200);
+    const consent = await connectResponse.json() as { status: string; url: string; flowId: string };
+    assert.equal(consent.status, 'redirect');
+    assert.ok(new URL(consent.url).searchParams.get('scope')?.split(' ').includes(scope));
+    const replacement = await completeRedirect(consent.flowId, { state: consent.flowId, code: 'approved-write', iss: base }, owner);
+    const result = await executeMcp(owner, replacement.id, { operation: 'tools/call', name: 'echo' });
+    assert.equal(result.isError ?? false, false);
+    assert.equal(seen.at(-1)?.method, 'tools/call');
     assert.notEqual(replacement.id, conn.id);
     assert.equal(getConnectionRow(owner.id, conn.id).credentials_enc, original.credentials_enc);
   } finally { requireExtraScope = false; }

@@ -609,7 +609,7 @@ export function ConnectDialog({
           {method?.reusable && !reconnecting?.credential && !initial.credentialId && <CredentialPicker connection={reconnecting?.id} service={service.id} method={method.id} config={values} value={credentialChoice} onChange={setCredentialChoice} />}
           {credentialChoice && <p className="text-xs text-zinc-500">Use {credentialChoice.name} to authenticate to {String(values.site ?? values.baseUrl ?? service.name)}.{credentialChoice.needsConsent ? ' The provider will ask for additional permissions.' : ''}</p>}
           {method && fields.length > 0 && <FieldsForm key={method.id} fields={credentialChoice ? fields.filter(field => field.type !== 'secret' && field.key !== 'username') : fields} values={values} onChange={setValues} idPrefix={`${service.id}-${method.id}`} />}
-          {error && <div role="alert"><Alert>{error}</Alert></div>}
+          {error && <div role="alert" className="[overflow-wrap:anywhere]"><Alert>{error}</Alert></div>}
           <div className="flex items-center justify-between gap-2 pt-1">
             {!initial.service ? (
               <Button variant="ghost" disabled={busy} onClick={() => setStep({ kind: 'pick' })}>
