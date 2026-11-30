@@ -33,3 +33,16 @@ test('browser owner reaps a TERM-resistant browser after its parent is hard-kill
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+for (const outcome of ['spawn-error', 'exit', 'signal'] as const) {
+  test(`browser owner forwards ${outcome} over IPC before exiting`, { timeout: 10000, skip: outcome === 'signal' && process.platform === 'win32' }, async () => {
+    const missing = path.join(os.tmpdir(), 'missing-browser-executable', 'browser');
+    const args = outcome === 'spawn-error' ? [missing] : [process.execPath, '-e', outcome === 'exit' ? 'process.exit(23)' : "process.kill(process.pid, 'SIGTERM')"];
+    const owner = spawn(process.execPath, [host, ...args], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe', 'ipc'] });
+    const messages: any[] = [];
+    owner.on('message', message => messages.push(message));
+    const [code] = await once(owner, 'exit');
+    assert.equal(code, outcome === 'spawn-error' ? 1 : 0);
+    assert.deepEqual(messages, [{ type: 'browser-lifecycle', event: outcome === 'spawn-error' ? outcome : 'exit', ...(outcome === 'spawn-error' ? {} : { code: outcome === 'exit' ? 23 : null, signal: outcome === 'signal' ? 'SIGTERM' : null }) }]);
+  });
+}

@@ -33,5 +33,27 @@ test('an unresponsive authentication browser is terminated and reaped before clo
 });
 test('spawn failure rejects control calls and resolves exit without leaking a child', async () => {
   const f = fixture(); f.child.emit('error', new Error('synthetic launch error'));
-  await assert.rejects(f.browser.call('Browser.getVersion'), { code: 'browser_closed' }); await f.browser.close(); await f.browser.exit;
+  await assert.rejects(f.browser.call('Browser.getVersion'), { code: 'browser_start_failed' }); await f.browser.close(); await f.browser.exit;
+});
+
+for (const event of ['pipe', 'monitor'] as const) test(`${event} failure reaches pending and subsequent calls with the same reason`, async () => {
+  const f = fixture(); await f.browser.ready();
+  // No response from now on: leave a command in flight when control is lost.
+  f.child.stdio[3]!.removeAllListeners('data');
+  const pending = f.browser.call('Fixture.wait');
+  const check = assert.rejects(pending, { code: 'browser_control_failed' });
+  if (event === 'pipe') f.child.stdio[4]!.emit('error', new Error('synthetic pipe error'));
+  else f.child.emit('message', { type: 'browser-lifecycle', event: 'control-error' });
+  await check;
+  const reason = await f.browser.failure;
+  await assert.rejects(f.browser.call('Browser.getVersion'), e => e === reason);
+  await f.browser.close();
+});
+
+test('a readiness timeout is a startup failure and cleanup still reaps the browser', async () => {
+  const f = fixture(); f.child.stdio[3]!.removeAllListeners('data');
+  const original = f.browser.call.bind(f.browser);
+  f.browser.call = (method, params, sessionId) => original(method, params, sessionId, 10);
+  await assert.rejects(f.browser.ready(), { code: 'browser_start_failed' });
+  await f.browser.close(); assert.equal(f.child.exitCode, 0);
 });

@@ -24,7 +24,12 @@ export class CDP {
   pending = new Map<number, any>(); listeners = new Set<(event: any) => void>();
   nextId = 0; buffer: Buffer = Buffer.alloc(0); closed = false;
   child: any; exit: Promise<unknown>; private closing?: Promise<void>;
+  // failure resolves (never rejects) so consumers can attach after termination.
+  failure: Promise<Error>; private terminal?: AdapterError; private finishFailure!: (error: Error) => void;
+  private readyState = false; private readiness?: Promise<void>;
+  private pipeDeadline?: ReturnType<typeof setTimeout>;
   constructor(executable: string, profile: string, { headless = false, extraArgs = [] as string[], spawnProcess = spawn } = {}) {
+    this.failure = new Promise(resolve => { this.finishFailure = resolve; });
     this.pending = new Map();
     this.listeners = new Set();
     this.nextId = 0;
@@ -45,11 +50,22 @@ export class CDP {
     this.child.once('exit', () => children.delete(this.child));
     this.child.once('error', () => children.delete(this.child));
     this.exit = new Promise(resolve => { this.child.once('exit', resolve); this.child.once('error', resolve); });
-    this.child.on('error', () => this.fail('Could not launch browser executable.'));
-    this.child.on('exit', () => this.fail('Browser closed. Reopen it with the login operation.'));
-    this.child.stdio[3].on('error', () => this.fail('Browser control pipe closed.'));
-    this.child.stdio[4].on('error', () => this.fail('Browser control pipe closed.'));
+    this.child.on('message', (message: any) => {
+      if (message?.type !== 'browser-lifecycle') return;
+      if (message.event === 'spawn-error') this.fail('browser_start_failed');
+      else if (message.event === 'control-error') this.fail('browser_control_failed');
+      else if (message.event === 'exit') this.fail(message.code === 0 && !message.signal ? 'browser_closed' : 'browser_exited');
+    });
+    this.child.on('error', () => this.fail('browser_start_failed'));
+    // IPC EOF follows the final lifecycle message on the same channel. Process
+    // exit alone can arrive before that message has been read.
+    if (spawnProcess === spawn) this.child.on('disconnect', () => this.fail('browser_control_failed'));
+    else this.child.on('exit', (code: number | null, signal: string | null) => this.fail(code === 0 && !signal ? 'browser_closed' : 'browser_exited'));
+    this.child.stdio[3].on('error', () => this.pipeFailed());
+    this.child.stdio[4].on('error', () => this.pipeFailed());
+    this.child.stdio[4].on('end', () => this.pipeFailed());
     this.child.stdio[4].on('data', (chunk: Buffer) => {
+      if (this.closed) return;
       this.buffer = Buffer.concat([this.buffer, chunk]);
       let end;
       while ((end = this.buffer.indexOf(0)) !== -1) {
@@ -66,19 +82,47 @@ export class CDP {
         clearTimeout(waiter.timer);
         this.pending.delete(message.id);
         if (message.error) waiter.reject(new AdapterError('browser_error', 'Authentication browser command failed.', 502));
-        else waiter.resolve(message.result);
+        else {
+          if (waiter.method === 'Browser.getVersion') this.readyState = true;
+          waiter.resolve(message.result);
+        }
       }
-      if (this.buffer.length > 8 * 1024 * 1024) this.fail('Browser response exceeded the limit.');
+      if (this.buffer.length > 8 * 1024 * 1024) this.fail('browser_control_failed');
     });
   }
 
-  fail(message: string) {
+  private pipeFailed() {
+    if (this.closed || this.pipeDeadline) return;
+    // Browsers can close CDP before finishing profile writes and exiting. Wait
+    // for the owner's exit record before treating a surviving process as loss
+    // of control; the grace period remains bounded for event-only operations.
+    this.pipeDeadline = setTimeout(() => this.fail('browser_control_failed'), 5000);
+  }
+
+  private fail(code: string) {
+    if (this.terminal) return;
+    if (!this.readyState) code = 'browser_start_failed';
+    const messages: Record<string, string> = {
+      browser_start_failed: 'Could not start the authentication browser. Close any windows using this profile and try again.',
+      browser_closed: 'Authentication browser closed. Try again to sign in.',
+      browser_exited: 'Authentication browser stopped unexpectedly. Try again.',
+      browser_control_failed: 'Lost contact with the authentication browser. Try again.',
+    };
+    this.terminal = new AdapterError(code, messages[code], 503);
     this.closed = true;
+    clearTimeout(this.pipeDeadline);
+    this.finishFailure(this.terminal);
     for (const waiter of this.pending.values()) {
       clearTimeout(waiter.timer);
-      waiter.reject(new AdapterError('browser_closed', message, 503));
+      waiter.reject(this.terminal);
     }
     this.pending.clear();
+  }
+
+  ready(): Promise<void> {
+    return this.readiness ??= this.call('Browser.getVersion', {}, undefined, process.platform === 'win32' ? 60_000 : 20_000)
+      .then(() => { if (this.terminal) throw this.terminal; })
+      .catch(() => { this.fail('browser_start_failed'); throw this.terminal; });
   }
 
   subscribe(listener: (event: any) => void) {
@@ -87,20 +131,21 @@ export class CDP {
   }
 
   call(method: string, params: any = {}, sessionId?: string, timeout = 20_000): Promise<any> {
-    if (this.closed) return Promise.reject(new AdapterError('browser_closed', 'Browser is closed.', 503));
+    if (this.closed) return Promise.reject(this.terminal);
     return new Promise((resolve, reject) => {
       const id = ++this.nextId;
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new AdapterError('browser_timeout', `${method} timed out.`, 504));
       }, timeout);
-      this.pending.set(id, { resolve, reject, timer });
-      this.child.stdio[3].write(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }) + '\0');
+      this.pending.set(id, { resolve, reject, timer, method });
+      try { this.child.stdio[3].write(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }) + '\0'); }
+      catch { this.pipeFailed(); }
     });
   }
 
   async page(url: string, browserContextId?: string) {
-    await this.call('Browser.getVersion', {}, undefined, process.platform === 'win32' ? 60_000 : 20_000);
+    await this.ready();
     const { targetId } = await this.call('Target.createTarget', { url, ...(browserContextId ? { browserContextId } : {}) });
     const { sessionId } = await this.call('Target.attachToTarget', { targetId, flatten: true });
     return new Page(this, sessionId, targetId);
@@ -117,7 +162,7 @@ export class CDP {
       clearTimeout(deadline);
       if (this.child.exitCode === null) { this.child.kill('SIGKILL'); await this.exit; }
     }
-    this.fail('Browser disposed.');
+    this.fail('browser_closed');
     this.listeners.clear();
   }
 }
