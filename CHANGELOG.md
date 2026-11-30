@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.17.2](https://github.com/tader/switchboard/compare/v0.17.1...v0.17.2) (2026-11-30)
+
+
+### Bug Fixes
+
+* show inline reconnect in compact connections ([#77](https://github.com/tader/switchboard/issues/77)) ([a91e04e](https://github.com/tader/switchboard/commit/a91e04ed21273c0bec84686a9860503d3b0033ed))
+
 ## [0.17.1](https://github.com/tader/switchboard/compare/v0.17.0...v0.17.1) (2026-11-27)
 
 
