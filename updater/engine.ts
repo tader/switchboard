@@ -92,7 +92,7 @@ function preparedDesktopRelease(dir: string, revision: string) {
   return true;
 }
 
-function snapshotDigest(root: string) {
+export function snapshotDigest(root: string) {
   const hash = createHash('sha256');
   const buffer = Buffer.allocUnsafe(1024 * 1024);
   function visit(relative: string) {
@@ -184,9 +184,9 @@ export class Controller {
     const confirmed = readJson<{ release: string }>(path.join(state, 'last-success.json'));
     const selected = this.current();
     if (confirmed && confirmed.release !== selected) return true;
-    const native = readJson<{ release: string; started: boolean; previous?: string }>(path.join(state, 'runtime-retention.json'));
+    const native = readJson<{ release: string; started: boolean; previous?: string; conflicts?: unknown[] }>(path.join(state, 'runtime-retention.json'));
     // Settings can restore the confirmed selection while keeping a failed candidate for recovery.
-    if (native && native.started !== true) return true;
+    if (native && (native.started !== true || native.conflicts?.length)) return true;
     return native?.release === selected && !!native.previous && !confirmed;
   }
   private finishRuntimeUpdate() {

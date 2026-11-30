@@ -13,3 +13,5 @@ CLAUDE.local.md
 native/activity-preview-store/build/
 
 !distribution/compose/compose.yaml
+
+/updater/native-sweep.node

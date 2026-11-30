@@ -1,5 +1,6 @@
 /** Native hosts speak newline JSON on private pipes. stdout never contains logs. */
 import readline from 'node:readline';
+import { finishNativeRetention, nativeRetentionVersion } from './native-retention.ts';
 import { Controller, acquireController, type Settings } from './engine.ts';
 
 let controller: Controller | undefined, release: (() => void) | undefined, quitting = false, busy = false, stopping = false, sequence = 0;
@@ -25,7 +26,15 @@ async function start(s: Settings) {
     const until = Date.now() + 90000;
     while (true) { try { const r = await fetch(s.appUrl + "/readyz", { signal: AbortSignal.timeout(1000) }); if (r.ok) break; } catch {} if (Date.now() > until) throw Error("Readiness timed out"); await new Promise(r => setTimeout(r, 200)); }
     const bootstrap = await ipc('bootstrap');
-    emit({ event: 'started', ...bootstrap });
+    emit({ event: 'started', ...bootstrap, nativeRetentionVersion });
+    if (nativeRetentionVersion === 3) {
+      try {
+        if (finishNativeRetention(s, controller.current(), controller.journal)) emit({ event: 'retention-warning' });
+      } catch {
+        console.error('Native runtime cleanup could not finish. It will retry after restart.');
+        emit({ event: 'retention-warning' });
+      }
+    }
     controller.pruneRuntimeArtifacts();
   } catch (e) { await controller.stop().catch(() => {}); controller = undefined; release?.(); release = undefined; throw e; }
 }
