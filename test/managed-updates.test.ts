@@ -13,6 +13,19 @@ import { runningBuild, eligible, selectTarget, bindTarget, imageDigest, type Tar
 import { Controller, acquireController, assertTarget, atomic, validateSettings, type Settings, type Journal } from '../updater/engine.ts';
 import { lockInstance } from '../server/updates/instance-lock.ts';
 
+// Load the packaged adapter before registering any fixtures. Otherwise a
+// top-level await can let the harness run teardown while more tests are loading.
+const packagedSweep: Sweep | undefined = process.env.SWITCHBOARD_TEST_RUNTIME
+  ? (await import(pathToFileURL(path.join(process.env.SWITCHBOARD_TEST_RUNTIME, 'updater/retention-sweep.ts')).href)).desktopSweep
+  : desktopSweep;
+if (process.env.SWITCHBOARD_TEST_RUNTIME) assert.ok(packagedSweep, 'Packaged desktop retention adapter is required');
+const installedSweep = packagedSweep && {
+  rootIdentity: packagedSweep.rootIdentity,
+  childIdentity: packagedSweep.childIdentity,
+  listChildren: packagedSweep.listChildren,
+  removeChild: packagedSweep.removeChild,
+};
+
 const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'managed-updates-'));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 const baseRevision = 'a'.repeat(40), revision = 'b'.repeat(40);
@@ -143,17 +156,6 @@ test('updater death recovers pre-open only, with no deployment replay', async ()
   journal.opened = true; atomic(path.join(s.stateDir, 'journal.json'), journal);
   const opened = new FakeController(s); await opened.recover(); assert.equal(opened.journal!.phase, 'recovery-required'); assert.ok(!opened.events.includes('stop'));
 });
-
-const packagedSweep: Sweep | undefined = process.env.SWITCHBOARD_TEST_RUNTIME
-  ? (await import(pathToFileURL(path.join(process.env.SWITCHBOARD_TEST_RUNTIME, 'updater/retention-sweep.ts')).href)).desktopSweep
-  : desktopSweep;
-if (process.env.SWITCHBOARD_TEST_RUNTIME) assert.ok(packagedSweep, 'Packaged desktop retention adapter is required');
-const installedSweep = packagedSweep && {
-  rootIdentity: packagedSweep.rootIdentity,
-  childIdentity: packagedSweep.childIdentity,
-  listChildren: packagedSweep.listChildren,
-  removeChild: packagedSweep.removeChild,
-};
 
 // Filesystem-backed test double for controller tests on hosts without the
 // native adapter. Packaged-runtime jobs run the same cases through native code.
