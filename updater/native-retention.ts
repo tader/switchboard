@@ -12,6 +12,7 @@ type Retention = Rollback & {
   baseline?: Rollback;
   conflicts?: Rollback[];
   sweepVersion?: number;
+  sweepRoots?: Record<string, string>;
   sweep?: { path: string; identity: string; rootIdentity: string }[];
 };
 
@@ -37,9 +38,14 @@ function readRecoveryPaths(state: string) {
     if (!/^[a-zA-Z0-9_-]{1,100}[.]json$/.test(name)) continue;
     const file = path.join(history, name);
     const record = stat(file)?.isFile() ? readJson<Journal>(file) : undefined;
-    if (!record || name !== record.job?.id + '.json') throw Error('Invalid updater history record');
+    if (!record || typeof record.phase !== 'string' || name !== record.job?.id + '.json') throw Error('Invalid updater history record');
     if (!terminal.has(record.phase)) {
-      protectedPaths.push(...[record.previous, record.target, record.backup].filter((p): p is string => typeof p === 'string'));
+      const refs = [record.previous, record.target, record.backup];
+      if (record.previous === undefined || refs.some(p => p !== undefined &&
+          (typeof p !== 'string' || !path.isAbsolute(p) || p.includes('\0')))) {
+        throw Error('Invalid unresolved updater reference');
+      }
+      protectedPaths.push(...refs.filter((p): p is string => p !== undefined));
     }
   }
   return protectedPaths;
@@ -51,15 +57,20 @@ export function sweepIdentity(file: string) {
   return `${info.dev}:${info.ino}:${info.birthtimeNs / 1_000_000_000n}:${info.birthtimeNs % 1_000_000_000n}`;
 }
 
-type Sweep = { removeChild(state: string, root: string, entry: string, rootIdentity: string, identity: string): number };
+type Sweep = {
+  removeChild(state: string, root: string, entry: string, rootIdentity: string, identity: string): number;
+  listChildren(state: string, root: string, rootIdentity: string): {
+    caseSensitive: boolean; entries: { name: string; identity: string }[];
+  } | null;
+};
 const sweep = (() => {
   if (process.platform !== 'darwin') return undefined;
   try { return createRequire(import.meta.url)('./native-sweep.node') as Sweep; }
   catch { return undefined; }
 })();
-export const nativeRetentionVersion = sweep ? 2 : 0;
+export const nativeRetentionVersion = sweep?.listChildren ? 3 : 0;
 
-function pathKey(file: string) { return path.resolve(file).normalize('NFC').toLowerCase(); }
+function pathKey(file: string) { return path.resolve(file).normalize('NFC'); }
 
 function pathKeys(file: string) {
   const absolute = path.resolve(file);
@@ -85,21 +96,21 @@ function pathKeys(file: string) {
 // controller lease. The running server owns the separate server lease.
 export function finishNativeRetention(s: Settings, current: string, journal?: Journal,
   remove?: (target: string) => void) {
-  if (!sweep) return;
+  if (!sweep?.listChildren) return;
   const state = s.stateDir;
   if (path.resolve(state) === path.parse(state).root || !stat(state)?.isDirectory()) return;
   const file = path.join(state, 'runtime-retention.json');
   if (!stat(file)?.isFile() || stat(path.join(state, 'runtime-install.json'))) return;
   const retention = readJson<Retention>(file);
-  if (!retention || retention.release !== current || (retention.sweepVersion !== undefined && retention.sweepVersion !== 2)) return;
+  if (!retention || retention.release !== current || (retention.sweepVersion !== undefined && ![2, 3].includes(retention.sweepVersion))) return;
   if (!retention.started) {
     retention.started = true;
     atomic(file, retention);
   }
-  // A v1 intent can record readiness, but only Swift may migrate its plan.
-  if (retention.sweepVersion !== 2) return;
-  const { release, previous, backup, snapshot, sweep: plan } = retention;
-  if (retention.conflicts?.length || !previous || !backup || !snapshot || !Array.isArray(plan)
+  // Older intents can record readiness, but only Swift may migrate their plan.
+  if (retention.sweepVersion !== 3) return;
+  const { release, previous, backup, snapshot, sweepRoots } = retention;
+  if (retention.conflicts?.length || !previous || !backup || !snapshot || !sweepRoots || typeof sweepRoots !== 'object' || Array.isArray(sweepRoots)
       || (journal && (!terminal.has(journal.phase)
         || (journal.phase === 'succeeded' && journal.job.id !== retention.coreJob)))) return;
   const backups = path.join(state, 'backups');
@@ -129,20 +140,35 @@ export function finishNativeRetention(s: Settings, current: string, journal?: Jo
   if (selected.backup && (!fs.existsSync(selected.backup) || fs.realpathSync(selected.backup) !== fs.realpathSync(backup))) return;
   const kept = [release, previous, backup, s.initialRelease, selected.previous, selected.backup, ...readRecoveryPaths(state)]
     .filter((p): p is string => !!p).flatMap(pathKeys);
+  let warning = false;
+  const plan: NonNullable<Retention['sweep']> = [];
+  for (const folder of ['backups', 'releases']) {
+    const rootIdentity = sweepRoots[folder];
+    if (typeof rootIdentity !== 'string') continue;
+    const root = path.join(state, folder);
+    if (!stat(root)) continue;
+    const inventory = sweep.listChildren(state, folder, rootIdentity);
+    if (!inventory) {
+      warning = true;
+      console.error('Skipping an unsafe or substituted updater sweep root.');
+      continue;
+    }
+    const fold = (value: string) => inventory.caseSensitive ? value : value.toLowerCase();
+    const protectedKeys = kept.map(fold);
+    for (const { name, identity } of inventory.entries) {
+      const keys = [pathKey(path.join(root, name)), pathKey(path.join(fs.realpathSync(root), name))].map(fold);
+      if (protectedKeys.some(p => keys.some(key => p === key || p.startsWith(key + path.sep)))) continue;
+      plan.push({ path: folder + '/' + name, identity, rootIdentity });
+    }
+  }
+  retention.sweep = plan;
+  atomic(file, retention);
   if (!sameRecord(observed, replacement)) atomic(successPath, replacement);
   const unfinished: typeof plan = [];
-  let warning = false;
   for (const artifact of plan) {
-    const match = /^(backups|releases)\/([^/]+)$/.exec(artifact.path);
-    if (!match || ['.', '..'].includes(match[2]!)) continue;
-    const folder = match[1]!, name = match[2]!;
-    const target = path.join(state, folder, name);
-    // Use the lexical entry path for the removal decision. A symlink's target
-    // is protected separately, but an unreferenced link can be unlinked.
-    const keys = [pathKey(target)];
-    const root = path.dirname(target);
-    if (stat(root)?.isDirectory()) keys.push(pathKey(path.join(fs.realpathSync(root), name)));
-    if (kept.some(p => keys.some(key => p === key || p.startsWith(key + path.sep)))) continue;
+    const [folder, name] = artifact.path.split('/') as [string, string];
+    const root = path.join(state, folder);
+    const target = path.join(root, name);
     try {
       const rootInfo = stat(root);
       if (!rootInfo) continue;

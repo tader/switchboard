@@ -8,11 +8,7 @@ import { test } from 'node:test';
 import { acquireController, atomic, snapshotDigest, type Journal, type Settings } from '../updater/engine.ts';
 import { finishNativeRetention, nativeRetentionVersion, sweepIdentity } from '../updater/native-retention.ts';
 
-const native = { skip: nativeRetentionVersion !== 2 };
-function planned(state: string, relative: string) {
-  const target = path.join(state, relative);
-  return { path: relative, identity: sweepIdentity(target)!, rootIdentity: sweepIdentity(path.dirname(target))! };
-}
+const native = { skip: nativeRetentionVersion !== 3 };
 function fixture(root: string) {
   const stateDir = path.join(root, 'state'), dataDir = path.join(root, 'data');
   const release = path.join(stateDir, 'releases', 'active'), previous = path.join(stateDir, 'releases', 'previous');
@@ -27,7 +23,7 @@ function fixture(root: string) {
   const pending = path.join(stateDir, 'runtime-retention.json');
   const success = path.join(stateDir, 'last-success.json');
   atomic(pending, { release, previous, backup, baseline, snapshot, started: false,
-    sweepVersion: 2, sweep: [planned(stateDir, 'releases/obsolete')] });
+    sweepVersion: 3, sweepRoots: { backups: sweepIdentity(path.join(stateDir, 'backups')), releases: sweepIdentity(path.join(stateDir, 'releases')) } });
   atomic(success, baseline);
   atomic(path.join(stateDir, 'current.json'), { release });
   const cancelled = { phase: 'cancelled', job: { id: 'new-cancelled-job' } } as Journal;
@@ -39,11 +35,9 @@ function fixture(root: string) {
 function addHistoryFixtures(f: ReturnType<typeof fixture>) {
   const history = path.join(f.stateDir, 'history');
   fs.mkdirSync(history);
-  const items: ReturnType<typeof planned>[] = [];
   function artifact(relative: string) {
     const target = path.join(f.stateDir, relative);
     fs.mkdirSync(target);
-    items.push(planned(f.stateDir, relative));
     return target;
   }
   function historyEntry(id: string, record: object) {
@@ -65,11 +59,10 @@ function addHistoryFixtures(f: ReturnType<typeof fixture>) {
   historyEntry(goodID, { phase: 'succeeded', backup: good });
   historyEntry(exportID, { phase: 'succeeded', backup: former });
   historyEntry(recoveryID, { phase: 'recovery-required', previous: heldRelease, target: heldRelease, backup: heldBackup });
-  const retention = JSON.parse(fs.readFileSync(f.pending, 'utf8'));
-  atomic(f.pending, { ...retention, sweep: [...items.filter(entry => entry.path !== 'releases/late-recovery'), ...retention.sweep,
-    items.find(entry => entry.path === 'releases/late-recovery')] });
   return { good, former, heldBackup, heldRelease, lateRelease,
-    protectLate: () => historyEntry('late', { phase: 'recovery-required', target: lateRelease, backup: heldBackup }) };
+    protectLate: () => historyEntry('late', { phase: 'recovery-required', previous: lateRelease, target: lateRelease }),
+    clearEarly: () => historyEntry(recoveryID, { phase: 'rolled-back', backup: heldBackup }) };
+
 }
 
 test('native retention resumes partial deletion after a different API job was cancelled', native, t => {
@@ -90,6 +83,9 @@ test('native retention resumes partial deletion after a different API job was ca
     assert.equal(JSON.parse(fs.readFileSync(f.success, 'utf8')).backup, f.backup);
   } finally { lease(); }
   history.protectLate();
+  history.clearEarly();
+  const lateLoose = path.join(f.stateDir, 'backups', '.late-loose');
+  fs.writeFileSync(lateLoose, 'late');
   const restarted = acquireController(f.settings);
   try {
     finishNativeRetention(f.settings, f.release, f.cancelled);
@@ -97,7 +93,8 @@ test('native retention resumes partial deletion after a different API job was ca
     assert.ok(fs.existsSync(f.previous) && fs.existsSync(f.backup));
     assert.ok(!fs.existsSync(history.good));
     assert.ok(!fs.existsSync(history.former));
-    assert.ok([history.heldBackup, history.heldRelease, history.lateRelease].every(target => fs.existsSync(target)));
+    assert.ok(!fs.existsSync(history.heldBackup) && !fs.existsSync(history.heldRelease));
+    assert.ok(!fs.existsSync(lateLoose) && fs.existsSync(history.lateRelease));
   } finally { restarted(); }
 });
 
@@ -147,6 +144,9 @@ test('the supervisor leaves legacy plans and unreadable recovery state untouched
     fs.mkdirSync(history);
     fs.writeFileSync(path.join(history, 'invalid.json'), '{');
     assert.throws(() => finishNativeRetention(f.settings, f.release, f.cancelled), SyntaxError);
+    atomic(path.join(history, 'invalid.json'), { job: { id: 'invalid' }, phase: 'recovery-required',
+      previous: f.previous, backup: { path: f.backup } });
+    assert.throws(() => finishNativeRetention(f.settings, f.release, f.cancelled), /Invalid unresolved updater reference/);
     assert.ok(fs.existsSync(f.obsolete));
     assert.deepEqual(JSON.parse(fs.readFileSync(f.success, 'utf8')), f.baseline);
   } finally { lease(); }
@@ -171,9 +171,6 @@ test('pinned sweep handles links, replacement, exact survivors and bytes', nativ
   fs.symlinkSync('absent', path.join(releases, 'dangling'));
   fs.symlinkSync('previous', path.join(releases, 'alias'));
   atomic(path.join(f.stateDir, 'current.json'), { release: f.release, previous: path.join(releases, 'alias') });
-  const pending = JSON.parse(fs.readFileSync(f.pending, 'utf8'));
-  const affected = ['backups/.loose', 'backups/manual', 'releases/link', 'releases/dangling', 'releases/alias'];
-  atomic(f.pending, { ...pending, sweep: [...pending.sweep, ...affected.map(relative => planned(f.stateDir, relative))] });
   const removable = [path.join(backups, '.loose'), path.join(backups, 'manual', 'payload')];
   const bytes = () => removable.reduce((total, file) => total + (fs.existsSync(file) ? fs.statSync(file).size : 0), 0);
   const before = bytes();
@@ -196,12 +193,14 @@ test('pinned sweep skips a substituted root and a replaced child', native, t => 
   const external = path.join(root, 'external');
   fs.mkdirSync(external);
   fs.writeFileSync(path.join(external, 'sentinel'), 'external');
-  const pending = JSON.parse(fs.readFileSync(f.pending, 'utf8'));
   const child = path.join(f.stateDir, 'backups', 'child');
   fs.mkdirSync(child);
-  atomic(f.pending, { ...pending, sweep: [...pending.sweep, planned(f.stateDir, 'backups/child')] });
-  fs.rmdirSync(child);
-  fs.symlinkSync(external, child);
+  const replace = (target: string) => {
+    if (target !== child) return;
+    fs.rmdirSync(child);
+    fs.symlinkSync(external, child);
+    throw Error('replacement before removal');
+  };
   // Keep active and previous usable while replacing the obsolete entry's root.
   const releases = path.join(f.stateDir, 'releases');
   const moved = path.join(root, 'old-releases');
@@ -209,7 +208,7 @@ test('pinned sweep skips a substituted root and a replaced child', native, t => 
   fs.symlinkSync(moved, releases);
   const lease = acquireController(f.settings);
   try {
-    finishNativeRetention(f.settings, f.release, f.cancelled);
+    finishNativeRetention(f.settings, f.release, f.cancelled, replace);
     assert.ok(fs.lstatSync(child).isSymbolicLink());
     assert.ok(fs.lstatSync(releases).isSymbolicLink());
     assert.ok(fs.existsSync(path.join(moved, 'obsolete')));
@@ -218,6 +217,22 @@ test('pinned sweep skips a substituted root and a replaced child', native, t => 
     assert.throws(() => fs.lstatSync(child), { code: 'ENOENT' });
     assert.ok(fs.existsSync(path.join(moved, 'obsolete')));
     assert.equal(fs.readFileSync(path.join(external, 'sentinel'), 'utf8'), 'external');
+  } finally { lease(); }
+});
+
+test('case-sensitive APFS reclaims case-only siblings of protected releases', {
+  skip: native.skip || !process.env.SWITCHBOARD_CASE_SENSITIVE_FIXTURE_ROOT
+}, t => {
+  const root = fs.mkdtempSync(path.join(process.env.SWITCHBOARD_CASE_SENSITIVE_FIXTURE_ROOT!, 'case-sweep-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const f = fixture(root);
+  const sibling = path.join(f.stateDir, 'releases', 'ACTIVE');
+  fs.mkdirSync(sibling);
+  const lease = acquireController(f.settings);
+  try {
+    finishNativeRetention(f.settings, f.release, f.cancelled);
+    assert.ok(fs.existsSync(f.release));
+    assert.ok(!fs.existsSync(sibling));
   } finally { lease(); }
 });
 

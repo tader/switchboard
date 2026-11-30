@@ -27,7 +27,7 @@ async function start(s: Settings) {
     while (true) { try { const r = await fetch(s.appUrl + "/readyz", { signal: AbortSignal.timeout(1000) }); if (r.ok) break; } catch {} if (Date.now() > until) throw Error("Readiness timed out"); await new Promise(r => setTimeout(r, 200)); }
     const bootstrap = await ipc('bootstrap');
     emit({ event: 'started', ...bootstrap, nativeRetentionVersion });
-    if (nativeRetentionVersion === 2) {
+    if (nativeRetentionVersion === 3) {
       try {
         if (finishNativeRetention(s, controller.current(), controller.journal)) emit({ event: 'retention-warning' });
       } catch {

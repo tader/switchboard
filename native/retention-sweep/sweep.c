@@ -110,9 +110,81 @@ invalid:
     return NULL;
 }
 
+static napi_value list_children(napi_env env, napi_callback_info info) {
+    size_t count = 3;
+    napi_value args[3], result, entries, value;
+    char values[3][1024];
+    if (napi_get_cb_info(env, info, &count, args, NULL, NULL) != napi_ok || count != 3) goto invalid;
+    for (size_t i = 0; i < count; i++) {
+        size_t bytes;
+        if (napi_get_value_string_utf8(env, args[i], NULL, 0, &bytes) != napi_ok ||
+            bytes == 0 || bytes >= sizeof values[i] ||
+            napi_get_value_string_utf8(env, args[i], values[i], sizeof values[i], NULL) != napi_ok ||
+            strlen(values[i]) != bytes) goto invalid;
+    }
+    if (values[0][0] != '/' || (strcmp(values[1], "backups") && strcmp(values[1], "releases"))) goto invalid;
+    int parent = open(values[0], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (parent < 0) goto failure;
+    int root = openat(parent, values[1], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat root_info;
+    char actual[128];
+    long sensitive = -1;
+    if (root >= 0 && fstat(root, &root_info) == 0 && same_mount(parent, root)) {
+        identity(&root_info, actual);
+        if (strcmp(actual, values[2]) == 0) sensitive = fpathconf(root, _PC_CASE_SENSITIVE);
+    }
+    close(parent);
+    if (sensitive < 0) {
+        if (root >= 0) close(root);
+        napi_get_null(env, &result);
+        return result;
+    }
+    DIR *stream = fdopendir(root);
+    if (!stream) { close(root); goto failure; }
+    napi_create_object(env, &result);
+    napi_create_array(env, &entries);
+    napi_get_boolean(env, sensitive != 0, &value);
+    napi_set_named_property(env, result, "caseSensitive", value);
+    napi_set_named_property(env, result, "entries", entries);
+    uint32_t index = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *member = readdir(stream);
+        if (!member) {
+            int error = errno;
+            closedir(stream);
+            if (error) goto failure;
+            return result;
+        }
+        if (!strcmp(member->d_name, ".") || !strcmp(member->d_name, "..")) continue;
+        struct stat child;
+        if (fstatat(root, member->d_name, &child, AT_SYMLINK_NOFOLLOW) < 0) {
+            if (errno == ENOENT) continue;
+            closedir(stream);
+            goto failure;
+        }
+        napi_value entry;
+        identity(&child, actual);
+        napi_create_object(env, &entry);
+        napi_create_string_utf8(env, member->d_name, member->d_namlen, &value);
+        napi_set_named_property(env, entry, "name", value);
+        napi_create_string_utf8(env, actual, NAPI_AUTO_LENGTH, &value);
+        napi_set_named_property(env, entry, "identity", value);
+        napi_set_element(env, entries, index++, entry);
+    }
+invalid:
+    napi_throw_type_error(env, NULL, "Invalid retention inventory arguments");
+    return NULL;
+failure:
+    napi_throw_error(env, NULL, "Could not enumerate updater root");
+    return NULL;
+}
+
 NAPI_MODULE_INIT() {
     napi_value callback;
     napi_create_function(env, "removeChild", NAPI_AUTO_LENGTH, remove_child, NULL, &callback);
     napi_set_named_property(env, exports, "removeChild", callback);
+    napi_create_function(env, "listChildren", NAPI_AUTO_LENGTH, list_children, NULL, &callback);
+    napi_set_named_property(env, exports, "listChildren", callback);
     return exports;
 }

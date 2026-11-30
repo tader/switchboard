@@ -48,7 +48,7 @@ with tempfile.TemporaryDirectory(prefix='switchboard-runtime-') as tmp:
     subprocess.run([str(stage / ('bin/node.exe' if a.platform == 'win32' else 'bin/node')), '--input-type=module', '-e', "await import('./updater/engine.ts');await import('hono');console.log('Independent runtime imports passed')"], cwd=stage, check=True)
     if a.platform == 'darwin':
         subprocess.run([str(stage / 'bin/node'), '--input-type=module', '-e',
-                        "if ((await import('./updater/native-retention.ts')).nativeRetentionVersion !== 2) process.exit(1)"],
+                        "if ((await import('./updater/native-retention.ts')).nativeRetentionVersion !== 3) process.exit(1)"],
                        cwd=stage, check=True)
     if a.platform == 'win32':
         # Exercise the packaged binary, not the build-tree copy, before advertising readiness.
