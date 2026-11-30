@@ -7,7 +7,7 @@ import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { DatabaseSync, backup } from 'node:sqlite';
 import { prepareRuntime, runtimeNode, runtimeSupportsPreviews, validateManifest, type RuntimeManifest } from './runtime.ts';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import type { Job } from '../server/updates/control.ts';
 import type { Target } from '../server/updates/releases.ts';
 
@@ -20,16 +20,20 @@ export interface Settings {
   compose?: { files: string[]; project: string; service: string; directory: string; sourceBuild?: boolean; dataVolume?: string; stateVolume?: string; privateNetwork?: boolean; previewVolume?: string };
 }
 export interface Journal {
-  job: Job; phase: string; previous: string; target?: string; backup?: string; opened?: boolean; successReported?: boolean;
+  job: Job; phase: string; previous: string; target?: string; backup?: string; opened?: boolean; successReported?: boolean; backupDigest?: string; backupIdentity?: string;
   failure?: { phase: string; reason: string };
   durations: Record<string, number>; startedAt: number; outageAt?: number;
+}
+function syncDirectory(directory: string) {
+  if (process.platform === 'win32') return;
+  const fd = fs.openSync(directory, 'r');
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 export function atomic(file: string, value: unknown) {
   const temp = `${file}.${process.pid}.tmp`;
   const fd = fs.openSync(temp, 'w', 0o600); fs.writeFileSync(fd, JSON.stringify(value, null, 2)); fs.fsyncSync(fd); fs.closeSync(fd);
   fs.renameSync(temp, file);
-  if (process.platform === 'win32') return;
-  const dir = fs.openSync(path.dirname(file), 'r'); try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
+  syncDirectory(path.dirname(file));
 }
 export function validateSettings(s: Settings) {
   if (!/^[\w-]{1,80}$/.test(s.instance) || !['checkout', 'compose', 'runtime'].includes(s.mode)) throw Error('Invalid instance or mode');
@@ -88,16 +92,54 @@ function preparedDesktopRelease(dir: string, revision: string) {
   return true;
 }
 
-function retiredRuntimeArtifact(dir: string, kind: 'releases' | 'backups') {
-  if (!/^\.api-retired-[a-zA-Z0-9]{6}$/.test(path.basename(dir))) return false;
-  const file = path.join(dir, 'retired.json');
-  if (!entry(file)?.isFile()) return false;
-  const record = readJson<{ kind: string; name: string }>(file);
-  const pattern = kind === 'releases' ? /^[a-f0-9]{40}$/ : /^[a-f0-9]{32}$/;
-  const payload = entry(path.join(dir, 'payload'));
-  return record?.kind === kind && typeof record.name === 'string' && pattern.test(record.name) &&
-    (!payload || payload.isDirectory()) &&
-    fs.readdirSync(dir).every(name => name === 'retired.json' || name === 'payload');
+function snapshotDigest(root: string) {
+  const hash = createHash('sha256');
+  const buffer = Buffer.allocUnsafe(1024 * 1024);
+  function visit(relative: string) {
+    const file = path.join(root, relative);
+    const stat = fs.lstatSync(file);
+    if (stat.isDirectory()) {
+      hash.update(JSON.stringify([relative, 'directory']));
+      for (const name of fs.readdirSync(file).sort()) visit(path.join(relative, name));
+    } else if (stat.isSymbolicLink()) {
+      hash.update(JSON.stringify([relative, 'link', fs.readlinkSync(file)]));
+    } else if (stat.isFile()) {
+      const contents = createHash('sha256');
+      const fd = fs.openSync(file, 'r');
+      try {
+        let bytes: number;
+        while ((bytes = fs.readSync(fd, buffer)) > 0) contents.update(buffer.subarray(0, bytes));
+      } finally { fs.closeSync(fd); }
+      hash.update(JSON.stringify([relative, 'file', contents.digest('hex')]));
+    } else {
+      throw Error('Unsupported snapshot entry');
+    }
+  }
+  visit('');
+  return hash.digest('hex');
+}
+
+function directoryIdentity(file: string) {
+  const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (stat?.isDirectory() && stat.ino !== 0n) return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+}
+
+function finishRetirement(recordFile: string) {
+  if (!entry(recordFile)?.isFile()) return;
+  const record = readJson<{ container: string; payload: string }>(recordFile);
+  if (!record || typeof record.container !== 'string' || typeof record.payload !== 'string') return;
+  const container = recordFile.slice(0, -'.json'.length);
+  if (entry(container)) {
+    if (directoryIdentity(container) !== record.container) return;
+    const payload = path.join(container, 'payload');
+    if (entry(payload)) {
+      if (directoryIdentity(payload) !== record.payload) return;
+      fs.rmSync(payload, { recursive: true, force: true });
+    }
+    fs.rmdirSync(container);
+  }
+  syncDirectory(path.dirname(recordFile));
+  fs.rmSync(recordFile);
 }
 
 export class Controller {
@@ -135,6 +177,16 @@ export class Controller {
   protected desktopRuntime() {
     return this.s.mode === 'runtime' && (process.platform === 'darwin' || process.platform === 'win32');
   }
+  private pendingDesktopSelection() {
+    if (!this.desktopRuntime()) return false;
+    const state = this.s.stateDir;
+    if (entry(path.join(state, 'runtime-install.json'))) return true;
+    const confirmed = readJson<{ release: string }>(path.join(state, 'last-success.json'));
+    const selected = this.current();
+    if (confirmed && confirmed.release !== selected) return true;
+    const native = readJson<{ release: string; started: boolean; previous?: string }>(path.join(state, 'runtime-retention.json'));
+    return native?.release === selected && (!native.started || (!!native.previous && !confirmed));
+  }
   private finishRuntimeUpdate() {
     if (!this.desktopRuntime()) return;
     const j = this.journal!;
@@ -155,13 +207,15 @@ export class Controller {
     const j = this.journal;
     if (j?.phase !== 'succeeded' || !j.successReported) return;
     const state = this.s.stateDir;
-    if (entry(path.join(state, 'runtime-install.json'))) return;
+    if (this.pendingDesktopSelection()) return;
     const success = readJson<{ jobId: string; previous: string; release: string; backup: string }>(path.join(state, 'last-success.json'));
     // A Settings install or manual recovery may have selected a different runtime.
     const current = readJson<{ release: string; previous?: string; backup?: string }>(path.join(state, 'current.json'));
     if (!success || !j.backup || success.jobId !== j.job.id || success.release !== j.target ||
         success.previous !== j.previous || success.backup !== j.backup || current?.release !== success.release ||
-        ![success.release, success.previous, success.backup].every(p => entry(p)?.isDirectory())) return;
+        ![success.release, success.previous, success.backup].every(p => entry(p)?.isDirectory()) ||
+        !j.backupIdentity || directoryIdentity(success.backup) !== j.backupIdentity ||
+        !j.backupDigest || snapshotDigest(success.backup) !== j.backupDigest) return;
 
     const protectedPaths = [this.s.initialRelease, current.release, current.previous, current.backup, success.previous, success.backup];
     const backups = new Set<string>();
@@ -190,25 +244,31 @@ export class Controller {
       for (const name of fs.readdirSync(root)) {
         const candidate = path.join(root, name);
         try {
-          if (!entry(candidate)?.isDirectory()) continue;
-          const keys = [pathKey(candidate), pathKey(fs.realpathSync(candidate))];
+          const retirement = /^\.api-retired-[a-zA-Z0-9]{6}\.json$/.test(name);
+          const directory = retirement ? candidate.slice(0, -'.json'.length) : candidate;
+          const keys = [pathKey(directory), ...(entry(directory)?.isDirectory() ? [pathKey(fs.realpathSync(directory))] : [])];
           if (keep.some(p => keys.some(key => p === key || p.startsWith(key + path.sep)))) continue;
-          // The proof sits beside the payload, so a partial delete cannot remove it first.
-          let retired = candidate;
-          if (!retiredRuntimeArtifact(candidate, kind)) {
-            if (kind === 'backups') {
-              const control = path.join(candidate, 'update-control.json');
-              // A history path alone cannot distinguish a replacement at the same name.
-              if (!backups.has(name) || !entry(control)?.isFile() ||
-                  readJson<{ job?: { id: string } }>(control)?.job?.id !== name) continue;
-            } else if (!preparedDesktopRelease(candidate, name)) continue;
-            retired = fs.mkdtempSync(path.join(root, '.api-retired-'));
-            atomic(path.join(retired, 'retired.json'), { kind, name });
-            fs.renameSync(candidate, path.join(retired, 'payload'));
+          if (retirement) {
+            finishRetirement(candidate);
+            continue;
           }
-          fs.rmSync(path.join(retired, 'payload'), { recursive: true, force: true });
-          fs.rmSync(path.join(retired, 'retired.json'));
-          fs.rmdirSync(retired);
+          if (!entry(candidate)?.isDirectory()) continue;
+          if (kind === 'backups') {
+            const control = path.join(candidate, 'update-control.json');
+            // A history path alone cannot distinguish a replacement at the same name.
+            if (!backups.has(name) || !entry(control)?.isFile() ||
+                readJson<{ job?: { id: string } }>(control)?.job?.id !== name) continue;
+          } else if (!preparedDesktopRelease(candidate, name)) continue;
+          const payload = directoryIdentity(candidate);
+          if (!payload) continue;
+          const retired = fs.mkdtempSync(path.join(root, '.api-retired-'));
+          const container = directoryIdentity(retired);
+          if (!container) { fs.rmdirSync(retired); continue; }
+          // Persist the original identities outside the container before moving the payload.
+          const recordFile = retired + '.json';
+          atomic(recordFile, { container, payload });
+          fs.renameSync(candidate, path.join(retired, 'payload'));
+          finishRetirement(recordFile);
         } catch {
           console.error('An obsolete desktop runtime artifact could not be removed. Cleanup will retry.');
         }
@@ -517,7 +577,16 @@ export class Controller {
     const restrict = (p: string) => { const st = fs.lstatSync(p); if (st.isSymbolicLink()) return; fs.chmodSync(p, st.isDirectory() ? 0o700 : 0o600 | (st.mode & 0o100)); if (st.isDirectory()) for (const name of fs.readdirSync(p)) restrict(path.join(p, name)); }; restrict(dir);
     fs.rmSync(path.join(dir, '.server-lock'), { force: true });
     const sync = (p: string) => { const st = fs.lstatSync(p); if (st.isSymbolicLink()) return; if (st.isDirectory()) for (const n of fs.readdirSync(p)) sync(path.join(p, n)); if (process.platform === 'win32' && st.isDirectory()) return; const fd = fs.openSync(p, 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); } }; sync(dir);
-    this.journal!.backup = dir; this.save();
+    const j = this.journal!;
+    j.backup = dir;
+    if (this.desktopRuntime()) {
+      try {
+        syncDirectory(path.dirname(dir));
+        j.backupIdentity = directoryIdentity(dir);
+        j.backupDigest = snapshotDigest(dir);
+      } catch { console.error('Desktop runtime snapshot could not be verified for retention. Older artifacts will be kept.'); }
+    }
+    this.save();
   }
   async rollback() {
     const j = this.journal!;
@@ -558,6 +627,7 @@ export class Controller {
     return poll;
   }
   async execute(job: Job) {
+    if (this.pendingDesktopSelection()) return;
     if (!/^[a-zA-Z0-9_-]{1,100}$/.test(job.id)) throw Error('Invalid job identity');
     assertTarget(job.target);
     if (this.journal?.phase === 'recovery-required') throw Error('Owner recovery is required');
