@@ -42,7 +42,10 @@ that specific test process was terminated to finish collecting the run. These
 areas are outside the browser implementation. Credential-peer and metadata
 certificate tests subsequently passed in isolation on both the changed source
 and a clean HEAD snapshot (three tests per run). The upgrade rehearsal timed
-out again in an isolated rerun; it remains an open verification limitation. An earlier default-concurrency run under Node 26.8.1 also had
+out in an initial isolated rerun, then passed alone with `--test-force-exit` on
+both the clean snapshot and the changed source (one test per run). Thus all four
+checks from the failing/cancelled files passed separately; the full suite was
+not rerun after that. An earlier default-concurrency run under Node 26.8.1 also had
 multiple startup/time-limit failures and was interrupted.
 
 ## Desktop rehearsal
