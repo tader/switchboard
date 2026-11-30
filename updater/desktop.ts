@@ -28,8 +28,12 @@ async function start(s: Settings) {
     const bootstrap = await ipc('bootstrap');
     emit({ event: 'started', ...bootstrap, nativeRetentionVersion });
     if (nativeRetentionVersion === 2) {
-      try { finishNativeRetention(s, controller.current(), controller.journal); }
-      catch { console.error('Native runtime cleanup could not finish. It will retry after restart.'); }
+      try {
+        if (finishNativeRetention(s, controller.current(), controller.journal)) emit({ event: 'retention-warning' });
+      } catch {
+        console.error('Native runtime cleanup could not finish. It will retry after restart.');
+        emit({ event: 'retention-warning' });
+      }
     }
     controller.pruneRuntimeArtifacts();
   } catch (e) { await controller.stop().catch(() => {}); controller = undefined; release?.(); release = undefined; throw e; }

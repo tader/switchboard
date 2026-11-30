@@ -125,10 +125,13 @@ export function finishNativeRetention(s: Settings, current: string, journal?: Jo
   if (!stat(currentFile)?.isFile()) return;
   const selected = readJson<Rollback>(currentFile);
   if (selected?.release !== release) return;
+  if (selected.previous && (!fs.existsSync(selected.previous) || fs.realpathSync(selected.previous) !== fs.realpathSync(previous))) return;
+  if (selected.backup && (!fs.existsSync(selected.backup) || fs.realpathSync(selected.backup) !== fs.realpathSync(backup))) return;
   const kept = [release, previous, backup, s.initialRelease, selected.previous, selected.backup, ...readRecoveryPaths(state)]
     .filter((p): p is string => !!p).flatMap(pathKeys);
   if (!sameRecord(observed, replacement)) atomic(successPath, replacement);
   const unfinished: typeof plan = [];
+  let warning = false;
   for (const artifact of plan) {
     const match = /^(backups|releases)\/([^/]+)$/.exec(artifact.path);
     if (!match || ['.', '..'].includes(match[2]!)) continue;
@@ -144,6 +147,7 @@ export function finishNativeRetention(s: Settings, current: string, journal?: Jo
       const rootInfo = stat(root);
       if (!rootInfo) continue;
       if (!rootInfo.isDirectory() || sweepIdentity(root) !== artifact.rootIdentity) {
+        warning = true;
         console.error('Skipping an unsafe or substituted updater sweep root.');
         continue;
       }
@@ -157,6 +161,7 @@ export function finishNativeRetention(s: Settings, current: string, journal?: Jo
       else if (sweep.removeChild(state, folder, name, artifact.rootIdentity, artifact.identity)) throw Error('Removal failed');
     } catch {
       unfinished.push(artifact);
+      warning = true;
       console.error('An updater artifact could not be removed. Cleanup will retry.');
     }
   }
@@ -166,4 +171,5 @@ export function finishNativeRetention(s: Settings, current: string, journal?: Jo
   } else {
     fs.rmSync(file);
   }
+  return warning;
 }

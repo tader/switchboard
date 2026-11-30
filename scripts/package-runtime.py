@@ -15,7 +15,8 @@ version = json.loads((root / 'package.json').read_text())['version']
 with tempfile.TemporaryDirectory(prefix='switchboard-runtime-') as tmp:
     stage = pathlib.Path(tmp) / 'runtime'; stage.mkdir()
     for name in ['server', 'plugins', 'docs', 'updater', 'shared']:
-        shutil.copytree(root / name, stage / name, symlinks=False)
+        ignore = shutil.ignore_patterns("native-sweep.node") if name == "updater" else None
+        shutil.copytree(root / name, stage / name, symlinks=False, ignore=ignore)
     if a.platform == 'win32':
         adapter = root / 'native/activity-preview-store/build/Release/preview_store.node'
         if not adapter.is_file(): raise SystemExit('Build the Windows preview filesystem adapter on the matching runner first')
