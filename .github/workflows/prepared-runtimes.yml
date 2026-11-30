@@ -50,6 +50,7 @@ jobs:
 
   windows-runtime:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - {runner: windows-latest, arch: x64}

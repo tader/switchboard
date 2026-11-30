@@ -625,16 +625,20 @@ test('desktop retention on Windows removes case- and Unicode-distinct siblings a
   const releases = path.join(s.stateDir, 'releases');
   const disk = path.join(tmp, 'retention-fixture.vhdx');
   const mount = path.join(releases, 'nested-volume');
+  const mountPath = mount + path.sep;
   const script = path.join(tmp, 'retention-diskpart.txt');
+  function command(program: string, ...args: string[]) {
+    return spawnSync(program, args, { encoding: 'utf8', timeout: 90_000 });
+  }
   function run(program: string, ...args: string[]) {
-    const result = spawnSync(program, args, { encoding: 'utf8', timeout: 90_000 });
+    const result = command(program, ...args);
     assert.equal(result.status, 0, result.error?.message ?? result.stdout + result.stderr);
     return result.stdout;
   }
-  function diskpart(...lines: string[]) {
+  function diskpartScript(...lines: string[]) {
     fs.writeFileSync(script, lines.join('\r\n') + '\r\n');
-    return run('diskpart.exe', '/s', script);
   }
+  let testFailed = false;
   try {
     fs.mkdirSync(backups);
     run('fsutil.exe', 'file', 'setCaseSensitiveInfo', backups, 'enable');
@@ -650,9 +654,10 @@ test('desktop retention on Windows removes case- and Unicode-distinct siblings a
       });
     }
     fs.mkdirSync(mount);
-    diskpart(`create vdisk file="${disk}" maximum=64 type=expandable`, `select vdisk file="${disk}"`, 'attach vdisk',
+    diskpartScript(`create vdisk file="${disk}" maximum=64 type=expandable`, `select vdisk file="${disk}"`, 'attach vdisk',
       'create partition primary', 'format fs=ntfs quick', `assign mount="${mount}"`);
-    assert.match(run('mountvol.exe', mount, '/L'), /Volume\{/i);
+    run('diskpart.exe', '/s', script);
+    assert.match(run('mountvol.exe', mountPath, '/L'), /Volume\{/i);
     fs.writeFileSync(path.join(mount, 'sentinel'), 'mounted volume');
     fs.writeFileSync(path.join(releases, 'ordinary-sibling'), 'obsolete');
     const c = new DesktopRetentionController(s);
@@ -661,13 +666,26 @@ test('desktop retention on Windows removes case- and Unicode-distinct siblings a
     assert.deepEqual(fs.readdirSync(backups).sort(), [...activeNames, path.basename(c.journal!.backup!)].sort());
     assert.equal(fs.readFileSync(path.join(mount, 'sentinel'), 'utf8'), 'mounted volume');
     assert.ok(!fs.existsSync(path.join(releases, 'ordinary-sibling')));
+  } catch (error) {
+    testFailed = true;
+    throw error;
   } finally {
     try {
       if (fs.existsSync(disk)) {
-        try {
-          if (spawnSync('mountvol.exe', [mount, '/L']).status === 0) run('mountvol.exe', mount, '/D');
-        } finally { diskpart(`select vdisk file="${disk}"`, 'detach vdisk'); }
+        const volume = command('mountvol.exe', mountPath, '/L');
+        if (/Volume\{/i.test(volume.stdout ?? '')) run('mountvol.exe', mountPath, '/D');
+        diskpartScript(`select vdisk file="${disk}"`, 'detach vdisk');
+        const detached = command('diskpart.exe', '/s', script);
+        if (detached.status !== 0 && !/already detached/i.test(detached.stdout ?? '')) {
+          throw Error(detached.error?.message ?? detached.stdout + detached.stderr);
+        }
+        // A failed setup can leave a detached volume's empty mount directory.
+        if (fs.lstatSync(mount, { throwIfNoEntry: false })?.isSymbolicLink()) fs.rmdirSync(mount);
+        fs.rmSync(disk, { force: true });
       }
+    } catch (error) {
+      if (!testFailed) throw error;
+      console.error('Could not clean up the mounted test volume:', error);
     } finally { unlock(); }
   }
 });
