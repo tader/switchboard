@@ -6,7 +6,7 @@ import net from 'node:net';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { DatabaseSync, backup } from 'node:sqlite';
-import { prepareRuntime, runtimeNode, runtimeSupportsPreviews } from './runtime.ts';
+import { prepareRuntime, runtimeNode, runtimeSupportsPreviews, validateManifest, type RuntimeManifest } from './runtime.ts';
 import { randomBytes } from 'node:crypto';
 import type { Job } from '../server/updates/control.ts';
 import type { Target } from '../server/updates/releases.ts';
@@ -20,7 +20,7 @@ export interface Settings {
   compose?: { files: string[]; project: string; service: string; directory: string; sourceBuild?: boolean; dataVolume?: string; stateVolume?: string; privateNetwork?: boolean; previewVolume?: string };
 }
 export interface Journal {
-  job: Job; phase: string; previous: string; target?: string; backup?: string; opened?: boolean;
+  job: Job; phase: string; previous: string; target?: string; backup?: string; opened?: boolean; successReported?: boolean;
   failure?: { phase: string; reason: string };
   durations: Record<string, number>; startedAt: number; outageAt?: number;
 }
@@ -77,6 +77,29 @@ export async function assertListenAvailable(host: string, port: number) {
   const socket = net.createServer();
   await new Promise<void>((resolve, reject) => { socket.once('error', () => reject(Error('The listen address or port is unavailable; stop the existing listener or choose another port'))); socket.listen(port, host, () => socket.close(() => resolve())); });
 }
+function entry(file: string) { return fs.lstatSync(file, { throwIfNoEntry: false }); }
+
+function preparedDesktopRelease(dir: string, revision: string) {
+  if (!/^[a-f0-9]{40}$/.test(revision) || !entry(path.join(dir, '.prepared'))?.isFile() ||
+      !entry(path.join(dir, 'runtime.json'))?.isFile()) return false;
+  const manifest = readJson<RuntimeManifest>(path.join(dir, 'runtime.json'));
+  if (!manifest || !/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(manifest.version)) return false;
+  validateManifest(manifest, { revision, version: manifest.version });
+  return true;
+}
+
+function retiredRuntimeArtifact(dir: string, kind: 'releases' | 'backups') {
+  if (!/^\.api-retired-[a-zA-Z0-9]{6}$/.test(path.basename(dir))) return false;
+  const file = path.join(dir, 'retired.json');
+  if (!entry(file)?.isFile()) return false;
+  const record = readJson<{ kind: string; name: string }>(file);
+  const pattern = kind === 'releases' ? /^[a-f0-9]{40}$/ : /^[a-f0-9]{32}$/;
+  const payload = entry(path.join(dir, 'payload'));
+  return record?.kind === kind && typeof record.name === 'string' && pattern.test(record.name) &&
+    (!payload || payload.isDirectory()) &&
+    fs.readdirSync(dir).every(name => name === 'retired.json' || name === 'payload');
+}
+
 export class Controller {
   s: Settings;
   journal?: Journal;
@@ -109,6 +132,89 @@ export class Controller {
     return r.json();
   }
   async report(state: string) { if (!this.journal) return; this.journal.phase = state; this.save(); return this.api('report', { id: this.journal.job.id, state, durations: this.journal.durations }); }
+  protected desktopRuntime() {
+    return this.s.mode === 'runtime' && (process.platform === 'darwin' || process.platform === 'win32');
+  }
+  private finishRuntimeUpdate() {
+    if (!this.desktopRuntime()) return;
+    const j = this.journal!;
+    if (!j.successReported) {
+      j.successReported = true;
+      try { this.save(); }
+      catch { j.successReported = false; console.error('Desktop runtime cleanup confirmation could not be recorded.'); return; }
+    }
+    this.pruneRuntimeArtifacts();
+  }
+  // Called by the desktop supervisor under its controller lease, after startup.
+  pruneRuntimeArtifacts() {
+    if (!this.desktopRuntime()) return;
+    try { this.removeObsoleteRuntimeArtifacts(); }
+    catch { console.error('Desktop runtime cleanup could not finish. It will retry on a later startup or successful upgrade.'); }
+  }
+  private removeObsoleteRuntimeArtifacts() {
+    const j = this.journal;
+    if (j?.phase !== 'succeeded' || !j.successReported) return;
+    const state = this.s.stateDir;
+    if (entry(path.join(state, 'runtime-install.json'))) return;
+    const success = readJson<{ jobId: string; previous: string; release: string; backup: string }>(path.join(state, 'last-success.json'));
+    // A Settings install or manual recovery may have selected a different runtime.
+    const current = readJson<{ release: string; previous?: string; backup?: string }>(path.join(state, 'current.json'));
+    if (!success || !j.backup || success.jobId !== j.job.id || success.release !== j.target ||
+        success.previous !== j.previous || success.backup !== j.backup || current?.release !== success.release ||
+        ![success.release, success.previous, success.backup].every(p => entry(p)?.isDirectory())) return;
+
+    const protectedPaths = [this.s.initialRelease, current.release, current.previous, current.backup, success.previous, success.backup];
+    const backups = new Set<string>();
+    const history = path.join(state, 'history');
+    if (!entry(history)?.isDirectory()) return;
+    for (const name of fs.readdirSync(history)) {
+      if (!/^[a-zA-Z0-9_-]{1,100}\.json$/.test(name)) continue;
+      const file = path.join(history, name);
+      if (!entry(file)?.isFile()) continue;
+      const record = readJson<Journal>(file);
+      if (!record || name !== `${record.job?.id}.json`) throw Error('Invalid updater history');
+      if (!['succeeded', 'rolled-back', 'failed', 'cancelled'].includes(record.phase)) {
+        protectedPaths.push(record.previous, record.target, record.backup);
+      } else if (/^[a-f0-9]{32}$/.test(record.job.id) &&
+          record.backup === path.join(state, 'backups', record.job.id)) {
+        backups.add(record.job.id);
+      }
+    }
+    // Fold case and Unicode aliases conservatively on both desktop platforms.
+    const pathKey = (p: string) => path.resolve(p).normalize('NFC').toLowerCase();
+    const keep = protectedPaths.filter((p): p is string => typeof p === 'string').flatMap(p =>
+      [pathKey(p), ...(fs.existsSync(p) ? [pathKey(fs.realpathSync(p))] : [])]);
+    for (const kind of ['releases', 'backups'] as const) {
+      const root = path.join(state, kind);
+      if (!entry(root)?.isDirectory()) continue;
+      for (const name of fs.readdirSync(root)) {
+        const candidate = path.join(root, name);
+        try {
+          if (!entry(candidate)?.isDirectory()) continue;
+          const keys = [pathKey(candidate), pathKey(fs.realpathSync(candidate))];
+          if (keep.some(p => keys.some(key => p === key || p.startsWith(key + path.sep)))) continue;
+          // The proof sits beside the payload, so a partial delete cannot remove it first.
+          let retired = candidate;
+          if (!retiredRuntimeArtifact(candidate, kind)) {
+            if (kind === 'backups') {
+              const control = path.join(candidate, 'update-control.json');
+              // A history path alone cannot distinguish a replacement at the same name.
+              if (!backups.has(name) || !entry(control)?.isFile() ||
+                  readJson<{ job?: { id: string } }>(control)?.job?.id !== name) continue;
+            } else if (!preparedDesktopRelease(candidate, name)) continue;
+            retired = fs.mkdtempSync(path.join(root, '.api-retired-'));
+            atomic(path.join(retired, 'retired.json'), { kind, name });
+            fs.renameSync(candidate, path.join(retired, 'payload'));
+          }
+          fs.rmSync(path.join(retired, 'payload'), { recursive: true, force: true });
+          fs.rmSync(path.join(retired, 'retired.json'));
+          fs.rmdirSync(retired);
+        } catch {
+          console.error('An obsolete desktop runtime artifact could not be removed. Cleanup will retry.');
+        }
+      }
+    }
+  }
   async tick() {
     const poll = await this.api('poll', {});
     if (poll.protocol !== 1) throw Error('Incompatible application');
@@ -117,6 +223,7 @@ export class Controller {
     const terminal = ['succeeded', 'rolled-back', 'failed', 'cancelled', 'recovery-required'];
     if (this.journal?.job.id === job.id && terminal.includes(this.journal.phase)) {
       if (job.state !== this.journal.phase) await this.report(this.journal.phase);
+      if (this.journal.phase === 'succeeded' && !this.journal.successReported) this.finishRuntimeUpdate();
       return;
     }
     if (terminal.includes(job.state)) return;
@@ -434,7 +541,10 @@ export class Controller {
       // Rollback startup also crosses an external-side-effect boundary.
       j.opened = true; this.save(); await this.api('open', {});
       if (this.s.mode === 'compose') this.override(j.previous, false);
-      atomic(path.join(this.s.stateDir, 'current.json'), { release: j.previous });
+      // A pre-open failure leaves any native Settings rollback metadata valid.
+      if (!this.desktopRuntime() || this.current() !== j.previous) {
+        atomic(path.join(this.s.stateDir, 'current.json'), { release: j.previous });
+      }
       j.durations.total = Date.now() - j.startedAt; if (j.outageAt) j.durations.outage = Date.now() - j.outageAt;
       await this.report('rolled-back');
     } catch (error) { j.failure = { phase: 'rollback', reason: error instanceof Error ? error.message.slice(0, 500) : 'Rollback failed' }; this.save(); await this.report('recovery-required').catch(() => {}); }
@@ -488,7 +598,9 @@ export class Controller {
     } catch (error) {
       this.journal.failure = { phase: this.journal.phase, reason: error instanceof Error ? error.message.slice(0, 500) : 'Controller operation failed' }; this.save();
       if (cutover || this.journal.opened) await this.rollback(); else await this.report('failed').catch(() => {});
+      return;
     }
+    this.finishRuntimeUpdate();
   }
   async recover() {
     const j = this.journal; if (!j || ['succeeded', 'rolled-back', 'failed', 'cancelled', 'recovery-required'].includes(j.phase)) return;

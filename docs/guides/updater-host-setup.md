@@ -170,7 +170,7 @@ If validation fails before preparation, the page reports that the installation c
 
 ## Recovery
 
-Completed job records remain under `history/`; `last-success.json` identifies the last successful upgrade and its backup. The owner-only `journal.json` identifies the previous and candidate releases, job phase, backup and whether normal operation may have opened. Retain the previous release/image and last successful backup. No automatic cleanup deletes these recovery assets.
+Completed job records remain under `history/`; `last-success.json` identifies the last successful upgrade and its backup. The owner-only `journal.json` identifies the previous and candidate releases, job phase, backup and whether normal operation may have opened. Retain the previous release/image and last successful backup. After a successful API-driven desktop upgrade on macOS or Windows, the updater can remove obsolete prepared runtimes and recorded snapshots. It keeps the running supervisor’s runtime, the active release and its immediate rollback release and snapshot.
 
 If startup fails **before** the opening boundary, the controller stops the candidate, preserves failed data, restores the matching full snapshot and previous release/image, checks staged readiness and opens the old release. Old binaries refuse a database schema newer than they support.
 
