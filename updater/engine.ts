@@ -86,13 +86,14 @@ function entry(file: string) { return fs.lstatSync(file, { throwIfNoEntry: false
 
 type Selection = { release: string; previous?: string; backup?: string; jobId?: string };
 
-export function readRecoveryPaths(state: string, expected?: Selection) {
+export function readRecoveryPaths(state: string, expected?: Selection, firstInstall?: string) {
   const history = path.join(state, 'history');
   const directory = entry(history);
   if (!directory && !expected) return [];
   if (!directory?.isDirectory()) throw Error('Invalid updater history directory');
   const protectedPaths: string[] = [];
   let acknowledged = !expected;
+  const successful: Journal[] = [];
   for (const name of fs.readdirSync(history)) {
     if (!/^[a-zA-Z0-9_-]{1,100}[.]json$/.test(name)) continue;
     const file = path.join(history, name);
@@ -101,6 +102,10 @@ export function readRecoveryPaths(state: string, expected?: Selection) {
     if (record.job.id === expected?.jobId) {
       acknowledged = record.phase === 'succeeded' && record.successReported === true &&
         record.previous === expected.previous && record.target === expected.release && record.backup === expected.backup;
+    }
+    if (firstInstall !== undefined && record.phase === 'succeeded') {
+      if (!Number.isFinite(record.startedAt)) throw Error('Invalid updater success history timestamp');
+      successful.push(record);
     }
     if (!['succeeded', 'rolled-back', 'failed', 'cancelled'].includes(record.phase)) {
       const refs = [record.previous, record.target, record.backup];
@@ -112,6 +117,22 @@ export function readRecoveryPaths(state: string, expected?: Selection) {
     }
   }
   if (!acknowledged) throw Error('Missing acknowledged updater history');
+  if (firstInstall !== undefined) {
+    // Walk backward from the confirmed selection through consecutive successful
+    // jobs. A missing or unacknowledged transition cannot be skipped.
+    successful.sort((a, b) => b.startedAt - a.startedAt);
+    let release = expected?.release;
+    for (const [index, record] of successful.entries()) {
+      if ((index === 0 && record.job.id !== expected?.jobId) ||
+          successful[index + 1]?.startedAt === record.startedAt ||
+          record.successReported !== true || record.target !== release ||
+          typeof record.previous !== 'string' || !path.isAbsolute(record.previous) ||
+          record.backup !== path.join(state, 'backups', record.job.id)) break;
+      if (record.previous === firstInstall) return protectedPaths;
+      release = record.previous;
+    }
+    throw Error('Incomplete acknowledged first-install history');
+  }
   return protectedPaths;
 }
 
@@ -221,9 +242,9 @@ export class Controller {
       // intent until the API has acknowledged a replacement rollback pair.
       return forSweep || native.release !== selected;
     }
-    if (confirmed.previous !== native.release || !confirmed.jobId || !/^[a-zA-Z0-9_-]{1,100}$/.test(confirmed.jobId) ||
+    if (!confirmed.jobId || !/^[a-zA-Z0-9_-]{1,100}$/.test(confirmed.jobId) ||
         confirmed.backup !== path.join(state, 'backups', confirmed.jobId)) return true;
-    try { readRecoveryPaths(state, confirmed); }
+    try { readRecoveryPaths(state, confirmed, native.release); }
     catch { return true; }
     // Only the acknowledgement supersedes the first-install intent. The
     // sweep separately protects every unresolved history reference.

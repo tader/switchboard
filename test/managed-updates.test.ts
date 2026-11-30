@@ -359,6 +359,7 @@ test('desktop retention reconciles confirmed macOS first installs across API suc
         const backup = path.join(s.stateDir, 'backups', 'native-0184c505-51b8-48d8-99ca-9e6ab53b01fc');
         const recovery = desktopJob(8);
         const history = path.join(s.stateDir, 'history');
+        let marker: object = { release: a, started: true };
         if (adopted) {
           fs.mkdirSync(backup, { recursive: true });
           fs.writeFileSync(path.join(backup, 'secret.key'), 'adopted data');
@@ -366,54 +367,65 @@ test('desktop retention reconciles confirmed macOS first installs across API suc
           const ownership = path.join(s.stateDir, 'snapshot-ownership');
           fs.mkdirSync(ownership);
           atomic(path.join(ownership, path.basename(backup) + '.json'), snapshot);
-          atomic(stateFile, { release: a, started: true, backup, snapshot });
-          fs.mkdirSync(history);
-          atomic(path.join(history, recovery.id + '.json'), { phase: 'recovery-required', job: recovery, previous: a, backup });
-        } else {
-          atomic(stateFile, { release: a, started: true });
+          marker = { ...marker, backup, snapshot };
         }
-        const first = new DesktopRetentionController(s);
+        // Reconstruct the old supervisor's persisted A→B→C state. It
+        // acknowledged both API jobs and left the original Settings marker.
+        const old = new DesktopRetentionController(s);
+        old.pruneRuntimeArtifacts = () => {};
         const firstJob = desktopJob(1);
-        // The previous supervisor left the unversioned marker after A→B.
-        if (!adopted) first.pruneRuntimeArtifacts = () => {};
-        await first.execute(firstJob);
-        assertUpdateSucceeded(first);
-        assert.equal(fs.existsSync(stateFile), !adopted);
-        const b = first.current();
-        const firstBackup = first.journal!.backup!;
+        await old.execute(firstJob);
+        assertUpdateSucceeded(old);
+        const b = old.current();
+        const firstBackup = old.journal!.backup!;
+        const secondJob = desktopJob(2, firstJob.target.revision);
+        fs.writeFileSync(path.join(s.dataDir, 'secret.key'), 'data before C');
+        await old.execute(secondJob);
+        assertUpdateSucceeded(old);
+        const c = old.current();
+        const secondBackup = old.journal!.backup!;
+        atomic(stateFile, marker);
+        atomic(path.join(history, recovery.id + '.json'), {
+          phase: 'recovery-required', job: recovery, previous: a, backup: adopted ? backup : undefined,
+        });
         const junk = path.join(s.stateDir, 'backups', 'stray');
         fs.writeFileSync(junk, 'obsolete');
 
         unlock();
         unlock = acquireController(s);
-        const resumed = new DesktopRetentionController({ ...s, initialRelease: b });
+        const resumed = new DesktopRetentionController({ ...s, initialRelease: c });
         await resumed.recover();
-        resumed.queuedJob = desktopJob(2, firstJob.target.revision);
-        if (!adopted) {
-          const ackFile = path.join(history, firstJob.id + '.json');
-          const acknowledged = fs.readFileSync(ackFile);
-          fs.unlinkSync(ackFile);
-          await resumed.tick();
-          assert.deepEqual(resumed.events, []);
-          assert.ok(fs.existsSync(stateFile) && fs.existsSync(firstBackup));
-          fs.writeFileSync(ackFile, acknowledged);
-        }
-        // Interrupt C's cleanup and resume under the next supervisor lease.
+        resumed.queuedJob = desktopJob(3, secondJob.target.revision);
+
+        // Keep the head acknowledgment but remove the interior A→B link.
+        const ackFile = path.join(history, firstJob.id + '.json');
+        const acknowledged = fs.readFileSync(ackFile);
+        fs.unlinkSync(ackFile);
+        resumed.pruneRuntimeArtifacts();
+        await resumed.tick();
+        assert.deepEqual(resumed.events, []);
+        assert.equal(resumed.current(), c);
+        assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, 'utf8')), marker);
+        assert.equal(fs.readFileSync(path.join(secondBackup, 'secret.key'), 'utf8'), 'data before C');
+        assert.ok(fs.existsSync(path.join(b, 'updater', 'desktop.ts')) && fs.existsSync(firstBackup) && fs.existsSync(junk));
+        fs.writeFileSync(ackFile, acknowledged);
+
+        // Interrupt D's cleanup and resume under the next supervisor lease.
         resumed.pruneRuntimeArtifacts = () => {};
         await resumed.tick();
         assertUpdateSucceeded(resumed);
         assert.ok(!fs.existsSync(stateFile));
         assert.ok(fs.existsSync(firstBackup) && fs.existsSync(junk));
 
-        const c = resumed.current();
+        const d = resumed.current();
         unlock();
         unlock = acquireController(s);
-        const restarted = new DesktopRetentionController({ ...s, initialRelease: c });
+        const restarted = new DesktopRetentionController({ ...s, initialRelease: d });
         await restarted.recover();
-        await restarted.start(c);
+        await restarted.start(d);
         restarted.pruneRuntimeArtifacts();
         assert.deepEqual(fs.readdirSync(path.join(s.stateDir, 'releases')).sort(),
-          [b, c, ...(adopted ? [a] : [])].map(release => path.basename(release)).sort());
+          [a, c, d].map(release => path.basename(release)).sort());
         assert.deepEqual(fs.readdirSync(path.join(s.stateDir, 'backups')).sort(),
           [resumed.journal!.backup!, ...(adopted ? [backup] : [])].map(snapshot => path.basename(snapshot)).sort());
         if (adopted) assert.equal(fs.readFileSync(path.join(backup, 'secret.key'), 'utf8'), 'adopted data');
