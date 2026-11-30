@@ -329,7 +329,7 @@ class PluginManager {
       dir: p.dir,
       dataDir,
       peer: hasConfiguredPeers(),
-      capabilities: { deviceQr: true, deviceUpdates: true, deviceBrowser: true, browserProfiles: true },
+      capabilities: { deviceQr: true, deviceUpdates: true, deviceBrowser: true, browserProfiles: true, dedicatedWebSocketCommands: true },
       browserProfiles: pluginBrowserProfiles(p.id),
       mcp: { oauth: mcpOAuth },
       credentials: { obtain: obtainCredentials },

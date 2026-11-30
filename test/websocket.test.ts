@@ -12,6 +12,7 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'switchboard-websocket-'));
 process.env.SWITCHBOARD_DATA_DIR = dir;
+process.env.SWITCHBOARD_MCP_TASKS = '1';
 process.env.SWITCHBOARD_WATCH_PLUGINS = 'false';
 process.env.SWITCHBOARD_PUBLIC_URL = 'http://switchboard.example';
 const database = await import('../server/db.ts');
@@ -21,6 +22,7 @@ const { plugins } = await import('../server/plugins/manager.ts');
 const { startConnect, saveCredentials, markError } = await import('../server/connections.ts');
 const { createUser, createToken, updateToken, deleteToken, createSession, deleteSession } = await import('../server/users.ts');
 const { api } = await import('../server/routes/connections.ts');
+const { startMcpTasks, stopMcpTasks } = await import('../server/mcp-tasks.ts');
 const { mcp } = await import('../server/mcp.ts');
 const { HttpError } = await import('../server/http.ts');
 const { connectionChanged } = await import('../server/connection-events.ts');
@@ -28,14 +30,14 @@ const { attachWebSocketProxy } = await import('../server/websocket-proxy.ts');
 const { stopWebSockets } = await import('../server/websocket-transport.ts');
 const { stopWebSocketSubscriptions } = await import('../server/websocket.ts');
 const { validateWebSocketCapability } = await import('../server/websocket-schema.ts');
-initKey(); initDb();
+initKey(); initDb(); startMcpTasks();
 const user = createUser('owner', 'admin');
 const other = createUser('other', 'user');
 const full = createToken(user.id, 'full', null);
 const app = new Hono();
 app.onError((e, c) => c.json({ error: e.message }, e instanceof HttpError ? e.status as any : 500));
 app.route('/api', api); app.route('/mcp', mcp);
-const downstream = http.createServer();
+const downstream = http.createServer(getRequestListener(app.fetch));
 const stopProxy = attachWebSocketProxy(downstream);
 let proxyBase = '';
 const upstream = http.createServer();
@@ -59,6 +61,8 @@ upstream.on('upgrade', (req, socket, head) => {
         if (!authenticated) ws.close();
         return;
       }
+      if (msg.type === 'wait_task' && msg.value === 'disconnect') { ws.close(); return; }
+      if (msg.type === 'wait_task' && msg.value === 'hold') { mutations++; return; }
       if (msg.type === 'wait') { mutations++; return; }
       if (msg.type === 'stop') stopped++;
       ws.send(JSON.stringify({ id: msg.id, type: 'result', result: { value: msg.value ?? 'ok' } }));
@@ -86,7 +90,7 @@ before(async () => {
   await new Promise<void>(resolve => downstream.listen(0, '127.0.0.1', resolve));
   proxyBase = `ws://127.0.0.1:${(downstream.address() as AddressInfo).port}`;
 });
-after(async () => { stopProxy(); downstream.close(); stopWebSocketSubscriptions(); stopWebSockets(); for (const ws of wss.clients) ws.terminate(); wss.close(); upstream.close(); await plugins.stop(); database.db.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+after(async () => { stopMcpTasks(); stopProxy(); downstream.close(); stopWebSocketSubscriptions(); stopWebSockets(); for (const ws of wss.clients) ws.terminate(); wss.close(); upstream.close(); await plugins.stop(); database.db.close(); fs.rmSync(dir, { recursive: true, force: true }); });
 async function connect(method = 'message', token = 'upstream-secret') {
   const result = await startConnect(user, { service: 'websocket-test', method, config: { endpoint: base, token } });
   if (result.status !== 'connected') throw new Error('Expected connection');
@@ -412,4 +416,127 @@ test('WebSocket authentication and reused-session successes clear stale errors',
  const before=opened;markError(conn.id,'Another stale error');
  assert.equal((await request(`${endpoint}/call`,{operationId:'echo/value',arguments:{value:'still-working'}})).status,200);
  assert.equal(opened,before);assert.deepEqual({...one<{status:string;status_message:string|null}>('SELECT status,status_message FROM connections WHERE id=?',conn.id)},{status:'ok',status_message:null});
+});
+
+test('MCP tasks over HTTP are durable, scoped, bounded and independent of pooled subscriptions', async () => {
+  const conn = await connect();
+  const owner = createToken(user.id, 'task owner', [conn.id]);
+  const sibling = createToken(user.id, 'sibling', [conn.id]);
+  const outsider = createToken(other.id, 'outsider', null);
+  const endpoint = proxyBase.replace('ws:', 'http:') + '/mcp';
+  const extension = 'io.modelcontextprotocol/tasks';
+  const versionKey = 'io.modelcontextprotocol/protocolVersion';
+  const capKey = 'io.modelcontextprotocol/clientCapabilities';
+  const modernVersion = '2026-07-28';
+  async function rpc(method: string, params: Record<string, unknown> = {}, options: {
+    secret?: string; capability?: boolean; name?: string; version?: string; methodHeader?: string;
+  } = {}) {
+    const version = options.version ?? modernVersion;
+    const meta = {
+      ...(version === modernVersion ? { [versionKey]: version } : {}),
+      ...(options.capability === false ? {} : { [capKey]: { extensions: { [extension]: {} } } }),
+    };
+    const headers: Record<string, string> = {
+      authorization: `Bearer ${options.secret ?? owner.secret}`, 'content-type': 'application/json',
+      'Mcp-Protocol-Version': version, 'Mcp-Method': options.methodHeader ?? method,
+    };
+    const name = options.name ?? params.taskId ?? params.name;
+    if (typeof name === 'string' && name) headers['Mcp-Name'] = name;
+    const response = await fetch(endpoint, { method: 'POST', headers,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: { ...params, _meta: meta } }),
+    });
+    return await response.json() as any;
+  }
+  const input = (value: string, operationId = 'wait_task') => ({
+    name: 'call_websocket_operation', arguments: { connection: conn.id, operationId, arguments: { value } },
+  });
+  const create = async (value: string) => {
+    const { result } = await rpc('tools/call', input(value));
+    assert.equal(result.resultType, 'task', JSON.stringify(result));
+    assert.equal(result.status, 'working');
+    assert.equal(result.ttlMs, 900_000);
+    return { taskId: result.taskId };
+  };
+
+  assert.deepEqual((await rpc('server/discover')).result.capabilities.extensions, { [extension]: {} });
+  for (const version of ['2025-11-25', '2025-06-18', '2025-03-26']) {
+    assert.equal((await rpc('initialize', { protocolVersion: version }, { version })).result.capabilities.extensions, undefined);
+    const legacy = await rpc('tools/call', input(version), { version });
+    assert.equal(legacy.result.structuredContent.result.value, version);
+    assert.equal(legacy.result.resultType, undefined);
+  }
+  assert.equal((await rpc('tools/call', input('untagged', 'echo/value'))).result.resultType, 'complete');
+  assert.equal((await rpc('tools/call', input('unaugmented'), { capability: false })).result.structuredContent.result.value, 'unaugmented');
+
+  const task = await create('retained result');
+  const first = (await rpc('tasks/get', task)).result;
+  assert.equal(first.taskId, task.taskId);
+  assert.ok(['working', 'completed'].includes(first.status));
+  const finished = await eventually(async () => {
+    const { result } = await rpc('tasks/get', task);
+    return result?.status === 'completed' && result;
+  }, 'completed task');
+  assert.equal(finished.resultType, 'complete');
+  assert.equal(finished.result.structuredContent.result.value, 'retained result');
+  assert.ok(!one('SELECT payload FROM mcp_tasks WHERE id = ?', task.taskId).payload.includes('retained result'));
+  assert.deepEqual((await rpc('tasks/get', task)).result, finished);
+  assert.deepEqual((await rpc('tasks/update', { ...task, inputResponses: { unused: { action: 'accept' } } })).result, { resultType: 'complete' });
+  assert.deepEqual((await rpc('tasks/cancel', task)).result, { resultType: 'complete' });
+  assert.deepEqual((await rpc('tasks/get', task)).result, finished);
+
+  for (const method of ['tasks/get', 'tasks/update', 'tasks/cancel']) {
+    const params = { ...task, inputResponses: {} };
+    assert.equal((await rpc(method, params, { name: 'wrong' })).error.code, -32020);
+    assert.equal((await rpc(method, params, { name: '' })).error.code, -32020);
+    assert.equal((await rpc(method, params, { methodHeader: 'wrong' })).error.code, -32020);
+    assert.deepEqual((await rpc(method, params, { capability: false })).error.data.requiredCapabilities.extensions, { [extension]: {} });
+    for (const secret of [sibling.secret, outsider.secret]) {
+      assert.deepEqual((await rpc(method, params, { secret })).error, { code: -32602, message: 'Unknown task' });
+    }
+  }
+
+  const watch = await request(`${root(conn.id)}/subscriptions`, { operationId: 'watch', arguments: { count: 0 } }, owner.secret);
+  assert.equal(watch.status, 200);
+  const watching = latestWatch!;
+  const prior = mutations;
+  const waiting = await create('hold');
+  await eventually(() => mutations > prior, 'task command on upstream');
+  assert.equal((await rpc('tasks/get', waiting)).result.status, 'working');
+  await Promise.all([rpc('tasks/cancel', waiting), rpc('tasks/cancel', waiting)]);
+  await eventually(async () => (await rpc('tasks/get', waiting)).result.status === 'cancelled', 'cancelled task');
+  watching.socket.send(JSON.stringify({ id: watching.id, type: 'event', event: { value: 'still watching' } }));
+  const page = await request(`${root(conn.id)}/subscriptions/${watch.data.id}/read`, { waitMs: 1000 }, owner.secret);
+  assert.equal(page.data.events[0].value.value, 'still watching');
+  await request(`${root(conn.id)}/subscriptions/${watch.data.id}`, undefined, owner.secret, 'DELETE');
+
+  const interrupted = await create('disconnect');
+  const toolError = await eventually(async () => {
+    const { result } = await rpc('tasks/get', interrupted);
+    return result?.status === 'completed' && result;
+  }, 'tool error result');
+  assert.equal(toolError.result.isError, true);
+
+  const active = await Promise.all(Array.from({ length: 4 }, () => create('hold')));
+  assert.equal((await rpc('tools/call', input('hold'))).result.isError, true);
+  updateToken(user.id, owner.token.id, { connectionIds: [] });
+  for (const method of ['tasks/get', 'tasks/update', 'tasks/cancel']) {
+    assert.equal((await rpc(method, { ...task, inputResponses: {} })).error.code, -32602);
+  }
+  updateToken(user.id, owner.token.id, { connectionIds: [conn.id] });
+  for (const pending of active) {
+    await eventually(async () => (await rpc('tasks/get', pending)).result.status === 'cancelled', 'grant revocation to cancel task');
+  }
+
+  // Seed an abandoned row, then exercise the startup recovery used after a process exit.
+  stopMcpTasks();
+  run("UPDATE mcp_tasks SET status = 'working', payload = NULL WHERE id = ?", active[0].taskId);
+  startMcpTasks();
+  const failed = (await rpc('tasks/get', active[0])).result;
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.error.code, -32603);
+  assert.deepEqual((await rpc('tasks/get', task)).result, finished);
+  run('UPDATE mcp_tasks SET expires_at = 0 WHERE id = ?', task.taskId);
+  assert.equal((await rpc('tasks/get', task)).error.code, -32602);
+  deleteToken(user.id, owner.token.id);
+  assert.equal((await rpc('tasks/get', active[0])).error.code, -32001);
 });

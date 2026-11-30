@@ -138,6 +138,14 @@ function localOperation(access: WebSocketAccess, id: string, operationId: unknow
   if (!op) throw notFound('WebSocket operation not found');
   return op;
 }
+export function isWebSocketTaskEligible(access: WebSocketAccess, id: string, input: WebSocketInput) {
+  access.check(id);
+  const op = localOperation(access, id, input.operationId);
+  if (!op.taskEligible) return false;
+  jsonSize(input, WS_LIMITS.arguments);
+  validateWebSocketValue(op, 'input', input.arguments ?? {});
+  return true;
+}
 async function remote(access: WebSocketAccess, row: any, input: WebSocketInput, signal: AbortSignal, caller?: Caller) {
   if (!peerConnection(access.user.id, row.peer_id, row.remote_connection_id).hasWebSocket) throw badRequest('This peer connection does not support WebSocket operations');
   const inheritedPath = peerRoute.getStore()?.path;
@@ -176,7 +184,33 @@ async function remote(access: WebSocketAccess, row: any, input: WebSocketInput, 
   }
 }
 
-export async function executeWebSocket(access: WebSocketAccess, ref: string, input: WebSocketInput, signal?: AbortSignal, caller?: Caller): Promise<any> {
+async function callWebSocketCommand(session: ManagedWebSocket, op: WebSocketOperation, args: Record<string, unknown>, operationSignal: AbortSignal) {
+  const signal = AbortSignal.any([operationSignal, session.controller.signal]);
+  if (!op.dedicatedSession) return abortable(session.adapter.call(op.id, args, signal), signal);
+
+  // Let dedicated adapters unsubscribe with their session signal after a command abort.
+  const hardStop = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const onCancel = () => {
+    timer = setTimeout(() => hardStop.abort(operationSignal.reason), WS_LIMITS.cleanupMs).unref();
+  };
+  operationSignal.addEventListener('abort', onCancel, { once: true });
+  const interrupted = () => new HttpError(operationSignal.reason?.name === 'TimeoutError' ? 504 : 499, 'WebSocket command cancelled or timed out');
+  try {
+    signal.throwIfAborted();
+    const value = await abortable(session.adapter.call(op.id, args, signal), AbortSignal.any([hardStop.signal, session.controller.signal]));
+    operationSignal.throwIfAborted();
+    return value;
+  } catch (error) {
+    if (operationSignal.aborted) throw interrupted();
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    operationSignal.removeEventListener('abort', onCancel);
+  }
+}
+
+export async function executeWebSocket(access: WebSocketAccess, ref: string, input: WebSocketInput, signal?: AbortSignal, caller?: Caller, requireTaskEligible = false): Promise<any> {
   const row = getConnectionRow(access.user.id, ref);
   access.check(row.id);
   if (!input || !['operations', 'operation', 'call', 'subscriptions', 'subscribe', 'read', 'unsubscribe'].includes(input.action)) throw badRequest('Unknown WebSocket action');
@@ -193,6 +227,7 @@ export async function executeWebSocket(access: WebSocketAccess, ref: string, inp
       if (input.action === 'read') result = await read(s, input, operationSignal);
       else { terminal(s, 'stopped'); result = view(s); }
     } else if (row.peer_id) {
+      if (requireTaskEligible) throw badRequest('Task requires a local command');
       result = await remote(access, row, input, operationSignal, caller);
     } else if (input.action === 'operations') {
       const { service } = loadConnection(access.user.id, row.id);
@@ -208,19 +243,29 @@ export async function executeWebSocket(access: WebSocketAccess, ref: string, inp
       const args = input.arguments ?? {};
       validateWebSocketValue(op, 'input', args);
       if ((input.action === 'call') !== (op.mode === 'command')) throw badRequest('Operation mode does not match this action');
+      if (requireTaskEligible && !op.taskEligible) throw badRequest('Command no longer supports task execution');
       const recovered = trackConnectionHealth(row.id);
-      const session = await acquireWebSocket(access, row.id, operationSignal);
+      const acquisition = acquireWebSocket(access, row.id, operationSignal, false, op.dedicatedSession);
+      const session = await (op.dedicatedSession
+        ? abortable(acquisition, operationSignal).catch(error => {
+          void acquisition.then(session => session.close('Dedicated command cancelled before acquisition'), () => {});
+          throw error;
+        })
+        : acquisition);
       if (session.holds >= 32) throw new HttpError(429, 'Too many concurrent operations on this WebSocket session');
       session.holds++; session.lastUsed = Date.now();
       if (input.action === 'call') {
         try {
-          const value = await abortable(Promise.resolve(session.adapter.call(op.id, args, AbortSignal.any([operationSignal, session.controller.signal]))), AbortSignal.any([operationSignal, session.controller.signal]));
+          const value = await callWebSocketCommand(session, op, args, operationSignal);
           access.check(row.id); validateWebSocketValue(op, 'output', value);
           result = { result: value, durationMs: Date.now() - started };
         } catch (error) {
           session.close(operationSignal.aborted ? 'Command cancelled or timed out; outcome may be unknown' : 'WebSocket command failed');
           throw error;
-        } finally { session.holds--; session.lastUsed = Date.now(); }
+        } finally {
+          session.holds--; session.lastUsed = Date.now();
+          if (op.dedicatedSession) session.close('Dedicated command finished');
+        }
       } else {
         let s: Subscription | undefined;
         try {
