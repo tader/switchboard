@@ -20,8 +20,9 @@ function inode(file: string) {
   return entry?.isDirectory() ? String(entry.ino) : undefined;
 }
 function sameRecord(left?: Rollback, right?: Rollback) {
-  return left?.release === right?.release && left?.previous === right?.previous
-    && left?.backup === right?.backup && left?.jobId === right?.jobId;
+  if (!left || !right) return left === right;
+  return left.release === right.release && left.previous === right.previous
+    && left.backup === right.backup && left.jobId === right.jobId;
 }
 
 // Called after readiness and bootstrap while the desktop supervisor owns the
