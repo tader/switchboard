@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.18.0](https://github.com/tader/switchboard/compare/v0.17.2...v0.18.0) (2026-11-30)
+
+
+### Features
+
+* support inbound MCP Tasks ([#84](https://github.com/tader/switchboard/issues/84)) ([7beb4f5](https://github.com/tader/switchboard/commit/7beb4f53bcf9e04044fc1f5a014f79e993779dbd))
+
 ## [0.17.2](https://github.com/tader/switchboard/compare/v0.17.1...v0.17.2) (2026-11-30)
 
 
