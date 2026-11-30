@@ -28,7 +28,9 @@ export class CDP {
   failure: Promise<Error>; private terminal?: AdapterError; private finishFailure!: (error: Error) => void;
   private readyState = false; private readiness?: Promise<void>;
   private pipeDeadline?: ReturnType<typeof setTimeout>;
+  private managedOwner: boolean;
   constructor(executable: string, profile: string, { headless = false, extraArgs = [] as string[], spawnProcess = spawn } = {}) {
+    this.managedOwner = spawnProcess === spawn;
     this.failure = new Promise(resolve => { this.finishFailure = resolve; });
     this.pending = new Map();
     this.listeners = new Set();
@@ -112,6 +114,7 @@ export class CDP {
     this.closed = true;
     clearTimeout(this.pipeDeadline);
     this.finishFailure(this.terminal);
+    if (code !== 'browser_closed') this.stopOwner();
     for (const waiter of this.pending.values()) {
       clearTimeout(waiter.timer);
       waiter.reject(this.terminal);
@@ -152,9 +155,30 @@ export class CDP {
   }
 
   close(): Promise<void> { return this.closing ??= this.closeProcess(); }
+  private stopOwner() {
+    if (this.managedOwner && this.child.connected) {
+      // IPC works on Windows too; SIGTERM there can kill the owner outright.
+      this.child.send({ type: 'browser-stop' }, () => {});
+    }
+  }
+
   private async closeProcess() {
-    if (!this.closed) await this.call('Browser.close', {}, undefined, 2000).catch(() => {});
-    if (this.child.exitCode === null) {
+    if (this.managedOwner) {
+      if (!this.closed) {
+        await this.call('Browser.close', {}, undefined, 2000).catch(() => {});
+        // Allow a healthy browser to flush its profile before owner escalation.
+        let grace: ReturnType<typeof setTimeout> | undefined;
+        try { await Promise.race([this.exit, new Promise(resolve => { grace = setTimeout(resolve, 2000); })]); }
+        finally { clearTimeout(grace); }
+      }
+      this.stopOwner();
+      // Only the owner terminates the browser. It escalates after two seconds
+      // and exits after reaping it; killing the owner early can orphan Chrome.
+      // IPC disconnection also requests shutdown inside the owner.
+      await this.exit;
+    } else if (this.child.exitCode === null) {
+      // A directly injected child has no owner to perform escalation.
+      if (!this.closed) await this.call('Browser.close', {}, undefined, 2000).catch(() => {});
       const timer = setTimeout(() => this.child.kill('SIGTERM'), 2000);
       let deadline: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([this.exit, new Promise(resolve => { deadline = setTimeout(resolve, 3000); })]);

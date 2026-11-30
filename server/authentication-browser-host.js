@@ -8,6 +8,9 @@ const [executable, ...args] = process.argv.slice(2);
 const windows = process.platform === 'win32';
 const browser = spawn(executable, args, { stdio: windows ? ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] : ['ignore', 'ignore', 'ignore', 3, 4] });
 if (windows) {
+  process.stdin.on('error', controlFailure);
+  process.stdin.on('end', controlFailure);
+  process.stdout.on('error', controlFailure);
   process.stdin.pipe(browser.stdio[3]);
   browser.stdio[4].pipe(process.stdout);
   browser.stdio[3].on('error', controlFailure);
@@ -31,6 +34,7 @@ function stop() {
   browser.kill('SIGTERM');
   deadline = setTimeout(() => browser.kill('SIGKILL'), 2000);
 }
+process.on('message', message => { if (message?.type === 'browser-stop') stop(); });
 process.on('disconnect', stop);
 process.on('SIGTERM', stop);
 process.on('SIGINT', stop);

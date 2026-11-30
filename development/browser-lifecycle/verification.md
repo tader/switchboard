@@ -88,3 +88,52 @@ The poll error returns to the form with the existing selection and values,
 shows the message as React text in the existing alert, and keeps Continue
 available. The lease is cleaned up before retry. This is a source/state review;
 no claim of rendered-dialog, keyboard or screen-reader verification is made.
+
+## Independent-review corrections
+
+The review found that CDP could kill its owner three seconds into cleanup, while
+that owner still needed time to escalate against a TERM-resistant browser. A new
+real-helper regression reproduced the live browser PID after lease settlement.
+
+Core now requests owner shutdown over private IPC as soon as a terminal control
+failure is recorded. Cleanup never kills the managed owner on a competing timer:
+the owner signals its browser, escalates after two seconds, reaps it, and only
+then exits. The profile lease waits for that exit. Healthy shutdown retains a
+grace period for profile writes. IPC disconnection still starts owner cleanup.
+The direct injected-child path retains its own escalation behavior.
+
+This protocol also avoids signalling the Windows owner with SIGTERM, which can
+terminate it without running a handler. Windows relay input EOF/errors and output
+errors now request owner-driven cleanup. The Windows x64/ARM workflow runs the
+owner and CDP unit tests, and its installed-browser rehearsal now closes the
+control relay, checks browser PID exit, then immediately reopens the same profile.
+These native Windows checks remain pending; they were not run on this Mac.
+
+On macOS 27.2 arm64 / Node 24.22.3, all 35 focused tests passed. New checks prove:
+
+- A ready browser can drop control, ignore SIGTERM and still be reaped before its
+  failed profile lease settles. Immediate reuse of the original profile succeeds.
+- The IPC shutdown protocol reaps the browser before owner exit and permits a
+  second launch on the same disposable profile. This check is portable to Windows.
+
+A combined visible Chrome for Testing 159.0.8154.6 fixture also verified browser
+PID exit and immediate managed/legacy profile reuse with a persisted synthetic
+cookie. That fixture used `--password-store=basic --use-mock-keychain` only for
+its disposable profiles. Standard installed-browser launches still showed startup
+or control timeouts; the controlled result does not diagnose that desktop issue.
+No production browser arguments or profile encryption settings changed. The
+capture-specific fixture and evidence live in the owning plugin repository.
+
+The follow-up full suite (`--test-concurrency=2 --test-force-exit`) reported 308
+passes, four failures and one Windows-only skip out of 313 tests. Failing files
+were `contracts-peer`, `managed-upgrades-rehearsal`, `peer-github` and `peer`:
+peer/server readiness timed out, or the rehearsal child reached its spawn timeout
+(SIGTERM instead of its expected deliberate SIGKILL). Isolated rerun outcomes
+are recorded with the handoff; this full run is not a green suite result.
+
+The isolated follow-up passed the upgrade rehearsal, GitHub-peer and classic-peer
+checks. The contracts-peer file first timed out waiting for its passive relay;
+both its tests then passed alone on the changed code and on the clean pre-PR
+snapshot. Thus all five tests in the four failing files passed separately; the
+full suite was not rerun. After the final Windows relay changes, all 11 owner/CDP
+tests passed again locally. Native Windows execution still belongs to CI/re-review.

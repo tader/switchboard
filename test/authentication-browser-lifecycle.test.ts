@@ -26,6 +26,10 @@ const path = require('node:path');
 const { Socket } = require('node:net');
 const profile = process.argv.find(a => a.startsWith('--user-data-dir=')).slice(16);
 const mode = fs.readFileSync(path.join(profile, 'mode'), 'utf8');
+if (mode === 'resistant') process.on('SIGTERM', () => {});
+const pidFile = path.join(profile, 'browser-pid');
+try { process.kill(Number(fs.readFileSync(pidFile, 'utf8')), 0); process.exit(42); } catch {}
+fs.writeFileSync(pidFile, String(process.pid));
 if (mode === 'exit') process.exit(23);
 if (mode === 'signal') process.kill(process.pid, 'SIGTERM');
 const input = new Socket({ fd: 3, readable: true, writable: false });
@@ -167,4 +171,23 @@ test('helper IPC loss ends pending calls and event waits with one reason and rea
     const reason = await browser.failure;
     await assert.rejects(browser.call('Browser.getVersion'), e => e === reason);
   } finally { await browser.close(); await browser.exit; await core.releaseBrowserFlow(f.flow); }
+});
+
+test('control loss reaps a TERM-resistant browser before releasing its profile for retry', { skip: !supported, timeout: 20000 }, async () => {
+  const f = await fixture('resistant');
+  let pid: number | undefined;
+  const alive = (value: number) => { try { process.kill(value, 0); return true; } catch { return false; } };
+  try {
+    await assert.rejects(f.lease.run({ headless: true }, async browser => {
+      pid = Number(await fs.readFile(path.join(f.profile, 'browser-pid'), 'utf8'));
+      void browser.call('Fixture.drop').catch(() => {});
+      return new Promise(() => {});
+    }), { code: 'browser_control_failed' });
+    assert.ok(pid);
+    assert.equal(alive(pid), false, 'owned browser must be gone when the failed lease settles');
+    assert.equal(await f.lease.run({ headless: true }, async () => 'immediate retry'), 'immediate retry');
+  } finally {
+    if (pid && alive(pid)) process.kill(pid, 'SIGKILL');
+    await core.releaseBrowserFlow(f.flow);
+  }
 });

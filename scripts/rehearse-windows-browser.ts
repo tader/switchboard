@@ -36,6 +36,26 @@ try {
   } finally {
     await browser.close();
   }
+  if (process.platform === 'win32') {
+    const lost = new CDP(await findBrowser(undefined, 'edge'), watchdogProfile, { headless: true });
+    let pid: number | undefined;
+    try {
+      await lost.ready();
+      const info = await lost.call('SystemInfo.getProcessInfo');
+      pid = info.processInfo.find((entry: any) => entry.type === 'browser')?.id;
+      assert.ok(pid);
+      // Close the parent's relay input while keeping owner IPC connected. Core
+      // must request shutdown over IPC, never terminate the Windows owner first.
+      lost.child.stdin.end();
+      void lost.call('Browser.getVersion').catch(() => {});
+      assert.equal((await lost.failure as any).code, 'browser_control_failed');
+    } finally { await lost.close(); }
+    assert.throws(() => process.kill(pid!, 0), 'Windows browser must be gone before reuse');
+    const retry = new CDP(await findBrowser(undefined, 'edge'), watchdogProfile, { headless: true });
+    try { await retry.ready(); console.log('PASS: Windows control loss reaps the browser and immediately reuses its profile'); }
+    finally { await retry.close(); }
+  }
+
 } finally {
   // Edge descendants and Windows scanners may briefly retain profile handles after exit.
   // Node retries transient EPERM/EBUSY/ENOTEMPTY errors; persistent failures still fail CI.
