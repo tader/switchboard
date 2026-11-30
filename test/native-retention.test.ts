@@ -31,24 +31,74 @@ function fixture(root: string) {
   return { settings, stateDir, release, previous, obsolete, backup, pending, success, baseline, cancelled };
 }
 
+function addHistoryFixtures(f: ReturnType<typeof fixture>) {
+  const history = path.join(f.stateDir, 'history');
+  fs.mkdirSync(history);
+  const items: { path: string; inode: string }[] = [];
+  function artifact(relative: string) {
+    const target = path.join(f.stateDir, relative);
+    fs.mkdirSync(target);
+    items.push({ path: relative, inode: String(fs.statSync(target, { bigint: true }).ino) });
+    return target;
+  }
+  function historyEntry(id: string, record: object) {
+    atomic(path.join(history, id + '.json'), { job: { id }, ...record });
+  }
+  function backup(job: string, inside: string) {
+    const target = artifact('backups/' + job);
+    atomic(path.join(target, 'update-control.json'), { job: { id: inside } });
+    return target;
+  }
+  const goodID = '1'.repeat(32), exportID = '2'.repeat(32), recoveryID = '3'.repeat(32);
+  const good = backup(goodID, goodID);
+  fs.writeFileSync(path.join(good, 'database'), 'old database');
+  const former = backup(exportID, 'unrelated-export');
+  fs.writeFileSync(path.join(former, 'export.txt'), 'unrelated data');
+  const heldBackup = backup(recoveryID, recoveryID);
+  const heldRelease = artifact('releases/recovery');
+  const lateRelease = artifact('releases/late-recovery');
+  historyEntry(goodID, { phase: 'succeeded', backup: good });
+  historyEntry(exportID, { phase: 'succeeded', backup: former });
+  historyEntry(recoveryID, { phase: 'recovery-required', previous: heldRelease, target: heldRelease, backup: heldBackup });
+  const retention = JSON.parse(fs.readFileSync(f.pending, 'utf8'));
+  atomic(f.pending, { ...retention, plan: [...items.filter(entry => entry.path !== 'releases/late-recovery'), ...retention.plan,
+    items.find(entry => entry.path === 'releases/late-recovery')] });
+  return { good, former, heldBackup, heldRelease, lateRelease,
+    protectLate: () => historyEntry('late', { phase: 'recovery-required', target: lateRelease, backup: heldBackup }) };
+}
+
 test('native retention resumes partial deletion after a different API job was cancelled', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'native-retention-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const f = fixture(root);
+  const history = addHistoryFixtures(f);
   const lease = acquireController(f.settings);
   try {
     assert.throws(() => finishNativeRetention(f.settings, f.release, f.cancelled, target => {
+      if (target === path.join(history.good, 'database')) {
+        fs.unlinkSync(target);
+        throw Error('interrupted backup removal');
+      }
+      fs.rmSync(target, { recursive: true });
+    }), /interrupted backup removal/);
+    assert.ok(fs.existsSync(path.join(history.good, 'update-control.json')));
+    assert.throws(() => finishNativeRetention(f.settings, f.release, f.cancelled, target => {
+      if (target !== f.obsolete) { fs.rmSync(target, { recursive: true }); return; }
       fs.unlinkSync(path.join(target, '.prepared'));
       throw Error('interrupted removal');
     }), /interrupted removal/);
     assert.ok(fs.existsSync(f.pending));
     assert.equal(JSON.parse(fs.readFileSync(f.success, 'utf8')).backup, f.backup);
   } finally { lease(); }
+  history.protectLate();
   const restarted = acquireController(f.settings);
   try {
     finishNativeRetention(f.settings, f.release, f.cancelled);
     assert.ok(!fs.existsSync(f.obsolete) && !fs.existsSync(f.pending));
     assert.ok(fs.existsSync(f.previous) && fs.existsSync(f.backup));
+    assert.ok(!fs.existsSync(history.good));
+    assert.equal(fs.readFileSync(path.join(history.former, 'export.txt'), 'utf8'), 'unrelated data');
+    assert.ok([history.heldBackup, history.heldRelease, history.lateRelease].every(target => fs.existsSync(target)));
   } finally { restarted(); }
 });
 
@@ -83,6 +133,8 @@ test('native retention defers to a newer API success and unresolved recovery', t
 test('macOS supervisor reclaims obsolete files without stopping the confirmed server', { skip: process.platform !== 'darwin', timeout: 20_000 }, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'native-retention-'));
   const f = fixture(root);
+  const history = addHistoryFixtures(f);
+  history.protectLate();
   fs.mkdirSync(path.join(f.release, 'bin'));
   fs.symlinkSync(process.execPath, path.join(f.release, 'bin/node'));
   fs.mkdirSync(path.join(f.release, 'server'));
@@ -117,4 +169,7 @@ test('macOS supervisor reclaims obsolete files without stopping the confirmed se
   assert.ok(!fs.existsSync(f.obsolete) && !fs.existsSync(f.pending), stderr);
   assert.equal(JSON.parse(fs.readFileSync(f.success, 'utf8')).previous, f.previous);
   assert.equal(await (await fetch(f.settings.appUrl + '/readyz')).text(), 'ready');
+  assert.ok(!fs.existsSync(history.good));
+  assert.equal(fs.readFileSync(path.join(history.former, 'export.txt'), 'utf8'), 'unrelated data');
+  assert.ok([history.heldBackup, history.heldRelease, history.lateRelease].every(target => fs.existsSync(target)));
 });
