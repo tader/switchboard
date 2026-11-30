@@ -18,10 +18,11 @@ with tempfile.TemporaryDirectory(prefix='switchboard-runtime-') as tmp:
         ignore = shutil.ignore_patterns("native-sweep.node") if name == "updater" else None
         shutil.copytree(root / name, stage / name, symlinks=False, ignore=ignore)
     if a.platform == 'win32':
-        adapter = root / 'native/activity-preview-store/build/Release/preview_store.node'
-        if not adapter.is_file(): raise SystemExit('Build the Windows preview filesystem adapter on the matching runner first')
-        target = stage / 'native/activity-preview-store/build/Release/preview_store.node'
-        target.parent.mkdir(parents=True); shutil.copy2(adapter, target)
+        for addon in ['preview_store.node', 'retention_sweep.node']:
+            adapter = pathlib.Path('native/activity-preview-store/build/Release') / addon
+            if not (root / adapter).is_file(): raise SystemExit(f'Build {addon} on the matching runner first')
+            target = stage / adapter
+            target.parent.mkdir(parents=True, exist_ok=True); shutil.copy2(root / adapter, target)
     if a.platform == 'darwin':
         headers = pathlib.Path(a.node).resolve().parent.parent / 'include/node'
         subprocess.run(['clang', '-bundle', '-undefined', 'dynamic_lookup', '-O2', '-Wall', '-Wextra',
@@ -51,6 +52,9 @@ with tempfile.TemporaryDirectory(prefix='switchboard-runtime-') as tmp:
                         "if ((await import('./updater/native-retention.ts')).nativeRetentionVersion !== 3) process.exit(1)"],
                        cwd=stage, check=True)
     if a.platform == 'win32':
+        subprocess.run([str(stage / 'bin/node.exe'), '--input-type=module', '-e',
+                        "if (!(await import('./updater/retention-sweep.ts')).desktopSweep?.rootIdentity) process.exit(1)"],
+                       cwd=stage, check=True)
         # Exercise the packaged binary, not the build-tree copy, before advertising readiness.
         subprocess.run([str(stage / 'bin/node.exe'), '--input-type=module', '-e', "const {createRequire}=await import('node:module');createRequire(import.meta.url)('./native/activity-preview-store/build/Release/preview_store.node');console.log('Packaged preview adapter loaded')"], cwd=stage, check=True)
     archive = out / f'switchboard-runtime-{a.platform}-{a.arch}.tar.gz'

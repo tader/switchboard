@@ -27,6 +27,13 @@ jobs:
       - run: bash scripts/download-runtime-node.sh '${{ matrix.arch }}' "$RUNNER_TEMP/node"
       - name: Package and verify independent runtime
         run: python3 scripts/package-runtime.py --node "$RUNNER_TEMP/node/node-v24.22.3-darwin-${{ matrix.arch }}/bin/node" --arch '${{ matrix.arch }}' --revision "$(git rev-parse HEAD)" --output artifacts
+      - name: Verify API retention against the packaged macOS sweep
+        run: |
+          mkdir -p "$RUNNER_TEMP/prepared"
+          tar -xzf 'artifacts/switchboard-runtime-darwin-${{ matrix.arch }}.tar.gz' -C "$RUNNER_TEMP/prepared"
+          cp "$RUNNER_TEMP/prepared/updater/native-sweep.node" updater/native-sweep.node
+          node --test test/native-retention.test.ts
+          SWITCHBOARD_TEST_RUNTIME="$RUNNER_TEMP/prepared" node --test --test-name-pattern='desktop retention|restarted desktop controller' test/managed-updates.test.ts
       - name: Package versioned Compose examples
         run: |
           version=$(node -p 'require("./package.json").version')
@@ -56,7 +63,7 @@ jobs:
       - run: npm ci
       - run: npm ci --prefix web
       - run: npm run build --prefix web
-      - name: Build native preview adapter
+      - name: Build native Windows adapters
         run: npm exec --yes --package=node-gyp@13.1.0 -- node-gyp rebuild --directory native/activity-preview-store
       - name: Verify native preview storage
         run: node --test test/windows-preview-store.test.ts
@@ -79,6 +86,8 @@ jobs:
           $env:SWITCHBOARD_TEST_RUNTIME = "$env:RUNNER_TEMP/prepared"
           node --test test/windows-preview-store.test.ts
           if ($LASTEXITCODE) { throw 'Packaged preview adapter verification failed' }
+          node --test --test-name-pattern='desktop retention|restarted desktop controller' test/managed-updates.test.ts
+          if ($LASTEXITCODE) { throw 'Packaged API retention verification failed' }
           node scripts/rehearse-local-manager.ts "$env:RUNNER_TEMP/prepared"
           if ($LASTEXITCODE) { throw 'Runtime lifecycle rehearsal failed' }
           node scripts/rehearse-windows-browser.ts

@@ -6,9 +6,10 @@ import net from 'node:net';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { DatabaseSync, backup } from 'node:sqlite';
-import { prepareRuntime, runtimeNode, runtimeSupportsPreviews, validateManifest, type RuntimeManifest } from './runtime.ts';
-import { createHash, randomBytes } from 'node:crypto';
+import { prepareRuntime, runtimeNode, runtimeSupportsPreviews } from './runtime.ts';
+import { createHash } from 'node:crypto';
 import type { Job } from '../server/updates/control.ts';
+import { desktopSweep, planSweep, removeSweep, sweepFolders, sweepIdentity, type Artifact, type SweepRoots } from './retention-sweep.ts';
 import type { Target } from '../server/updates/releases.ts';
 
 const exec = promisify(execFile);
@@ -83,13 +84,27 @@ export async function assertListenAvailable(host: string, port: number) {
 }
 function entry(file: string) { return fs.lstatSync(file, { throwIfNoEntry: false }); }
 
-function preparedDesktopRelease(dir: string, revision: string) {
-  if (!/^[a-f0-9]{40}$/.test(revision) || !entry(path.join(dir, '.prepared'))?.isFile() ||
-      !entry(path.join(dir, 'runtime.json'))?.isFile()) return false;
-  const manifest = readJson<RuntimeManifest>(path.join(dir, 'runtime.json'));
-  if (!manifest || !/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(manifest.version)) return false;
-  validateManifest(manifest, { revision, version: manifest.version });
-  return true;
+export function readRecoveryPaths(state: string) {
+  const history = path.join(state, 'history');
+  const directory = entry(history);
+  if (!directory) return [];
+  if (!directory.isDirectory()) throw Error('Invalid updater history directory');
+  const protectedPaths: string[] = [];
+  for (const name of fs.readdirSync(history)) {
+    if (!/^[a-zA-Z0-9_-]{1,100}[.]json$/.test(name)) continue;
+    const file = path.join(history, name);
+    const record = entry(file)?.isFile() ? readJson<Journal>(file) : undefined;
+    if (!record || typeof record.phase !== 'string' || name !== record.job?.id + '.json') throw Error('Invalid updater history record');
+    if (!['succeeded', 'rolled-back', 'failed', 'cancelled'].includes(record.phase)) {
+      const refs = [record.previous, record.target, record.backup];
+      if (record.previous === undefined || refs.some(p => p !== undefined &&
+          (typeof p !== 'string' || !path.isAbsolute(p) || p.includes('\0')))) {
+        throw Error('Invalid unresolved updater reference');
+      }
+      protectedPaths.push(...refs.filter((p): p is string => p !== undefined));
+    }
+  }
+  return protectedPaths;
 }
 
 export function snapshotDigest(root: string) {
@@ -122,24 +137,6 @@ export function snapshotDigest(root: string) {
 function directoryIdentity(file: string) {
   const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
   if (stat?.isDirectory() && stat.ino !== 0n) return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
-}
-
-function finishRetirement(recordFile: string) {
-  if (!entry(recordFile)?.isFile()) return;
-  const record = readJson<{ container: string; payload: string }>(recordFile);
-  if (!record || typeof record.container !== 'string' || typeof record.payload !== 'string') return;
-  const container = recordFile.slice(0, -'.json'.length);
-  if (entry(container)) {
-    if (directoryIdentity(container) !== record.container) return;
-    const payload = path.join(container, 'payload');
-    if (entry(payload)) {
-      if (directoryIdentity(payload) !== record.payload) return;
-      fs.rmSync(payload, { recursive: true, force: true });
-    }
-    fs.rmdirSync(container);
-  }
-  syncDirectory(path.dirname(recordFile));
-  fs.rmSync(recordFile);
 }
 
 export class Controller {
@@ -184,9 +181,9 @@ export class Controller {
     const confirmed = readJson<{ release: string }>(path.join(state, 'last-success.json'));
     const selected = this.current();
     if (confirmed && confirmed.release !== selected) return true;
-    const native = readJson<{ release: string; started: boolean; previous?: string; conflicts?: unknown[] }>(path.join(state, 'runtime-retention.json'));
+    const native = readJson<{ release: string; started: boolean; previous?: string; conflicts?: unknown[]; sweepVersion?: number }>(path.join(state, 'runtime-retention.json'));
     // Settings can restore the confirmed selection while keeping a failed candidate for recovery.
-    if (native && (native.started !== true || native.conflicts?.length)) return true;
+    if (native && (native.started !== true || native.conflicts?.length || native.sweepVersion !== undefined)) return true;
     return native?.release === selected && !!native.previous && !confirmed;
   }
   private finishRuntimeUpdate() {
@@ -205,77 +202,64 @@ export class Controller {
     try { this.removeObsoleteRuntimeArtifacts(); }
     catch { console.error('Desktop runtime cleanup could not finish. It will retry on a later startup or successful upgrade.'); }
   }
+  protected runtimeSweep() { return desktopSweep; }
   private removeObsoleteRuntimeArtifacts() {
     const j = this.journal;
-    if (j?.phase !== 'succeeded' || !j.successReported) return;
+    if (j?.phase !== 'succeeded' || !j.successReported || !/^[a-zA-Z0-9_-]{1,100}$/.test(j.job.id)) return;
     const state = this.s.stateDir;
-    if (this.pendingDesktopSelection()) return;
-    const success = readJson<{ jobId: string; previous: string; release: string; backup: string }>(path.join(state, 'last-success.json'));
-    // A Settings install or manual recovery may have selected a different runtime.
-    const current = readJson<{ release: string; previous?: string; backup?: string }>(path.join(state, 'current.json'));
+    const sweep = this.runtimeSweep();
+    if (!sweep?.listChildren || state === path.parse(state).root || !entry(state)?.isDirectory()) return;
+    // Settings owns its transaction until it has finished cleanup or recovery.
+    if (['runtime-install.json', 'runtime-retention.json'].some(name => entry(path.join(state, name)))) return;
+
+    const successFile = path.join(state, 'last-success.json');
+    const currentFile = path.join(state, 'current.json');
+    if (![successFile, currentFile].every(file => entry(file)?.isFile())) return;
+    const success = readJson<{ jobId: string; previous: string; release: string; backup: string }>(successFile);
+    const current = readJson<{ release: string; previous?: string; backup?: string }>(currentFile);
     if (!success || !j.backup || success.jobId !== j.job.id || success.release !== j.target ||
         success.previous !== j.previous || success.backup !== j.backup || current?.release !== success.release ||
-        ![success.release, success.previous, success.backup].every(p => entry(p)?.isDirectory()) ||
+        success.backup !== path.join(state, 'backups', j.job.id) ||
+        ![success.release, success.previous, success.backup].every(p => path.isAbsolute(p) && entry(p)?.isDirectory()) ||
         !j.backupIdentity || directoryIdentity(success.backup) !== j.backupIdentity ||
         !j.backupDigest || snapshotDigest(success.backup) !== j.backupDigest) return;
+    for (const [selected, confirmed] of [[current.previous, success.previous], [current.backup, success.backup]]) {
+      if (selected !== undefined && (!selected || !path.isAbsolute(selected) ||
+          fs.realpathSync.native(selected) !== fs.realpathSync.native(confirmed!))) return;
+    }
 
-    const protectedPaths = [this.s.initialRelease, current.release, current.previous, current.backup, success.previous, success.backup];
-    const backups = new Set<string>();
-    const history = path.join(state, 'history');
-    if (!entry(history)?.isDirectory()) return;
-    for (const name of fs.readdirSync(history)) {
-      if (!/^[a-zA-Z0-9_-]{1,100}\.json$/.test(name)) continue;
-      const file = path.join(history, name);
-      if (!entry(file)?.isFile()) continue;
-      const record = readJson<Journal>(file);
-      if (!record || name !== `${record.job?.id}.json`) throw Error('Invalid updater history');
-      if (!['succeeded', 'rolled-back', 'failed', 'cancelled'].includes(record.phase)) {
-        protectedPaths.push(record.previous, record.target, record.backup);
-      } else if (/^[a-f0-9]{32}$/.test(record.job.id) &&
-          record.backup === path.join(state, 'backups', record.job.id)) {
-        backups.add(record.job.id);
+    const protectedPaths = [
+      this.s.initialRelease, current.release, current.previous, current.backup, success.previous, success.backup,
+      ...readRecoveryPaths(state),
+    ];
+    const file = path.join(state, 'api-retention.json');
+    const recordInfo = entry(file);
+    if (recordInfo && !recordInfo.isFile()) return;
+    const record = readJson<{ version: number; jobId: string; roots: SweepRoots; pending: Artifact[] }>(file);
+    if (record && record.version !== 1) return;
+    const roots: SweepRoots = record?.jobId === j.job.id ? record.roots : {};
+    // Capture each root once per acknowledged update. A retry inventories that
+    // same directory again, so new references and replacement children are rechecked.
+    for (const folder of sweepFolders) {
+      if (Object.hasOwn(roots, folder)) continue;
+      const root = path.join(state, folder);
+      try {
+        const rootInfo = entry(root);
+        roots[folder] = sweep.rootIdentity
+          ? sweep.rootIdentity(state, folder)
+          : rootInfo?.isDirectory() ? sweepIdentity(root) ?? null : null;
+        if (rootInfo && roots[folder] === null) console.error('Skipping an unsafe updater sweep root.');
+      } catch {
+        console.error('Could not inspect an updater sweep root. Cleanup will retry.');
       }
     }
-    // Fold case and Unicode aliases conservatively on both desktop platforms.
-    const pathKey = (p: string) => path.resolve(p).normalize('NFC').toLowerCase();
-    const keep = protectedPaths.filter((p): p is string => typeof p === 'string').flatMap(p =>
-      [pathKey(p), ...(fs.existsSync(p) ? [pathKey(fs.realpathSync(p))] : [])]);
-    for (const kind of ['releases', 'backups'] as const) {
-      const root = path.join(state, kind);
-      if (!entry(root)?.isDirectory()) continue;
-      for (const name of fs.readdirSync(root)) {
-        const candidate = path.join(root, name);
-        try {
-          const retirement = /^\.api-retired-[a-zA-Z0-9]{6}\.json$/.test(name);
-          const directory = retirement ? candidate.slice(0, -'.json'.length) : candidate;
-          const keys = [pathKey(directory), ...(entry(directory)?.isDirectory() ? [pathKey(fs.realpathSync(directory))] : [])];
-          if (keep.some(p => keys.some(key => p === key || p.startsWith(key + path.sep)))) continue;
-          if (retirement) {
-            finishRetirement(candidate);
-            continue;
-          }
-          if (!entry(candidate)?.isDirectory()) continue;
-          if (kind === 'backups') {
-            const control = path.join(candidate, 'update-control.json');
-            // A history path alone cannot distinguish a replacement at the same name.
-            if (!backups.has(name) || !entry(control)?.isFile() ||
-                readJson<{ job?: { id: string } }>(control)?.job?.id !== name) continue;
-          } else if (!preparedDesktopRelease(candidate, name)) continue;
-          const payload = directoryIdentity(candidate);
-          if (!payload) continue;
-          const retired = fs.mkdtempSync(path.join(root, '.api-retired-'));
-          const container = directoryIdentity(retired);
-          if (!container) { fs.rmdirSync(retired); continue; }
-          // Persist the original identities outside the container before moving the payload.
-          const recordFile = retired + '.json';
-          atomic(recordFile, { container, payload });
-          fs.renameSync(candidate, path.join(retired, 'payload'));
-          finishRetirement(recordFile);
-        } catch {
-          console.error('An obsolete desktop runtime artifact could not be removed. Cleanup will retry.');
-        }
-      }
-    }
+    const { plan, deferred } = planSweep(sweep, state, roots, protectedPaths);
+    const deferredWork = record?.jobId === j.job.id
+      ? record.pending.filter(artifact => deferred.has(artifact.path.split('/')[0]!)) : [];
+    const intent = { version: 1, jobId: j.job.id, roots, pending: [...plan, ...deferredWork] };
+    atomic(file, intent);
+    const { unfinished } = removeSweep(sweep, state, plan);
+    atomic(file, { ...intent, pending: [...unfinished, ...deferredWork] });
   }
   async tick() {
     const poll = await this.api('poll', {});
