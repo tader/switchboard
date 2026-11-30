@@ -7,8 +7,9 @@ import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { DatabaseSync, backup } from 'node:sqlite';
 import { prepareRuntime, runtimeNode, runtimeSupportsPreviews, validateManifest, type RuntimeManifest } from './runtime.ts';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import type { Job } from '../server/updates/control.ts';
+import { desktopSweep, planSweep, removeSweep, sweepFolders, sweepIdentity, type Artifact, type SweepRoots } from './retention-sweep.ts';
 import type { Target } from '../server/updates/releases.ts';
 
 const exec = promisify(execFile);
@@ -83,13 +84,56 @@ export async function assertListenAvailable(host: string, port: number) {
 }
 function entry(file: string) { return fs.lstatSync(file, { throwIfNoEntry: false }); }
 
-function preparedDesktopRelease(dir: string, revision: string) {
-  if (!/^[a-f0-9]{40}$/.test(revision) || !entry(path.join(dir, '.prepared'))?.isFile() ||
-      !entry(path.join(dir, 'runtime.json'))?.isFile()) return false;
-  const manifest = readJson<RuntimeManifest>(path.join(dir, 'runtime.json'));
-  if (!manifest || !/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(manifest.version)) return false;
-  validateManifest(manifest, { revision, version: manifest.version });
-  return true;
+type Selection = { release: string; previous?: string; backup?: string; jobId?: string };
+
+export function readRecoveryPaths(state: string, expected?: Selection, firstInstall?: string) {
+  const history = path.join(state, 'history');
+  const directory = entry(history);
+  if (!directory && !expected) return [];
+  if (!directory?.isDirectory()) throw Error('Invalid updater history directory');
+  const protectedPaths: string[] = [];
+  let acknowledged = !expected;
+  const successful: Journal[] = [];
+  for (const name of fs.readdirSync(history)) {
+    if (!/^[a-zA-Z0-9_-]{1,100}[.]json$/.test(name)) continue;
+    const file = path.join(history, name);
+    const record = entry(file)?.isFile() ? readJson<Journal>(file) : undefined;
+    if (!record || typeof record.phase !== 'string' || name !== record.job?.id + '.json') throw Error('Invalid updater history record');
+    if (record.job.id === expected?.jobId) {
+      acknowledged = record.phase === 'succeeded' && record.successReported === true &&
+        record.previous === expected.previous && record.target === expected.release && record.backup === expected.backup;
+    }
+    if (firstInstall !== undefined && record.phase === 'succeeded') {
+      if (!Number.isFinite(record.startedAt)) throw Error('Invalid updater success history timestamp');
+      successful.push(record);
+    }
+    if (!['succeeded', 'rolled-back', 'failed', 'cancelled'].includes(record.phase)) {
+      const refs = [record.previous, record.target, record.backup];
+      if (record.previous === undefined || refs.some(p => p !== undefined &&
+          (typeof p !== 'string' || !path.isAbsolute(p) || p.includes('\0')))) {
+        throw Error('Invalid unresolved updater reference');
+      }
+      protectedPaths.push(...refs.filter((p): p is string => p !== undefined));
+    }
+  }
+  if (!acknowledged) throw Error('Missing acknowledged updater history');
+  if (firstInstall !== undefined) {
+    // Walk backward from the confirmed selection through consecutive successful
+    // jobs. A missing or unacknowledged transition cannot be skipped.
+    successful.sort((a, b) => b.startedAt - a.startedAt);
+    let release = expected?.release;
+    for (const [index, record] of successful.entries()) {
+      if ((index === 0 && record.job.id !== expected?.jobId) ||
+          successful[index + 1]?.startedAt === record.startedAt ||
+          record.successReported !== true || record.target !== release ||
+          typeof record.previous !== 'string' || !path.isAbsolute(record.previous) ||
+          record.backup !== path.join(state, 'backups', record.job.id)) break;
+      if (record.previous === firstInstall) return protectedPaths;
+      release = record.previous;
+    }
+    throw Error('Incomplete acknowledged first-install history');
+  }
+  return protectedPaths;
 }
 
 export function snapshotDigest(root: string) {
@@ -122,24 +166,6 @@ export function snapshotDigest(root: string) {
 function directoryIdentity(file: string) {
   const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
   if (stat?.isDirectory() && stat.ino !== 0n) return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
-}
-
-function finishRetirement(recordFile: string) {
-  if (!entry(recordFile)?.isFile()) return;
-  const record = readJson<{ container: string; payload: string }>(recordFile);
-  if (!record || typeof record.container !== 'string' || typeof record.payload !== 'string') return;
-  const container = recordFile.slice(0, -'.json'.length);
-  if (entry(container)) {
-    if (directoryIdentity(container) !== record.container) return;
-    const payload = path.join(container, 'payload');
-    if (entry(payload)) {
-      if (directoryIdentity(payload) !== record.payload) return;
-      fs.rmSync(payload, { recursive: true, force: true });
-    }
-    fs.rmdirSync(container);
-  }
-  syncDirectory(path.dirname(recordFile));
-  fs.rmSync(recordFile);
 }
 
 export class Controller {
@@ -177,17 +203,54 @@ export class Controller {
   protected desktopRuntime() {
     return this.s.mode === 'runtime' && (process.platform === 'darwin' || process.platform === 'win32');
   }
-  private pendingDesktopSelection() {
+  private pendingSettingsRetention() {
+    return ['runtime-install.json', 'windows-retention.json'].some(name => entry(path.join(this.s.stateDir, name)));
+  }
+  private pendingDesktopSelection(forSweep = false) {
     if (!this.desktopRuntime()) return false;
     const state = this.s.stateDir;
-    if (entry(path.join(state, 'runtime-install.json'))) return true;
-    const confirmed = readJson<{ release: string }>(path.join(state, 'last-success.json'));
+    if (this.pendingSettingsRetention()) return true;
+    const successFile = path.join(state, 'last-success.json');
+    const successInfo = entry(successFile);
+    if (successInfo && !successInfo.isFile()) return true;
+    const confirmed = readJson<Selection>(successFile);
     const selected = this.current();
     if (confirmed && confirmed.release !== selected) return true;
-    const native = readJson<{ release: string; started: boolean; previous?: string; conflicts?: unknown[] }>(path.join(state, 'runtime-retention.json'));
-    // Settings can restore the confirmed selection while keeping a failed candidate for recovery.
-    if (native && (native.started !== true || native.conflicts?.length)) return true;
-    return native?.release === selected && !!native.previous && !confirmed;
+    const file = path.join(state, 'runtime-retention.json');
+    const info = entry(file);
+    if (!info) return false;
+    if (!info.isFile()) return true;
+    const native = readJson<Selection & {
+      started: boolean; conflicts?: unknown[]; sweepVersion?: number;
+      snapshot?: { inode: string; digest: string };
+    }>(file);
+    if (!native || native.started !== true || native.conflicts?.length || native.sweepVersion !== undefined) return true;
+    const firstInstall = typeof native.release === 'string' && path.isAbsolute(native.release) &&
+      Object.keys(native).every(key => ['release', 'started', 'backup', 'snapshot'].includes(key)) &&
+      (native.backup === undefined && native.snapshot === undefined ||
+        typeof native.backup === 'string' && native.backup === path.join(state, 'backups', path.basename(native.backup)) &&
+        /^native-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(path.basename(native.backup)) &&
+        /^\d+$/.test(native.snapshot?.inode ?? '') && /^[a-f0-9]{64}$/.test(native.snapshot?.digest ?? ''));
+    if (!firstInstall) return forSweep || native.release !== selected || (!!native.previous && !confirmed);
+
+    const currentFile = path.join(state, 'current.json');
+    if (!entry(currentFile)?.isFile()) return true;
+    const current = readJson<Selection>(currentFile);
+    if (current?.release !== selected || current.previous !== undefined || current.backup !== undefined) return true;
+    if (!confirmed) {
+      // A confirmed first install can update. Keep any adoption snapshot
+      // intent until the API has acknowledged a replacement rollback pair.
+      return forSweep || native.release !== selected;
+    }
+    if (!confirmed.jobId || !/^[a-zA-Z0-9_-]{1,100}$/.test(confirmed.jobId) ||
+        confirmed.backup !== path.join(state, 'backups', confirmed.jobId)) return true;
+    try { readRecoveryPaths(state, confirmed, native.release); }
+    catch { return true; }
+    // Only the acknowledgement supersedes the first-install intent. The
+    // sweep separately protects every unresolved history reference.
+    fs.unlinkSync(file);
+    syncDirectory(state);
+    return false;
   }
   private finishRuntimeUpdate() {
     if (!this.desktopRuntime()) return;
@@ -205,77 +268,79 @@ export class Controller {
     try { this.removeObsoleteRuntimeArtifacts(); }
     catch { console.error('Desktop runtime cleanup could not finish. It will retry on a later startup or successful upgrade.'); }
   }
+  protected runtimeSweep() { return desktopSweep; }
   private removeObsoleteRuntimeArtifacts() {
     const j = this.journal;
-    if (j?.phase !== 'succeeded' || !j.successReported) return;
+    if (j?.phase !== 'succeeded' || !j.successReported || !/^[a-zA-Z0-9_-]{1,100}$/.test(j.job.id)) return;
     const state = this.s.stateDir;
-    if (this.pendingDesktopSelection()) return;
-    const success = readJson<{ jobId: string; previous: string; release: string; backup: string }>(path.join(state, 'last-success.json'));
-    // A Settings install or manual recovery may have selected a different runtime.
-    const current = readJson<{ release: string; previous?: string; backup?: string }>(path.join(state, 'current.json'));
+    const sweep = this.runtimeSweep();
+    if (!sweep?.listChildren || state === path.parse(state).root || !entry(state)?.isDirectory()) return;
+    // Settings owns its transaction until it has finished cleanup or recovery.
+    if (this.pendingDesktopSelection(true)) return;
+
+    const successFile = path.join(state, 'last-success.json');
+    const currentFile = path.join(state, 'current.json');
+    if (![successFile, currentFile].every(file => entry(file)?.isFile())) return;
+    const success = readJson<{ jobId: string; previous: string; release: string; backup: string }>(successFile);
+    const current = readJson<{ release: string; previous?: string; backup?: string }>(currentFile);
     if (!success || !j.backup || success.jobId !== j.job.id || success.release !== j.target ||
         success.previous !== j.previous || success.backup !== j.backup || current?.release !== success.release ||
-        ![success.release, success.previous, success.backup].every(p => entry(p)?.isDirectory()) ||
+        success.backup !== path.join(state, 'backups', j.job.id) ||
+        ![success.release, success.previous, success.backup].every(p => path.isAbsolute(p) && entry(p)?.isDirectory()) ||
         !j.backupIdentity || directoryIdentity(success.backup) !== j.backupIdentity ||
         !j.backupDigest || snapshotDigest(success.backup) !== j.backupDigest) return;
+    for (const [selected, confirmed] of [[current.previous, success.previous], [current.backup, success.backup]]) {
+      if (selected !== undefined && (!selected || !path.isAbsolute(selected) ||
+          fs.realpathSync.native(selected) !== fs.realpathSync.native(confirmed!))) return;
+    }
 
-    const protectedPaths = [this.s.initialRelease, current.release, current.previous, current.backup, success.previous, success.backup];
-    const backups = new Set<string>();
-    const history = path.join(state, 'history');
-    if (!entry(history)?.isDirectory()) return;
-    for (const name of fs.readdirSync(history)) {
-      if (!/^[a-zA-Z0-9_-]{1,100}\.json$/.test(name)) continue;
-      const file = path.join(history, name);
-      if (!entry(file)?.isFile()) continue;
-      const record = readJson<Journal>(file);
-      if (!record || name !== `${record.job?.id}.json`) throw Error('Invalid updater history');
-      if (!['succeeded', 'rolled-back', 'failed', 'cancelled'].includes(record.phase)) {
-        protectedPaths.push(record.previous, record.target, record.backup);
-      } else if (/^[a-f0-9]{32}$/.test(record.job.id) &&
-          record.backup === path.join(state, 'backups', record.job.id)) {
-        backups.add(record.job.id);
+    const base = path.join(success.previous, 'build-info.json');
+    const revision = j.job.target.baseRevision;
+    if (!revision || !entry(base)?.isFile() || !entry(runtimeNode(success.previous))?.isFile() ||
+        !entry(path.join(success.previous, 'server', 'main.ts'))?.isFile() ||
+        !entry(path.join(success.previous, 'updater', 'desktop.ts'))?.isFile() ||
+        readJson<{ revision: string }>(base)?.revision !== revision) return;
+    fs.accessSync(runtimeNode(success.previous), fs.constants.X_OK);
+    if (process.platform !== 'win32') {
+      const manifestFile = path.join(success.previous, 'runtime.json');
+      if (!entry(manifestFile)?.isFile()) return;
+      const manifest = readJson<RuntimeManifest>(manifestFile);
+      if (!manifest || typeof manifest.version !== 'string' || typeof manifest.sha256 !== 'string') return;
+      validateManifest(manifest, { version: manifest.version, revision });
+    }
+
+    const protectedPaths = [
+      this.s.initialRelease, current.release, current.previous, current.backup, success.previous, success.backup,
+      ...readRecoveryPaths(state, success),
+    ];
+    const file = path.join(state, 'api-retention.json');
+    const recordInfo = entry(file);
+    if (recordInfo && !recordInfo.isFile()) return;
+    const record = readJson<{ version: number; jobId: string; roots: SweepRoots; pending: Artifact[] }>(file);
+    if (record && record.version !== 1) return;
+    const roots: SweepRoots = record?.jobId === j.job.id ? record.roots : {};
+    // Capture each root once per acknowledged update. A retry inventories that
+    // same directory again, so new references and replacement children are rechecked.
+    for (const folder of sweepFolders) {
+      if (Object.hasOwn(roots, folder)) continue;
+      const root = path.join(state, folder);
+      try {
+        const rootInfo = entry(root);
+        roots[folder] = sweep.rootIdentity
+          ? sweep.rootIdentity(state, folder)
+          : rootInfo?.isDirectory() ? sweepIdentity(root) ?? null : null;
+        if (rootInfo && roots[folder] === null) console.error('Skipping an unsafe updater sweep root.');
+      } catch {
+        console.error('Could not inspect an updater sweep root. Cleanup will retry.');
       }
     }
-    // Fold case and Unicode aliases conservatively on both desktop platforms.
-    const pathKey = (p: string) => path.resolve(p).normalize('NFC').toLowerCase();
-    const keep = protectedPaths.filter((p): p is string => typeof p === 'string').flatMap(p =>
-      [pathKey(p), ...(fs.existsSync(p) ? [pathKey(fs.realpathSync(p))] : [])]);
-    for (const kind of ['releases', 'backups'] as const) {
-      const root = path.join(state, kind);
-      if (!entry(root)?.isDirectory()) continue;
-      for (const name of fs.readdirSync(root)) {
-        const candidate = path.join(root, name);
-        try {
-          const retirement = /^\.api-retired-[a-zA-Z0-9]{6}\.json$/.test(name);
-          const directory = retirement ? candidate.slice(0, -'.json'.length) : candidate;
-          const keys = [pathKey(directory), ...(entry(directory)?.isDirectory() ? [pathKey(fs.realpathSync(directory))] : [])];
-          if (keep.some(p => keys.some(key => p === key || p.startsWith(key + path.sep)))) continue;
-          if (retirement) {
-            finishRetirement(candidate);
-            continue;
-          }
-          if (!entry(candidate)?.isDirectory()) continue;
-          if (kind === 'backups') {
-            const control = path.join(candidate, 'update-control.json');
-            // A history path alone cannot distinguish a replacement at the same name.
-            if (!backups.has(name) || !entry(control)?.isFile() ||
-                readJson<{ job?: { id: string } }>(control)?.job?.id !== name) continue;
-          } else if (!preparedDesktopRelease(candidate, name)) continue;
-          const payload = directoryIdentity(candidate);
-          if (!payload) continue;
-          const retired = fs.mkdtempSync(path.join(root, '.api-retired-'));
-          const container = directoryIdentity(retired);
-          if (!container) { fs.rmdirSync(retired); continue; }
-          // Persist the original identities outside the container before moving the payload.
-          const recordFile = retired + '.json';
-          atomic(recordFile, { container, payload });
-          fs.renameSync(candidate, path.join(retired, 'payload'));
-          finishRetirement(recordFile);
-        } catch {
-          console.error('An obsolete desktop runtime artifact could not be removed. Cleanup will retry.');
-        }
-      }
-    }
+    const { plan, deferred } = planSweep(sweep, state, roots, protectedPaths);
+    const deferredWork = record?.jobId === j.job.id
+      ? record.pending.filter(artifact => deferred.has(artifact.path.split('/')[0]!)) : [];
+    const intent = { version: 1, jobId: j.job.id, roots, pending: [...plan, ...deferredWork] };
+    atomic(file, intent);
+    const { unfinished } = removeSweep(sweep, state, plan);
+    atomic(file, { ...intent, pending: [...unfinished, ...deferredWork] });
   }
   async tick() {
     const poll = await this.api('poll', {});
@@ -578,7 +643,7 @@ export class Controller {
     // Restrict every backup entry, even if original data had permissive modes.
     const restrict = (p: string) => { const st = fs.lstatSync(p); if (st.isSymbolicLink()) return; fs.chmodSync(p, st.isDirectory() ? 0o700 : 0o600 | (st.mode & 0o100)); if (st.isDirectory()) for (const name of fs.readdirSync(p)) restrict(path.join(p, name)); }; restrict(dir);
     fs.rmSync(path.join(dir, '.server-lock'), { force: true });
-    const sync = (p: string) => { const st = fs.lstatSync(p); if (st.isSymbolicLink()) return; if (st.isDirectory()) for (const n of fs.readdirSync(p)) sync(path.join(p, n)); if (process.platform === 'win32' && st.isDirectory()) return; const fd = fs.openSync(p, 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); } }; sync(dir);
+    const sync = (p: string) => { const st = fs.lstatSync(p); if (st.isSymbolicLink()) return; if (st.isDirectory()) for (const n of fs.readdirSync(p)) sync(path.join(p, n)); if (process.platform === 'win32' && st.isDirectory()) return; const fd = fs.openSync(p, process.platform === 'win32' ? 'r+' : 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); } }; sync(dir);
     const j = this.journal!;
     j.backup = dir;
     if (this.desktopRuntime()) {

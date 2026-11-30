@@ -1,7 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { createRequire } from 'node:module';
-import { atomic, readJson, snapshotDigest, type Journal, type Settings } from './engine.ts';
+import { atomic, readJson, readRecoveryPaths, snapshotDigest, type Journal, type Settings } from './engine.ts';
+import { desktopSweep, planSweep, removeSweep, type Artifact, type SweepRoots } from './retention-sweep.ts';
+export { sweepIdentity } from './retention-sweep.ts';
+
+const sweep = process.platform === 'darwin' ? desktopSweep : undefined;
+export const nativeRetentionVersion = sweep?.listChildren ? 3 : 0;
 
 type Rollback = { release: string; previous?: string; backup?: string; jobId?: string };
 type Receipt = { inode: string; digest: string };
@@ -12,8 +16,8 @@ type Retention = Rollback & {
   baseline?: Rollback;
   conflicts?: Rollback[];
   sweepVersion?: number;
-  sweepRoots?: Record<string, string>;
-  sweep?: { path: string; identity: string; rootIdentity: string }[];
+  sweepRoots?: SweepRoots;
+  sweep?: Artifact[];
 };
 
 const terminal = new Set(['succeeded', 'rolled-back', 'failed', 'cancelled']);
@@ -26,70 +30,6 @@ function sameRecord(left?: Rollback, right?: Rollback) {
   if (!left || !right) return left === right;
   return left.release === right.release && left.previous === right.previous
     && left.backup === right.backup && left.jobId === right.jobId;
-}
-
-function readRecoveryPaths(state: string) {
-  const history = path.join(state, 'history');
-  const directory = stat(history);
-  if (!directory) return [];
-  if (!directory.isDirectory()) throw Error('Invalid updater history directory');
-  const protectedPaths: string[] = [];
-  for (const name of fs.readdirSync(history)) {
-    if (!/^[a-zA-Z0-9_-]{1,100}[.]json$/.test(name)) continue;
-    const file = path.join(history, name);
-    const record = stat(file)?.isFile() ? readJson<Journal>(file) : undefined;
-    if (!record || typeof record.phase !== 'string' || name !== record.job?.id + '.json') throw Error('Invalid updater history record');
-    if (!terminal.has(record.phase)) {
-      const refs = [record.previous, record.target, record.backup];
-      if (record.previous === undefined || refs.some(p => p !== undefined &&
-          (typeof p !== 'string' || !path.isAbsolute(p) || p.includes('\0')))) {
-        throw Error('Invalid unresolved updater reference');
-      }
-      protectedPaths.push(...refs.filter((p): p is string => p !== undefined));
-    }
-  }
-  return protectedPaths;
-}
-
-export function sweepIdentity(file: string) {
-  const info = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
-  if (!info) return undefined;
-  return `${info.dev}:${info.ino}:${info.birthtimeNs / 1_000_000_000n}:${info.birthtimeNs % 1_000_000_000n}`;
-}
-
-type Sweep = {
-  removeChild(state: string, root: string, entry: string, rootIdentity: string, identity: string): number;
-  listChildren(state: string, root: string, rootIdentity: string): {
-    caseSensitive: boolean; entries: { name: string; identity: string }[];
-  } | null;
-};
-const sweep = (() => {
-  if (process.platform !== 'darwin') return undefined;
-  try { return createRequire(import.meta.url)('./native-sweep.node') as Sweep; }
-  catch { return undefined; }
-})();
-export const nativeRetentionVersion = sweep?.listChildren ? 3 : 0;
-
-function pathKey(file: string) { return path.resolve(file).normalize('NFC'); }
-
-function pathKeys(file: string) {
-  const absolute = path.resolve(file);
-  const keys = [absolute, ...(fs.existsSync(file) ? [fs.realpathSync(file)] : [])];
-  let parent: string = path.sep, parts = absolute.split(path.sep).filter(Boolean), hops = 0;
-  while (parts.length && hops < 40) {
-    const name = parts.shift()!;
-    if (name === '.') continue;
-    if (name === '..') { parent = path.dirname(parent); continue; }
-    const next = path.join(parent, name);
-    if (stat(next)?.isSymbolicLink()) {
-      keys.push(next);
-      const link = fs.readlinkSync(next);
-      if (path.isAbsolute(link)) parent = path.sep;
-      parts = [...link.split(path.sep).filter(Boolean), ...parts];
-      hops++;
-    } else { parent = next; }
-  }
-  return keys.map(pathKey);
 }
 
 // Called after readiness and bootstrap while the desktop supervisor owns the
@@ -138,74 +78,18 @@ export function finishNativeRetention(s: Settings, current: string, journal?: Jo
   if (selected?.release !== release) return;
   if (selected.previous && (!fs.existsSync(selected.previous) || fs.realpathSync(selected.previous) !== fs.realpathSync(previous))) return;
   if (selected.backup && (!fs.existsSync(selected.backup) || fs.realpathSync(selected.backup) !== fs.realpathSync(backup))) return;
-  const kept = [release, previous, backup, s.initialRelease, selected.previous, selected.backup, ...readRecoveryPaths(state)]
-    .filter((p): p is string => !!p).flatMap(pathKeys);
-  let warning = false;
-  const plan: NonNullable<Retention['sweep']> = [];
-  const deferred = new Set<string>();
-  for (const folder of ['backups', 'releases']) {
-    const rootIdentity = sweepRoots[folder];
-    if (typeof rootIdentity !== 'string') continue;
-    const root = path.join(state, folder);
-    let inventory;
-    try {
-      if (!stat(root)) continue;
-      inventory = sweep.listChildren(state, folder, rootIdentity);
-    } catch {
-      deferred.add(folder);
-      warning = true;
-      console.error('Could not enumerate an updater sweep root. Cleanup will retry.');
-      continue;
-    }
-    if (!inventory) {
-      warning = true;
-      console.error('Skipping an unsafe or substituted updater sweep root.');
-      continue;
-    }
-    const fold = (value: string) => inventory.caseSensitive ? value : value.toLowerCase();
-    const protectedKeys = kept.map(fold);
-    for (const { name, identity } of inventory.entries) {
-      const keys = [pathKey(path.join(root, name)), pathKey(path.join(fs.realpathSync(root), name))].map(fold);
-      if (protectedKeys.some(p => keys.some(key => p === key || p.startsWith(key + path.sep)))) continue;
-      plan.push({ path: folder + '/' + name, identity, rootIdentity });
-    }
-  }
+  const { plan, deferred, warning } = planSweep(sweep, state, sweepRoots,
+    [release, previous, backup, s.initialRelease, selected.previous, selected.backup, ...readRecoveryPaths(state)]);
   const deferredWork = (retention.sweep ?? []).filter(entry => deferred.has(entry.path.split('/')[0]!));
   retention.sweep = [...plan, ...deferredWork];
   atomic(file, retention);
   if (!sameRecord(observed, replacement)) atomic(successPath, replacement);
-  const unfinished = deferredWork;
-  for (const artifact of plan) {
-    const [folder, name] = artifact.path.split('/') as [string, string];
-    const root = path.join(state, folder);
-    const target = path.join(root, name);
-    try {
-      const rootInfo = stat(root);
-      if (!rootInfo) continue;
-      if (!rootInfo.isDirectory() || sweepIdentity(root) !== artifact.rootIdentity) {
-        warning = true;
-        console.error('Skipping an unsafe or substituted updater sweep root.');
-        continue;
-      }
-      const identity = sweepIdentity(target);
-      if (!identity) continue;
-      if (identity !== artifact.identity) {
-        unfinished.push({ ...artifact, identity });
-        continue;
-      }
-      if (remove) remove(target);
-      else if (sweep.removeChild(state, folder, name, artifact.rootIdentity, artifact.identity)) throw Error('Removal failed');
-    } catch {
-      unfinished.push(artifact);
-      warning = true;
-      console.error('An updater artifact could not be removed. Cleanup will retry.');
-    }
-  }
-  if (unfinished.length || deferred.size) {
-    retention.sweep = unfinished;
+  const removed = removeSweep(sweep, state, plan, remove);
+  if (removed.unfinished.length || deferred.size) {
+    retention.sweep = [...removed.unfinished, ...deferredWork];
     atomic(file, retention);
   } else {
     fs.rmSync(file);
   }
-  return warning;
+  return warning || removed.warning;
 }
