@@ -623,7 +623,10 @@ test('desktop retention on Windows removes case- and Unicode-distinct siblings a
   const unlock = acquireController(s);
   const backups = path.join(s.stateDir, 'backups');
   const releases = path.join(s.stateDir, 'releases');
-  const disk = path.join(tmp, 'retention-fixture.vhdx');
+  // DiskPart can retain a handle to the detached VHD past test teardown.
+  // Keep its backing file outside the test tree so it cannot block tree cleanup.
+  const diskDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'switchboard-retention-vhd-'));
+  const disk = path.join(diskDirectory, 'volume.vhdx');
   const mount = path.join(releases, 'nested-volume');
   const mountPath = mount + path.sep;
   const script = path.join(tmp, 'retention-diskpart.txt');
@@ -681,7 +684,12 @@ test('desktop retention on Windows removes case- and Unicode-distinct siblings a
         }
         // A failed setup can leave a detached volume's empty mount directory.
         if (fs.lstatSync(mount, { throwIfNoEntry: false })?.isSymbolicLink()) fs.rmdirSync(mount);
-        fs.rmSync(disk, { force: true });
+      }
+      try {
+        fs.rmSync(diskDirectory, { recursive: true, force: true, maxRetries: 6, retryDelay: 200 });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EPERM') throw error;
+        console.error('The detached VHD backing file is still held by Windows. Runner temp cleanup will remove it.');
       }
     } catch (error) {
       if (!testFailed) throw error;
