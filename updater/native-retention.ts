@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { atomic, readJson, snapshotDigest, type Journal, type Settings } from './engine.ts';
 
 type Rollback = { release: string; previous?: string; backup?: string; jobId?: string };
@@ -10,7 +11,8 @@ type Retention = Rollback & {
   snapshot?: Receipt;
   baseline?: Rollback;
   conflicts?: Rollback[];
-  plan?: { path: string; inode: string }[];
+  sweepVersion?: number;
+  sweep?: { path: string; identity: string; rootIdentity: string }[];
 };
 
 const terminal = new Set(['succeeded', 'rolled-back', 'failed', 'cancelled']);
@@ -43,43 +45,60 @@ function readRecoveryPaths(state: string) {
   return protectedPaths;
 }
 
-function ownsBackup(state: string, backup: string, identity: string) {
-  const name = path.basename(backup);
-  if (/^native-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(name)) {
-    const root = path.join(state, 'snapshot-ownership');
-    const marker = path.join(root, name + '.json');
-    return stat(root)?.isDirectory() && stat(marker)?.isFile()
-      && readJson<Receipt>(marker)?.inode === identity;
-  }
-  if (!/^[a-f0-9]{32}$/.test(name)) return false;
-  const history = path.join(state, 'history', name + '.json');
-  const control = path.join(backup, 'update-control.json');
-  if (!stat(history)?.isFile() || !stat(control)?.isFile()) return false;
-  const record = readJson<Journal>(history);
-  return record?.job?.id === name && terminal.has(record.phase)
-    && !!record.backup && fs.existsSync(record.backup) && fs.realpathSync(record.backup) === fs.realpathSync(backup)
-    && readJson<{ job?: { id: string } }>(control)?.job?.id === name;
+export function sweepIdentity(file: string) {
+  const info = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!info) return undefined;
+  return `${info.dev}:${info.ino}:${info.birthtimeNs / 1_000_000_000n}:${info.birthtimeNs % 1_000_000_000n}`;
 }
 
+type Sweep = { removeChild(state: string, root: string, entry: string, rootIdentity: string, identity: string): number };
+const sweep = (() => {
+  if (process.platform !== 'darwin') return undefined;
+  try { return createRequire(import.meta.url)('./native-sweep.node') as Sweep; }
+  catch { return undefined; }
+})();
+export const nativeRetentionVersion = sweep ? 2 : 0;
+
+function pathKey(file: string) { return path.resolve(file).normalize('NFC').toLowerCase(); }
+
 function pathKeys(file: string) {
-  return [path.resolve(file), ...(fs.existsSync(file) ? [fs.realpathSync(file)] : [])]
-    .map(p => p.normalize('NFC').toLowerCase());
+  const absolute = path.resolve(file);
+  const keys = [absolute, ...(fs.existsSync(file) ? [fs.realpathSync(file)] : [])];
+  let parent: string = path.sep, parts = absolute.split(path.sep).filter(Boolean), hops = 0;
+  while (parts.length && hops < 40) {
+    const name = parts.shift()!;
+    if (name === '.') continue;
+    if (name === '..') { parent = path.dirname(parent); continue; }
+    const next = path.join(parent, name);
+    if (stat(next)?.isSymbolicLink()) {
+      keys.push(next);
+      const link = fs.readlinkSync(next);
+      if (path.isAbsolute(link)) parent = path.sep;
+      parts = [...link.split(path.sep).filter(Boolean), ...parts];
+      hops++;
+    } else { parent = next; }
+  }
+  return keys.map(pathKey);
 }
 
 // Called after readiness and bootstrap while the desktop supervisor owns the
 // controller lease. The running server owns the separate server lease.
 export function finishNativeRetention(s: Settings, current: string, journal?: Journal,
-  remove = (target: string) => fs.rmSync(target, { recursive: true })) {
+  remove?: (target: string) => void) {
+  if (!sweep) return;
   const state = s.stateDir;
+  if (path.resolve(state) === path.parse(state).root || !stat(state)?.isDirectory()) return;
   const file = path.join(state, 'runtime-retention.json');
   if (!stat(file)?.isFile() || stat(path.join(state, 'runtime-install.json'))) return;
   const retention = readJson<Retention>(file);
-  if (!retention || retention.release !== current) return;
+  if (!retention || retention.release !== current || (retention.sweepVersion !== undefined && retention.sweepVersion !== 2)) return;
   if (!retention.started) {
     retention.started = true;
     atomic(file, retention);
   }
-  const { release, previous, backup, snapshot, plan } = retention;
+  // A v1 intent can record readiness, but only Swift may migrate its plan.
+  if (retention.sweepVersion !== 2) return;
+  const { release, previous, backup, snapshot, sweep: plan } = retention;
   if (retention.conflicts?.length || !previous || !backup || !snapshot || !Array.isArray(plan)
       || (journal && (!terminal.has(journal.phase)
         || (journal.phase === 'succeeded' && journal.job.id !== retention.coreJob)))) return;
@@ -97,39 +116,54 @@ export function finishNativeRetention(s: Settings, current: string, journal?: Jo
       || inode(backup) !== snapshot.inode || snapshotDigest(backup) !== snapshot.digest) return;
 
   const successPath = path.join(state, 'last-success.json');
+  const successInfo = stat(successPath);
+  if (successInfo && !successInfo.isFile()) return;
   const observed = readJson<Rollback>(successPath);
   const replacement = { release, previous, backup, jobId: path.basename(backup) };
   if (!sameRecord(observed, retention.baseline) && !sameRecord(observed, replacement)) return;
-  const kept = [release, previous, backup, s.initialRelease, ...readRecoveryPaths(state)]
+  const currentFile = path.join(state, 'current.json');
+  if (!stat(currentFile)?.isFile()) return;
+  const selected = readJson<Rollback>(currentFile);
+  if (selected?.release !== release) return;
+  const kept = [release, previous, backup, s.initialRelease, selected.previous, selected.backup, ...readRecoveryPaths(state)]
     .filter((p): p is string => !!p).flatMap(pathKeys);
   if (!sameRecord(observed, replacement)) atomic(successPath, replacement);
+  const unfinished: typeof plan = [];
   for (const artifact of plan) {
     const match = /^(backups|releases)\/([^/]+)$/.exec(artifact.path);
     if (!match || ['.', '..'].includes(match[2]!)) continue;
     const folder = match[1]!, name = match[2]!;
-    const root = path.join(state, folder);
-    const target = path.join(root, name);
-    if (!stat(root)?.isDirectory()) continue;
-    if (typeof artifact.inode !== 'string' || inode(target) !== artifact.inode) continue;
-    if (pathKeys(target).some(key => kept.some(p => p === key || p.startsWith(key + path.sep)))) continue;
-    if (folder === 'backups') {
-      try {
-        if (!ownsBackup(state, target, artifact.inode)) continue;
-      } catch (error) {
-        if (error instanceof SyntaxError) continue;
-        throw error;
+    const target = path.join(state, folder, name);
+    // Use the lexical entry path for the removal decision. A symlink's target
+    // is protected separately, but an unreferenced link can be unlinked.
+    const keys = [pathKey(target)];
+    const root = path.dirname(target);
+    if (stat(root)?.isDirectory()) keys.push(pathKey(path.join(fs.realpathSync(root), name)));
+    if (kept.some(p => keys.some(key => p === key || p.startsWith(key + path.sep)))) continue;
+    try {
+      const rootInfo = stat(root);
+      if (!rootInfo) continue;
+      if (!rootInfo.isDirectory() || sweepIdentity(root) !== artifact.rootIdentity) {
+        console.error('Skipping an unsafe or substituted updater sweep root.');
+        continue;
       }
-      if (/^[a-f0-9]{32}$/.test(name)) {
-        // Keep the embedded proof until the snapshot payload is gone.
-        for (const child of fs.readdirSync(target)) {
-          if (child !== 'update-control.json') remove(path.join(target, child));
-        }
+      const identity = sweepIdentity(target);
+      if (!identity) continue;
+      if (identity !== artifact.identity) {
+        unfinished.push({ ...artifact, identity });
+        continue;
       }
-    }
-    remove(target);
-    if (folder === 'backups' && stat(directory)?.isDirectory()) {
-      fs.rmSync(path.join(directory, name + '.json'), { force: true });
+      if (remove) remove(target);
+      else if (sweep.removeChild(state, folder, name, artifact.rootIdentity, artifact.identity)) throw Error('Removal failed');
+    } catch {
+      unfinished.push(artifact);
+      console.error('An updater artifact could not be removed. Cleanup will retry.');
     }
   }
-  fs.rmSync(file);
+  if (unfinished.length) {
+    retention.sweep = unfinished;
+    atomic(file, retention);
+  } else {
+    fs.rmSync(file);
+  }
 }
