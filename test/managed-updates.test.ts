@@ -182,10 +182,6 @@ class DesktopRetentionController extends FakeController {
   override async identifyCurrent() { return this.current(); }
   protected override desktopRuntime() { return this.s.mode === 'runtime'; }
   override async prepare(t = this.journal!.job.target) { return fixtureRuntime(this.s, t.revision); }
-  override async snapshot() {
-    atomic(path.join(this.s.dataDir, 'update-control.json'), { job: this.journal!.job });
-    await super.snapshot();
-  }
   override async api(endpoint: string, body?: any) {
     if (endpoint === 'poll') {
       const polled = this.queuedJob ?? this.journal!.job;
@@ -356,6 +352,7 @@ test('desktop retention leaves recovery artifacts after readiness, open and succ
         const c = new DesktopRetentionController(s);
         const first = desktopJob(4);
         await c.execute(first);
+        assertUpdateSucceeded(c);
         const oldBackup = c.journal!.backup!;
         const oldRelease = c.current();
         const stale = fixtureRuntime(s, 'f'.repeat(40));
@@ -481,7 +478,7 @@ test('desktop retention preserves the older pair if the retained snapshot is emp
           fs.mkdirSync(retained);
         } else {
           fs.rmSync(path.join(retained, 'secret.key'));
-          assert.ok(fs.existsSync(path.join(retained, 'update-control.json')));
+          assert.ok(fs.existsSync(path.join(retained, 'switchboard.db')));
         }
         const restarted = new DesktopRetentionController({ ...s, initialRelease: c.current() });
         await restarted.recover();
