@@ -140,6 +140,306 @@ test('updater death recovers pre-open only, with no deployment replay', async ()
   const opened = new FakeController(s); await opened.recover(); assert.equal(opened.journal!.phase, 'recovery-required'); assert.ok(!opened.events.includes('stop'));
 });
 
+class DesktopRetentionController extends FakeController {
+  failSuccessReport = false;
+  queuedJob?: ReturnType<typeof desktopJob>;
+  override async identifyCurrent() { return this.current(); }
+  protected override desktopRuntime() { return this.s.mode === 'runtime'; }
+  override async prepare(t = this.journal!.job.target) { return fixtureRuntime(this.s, t.revision); }
+  override async snapshot() {
+    atomic(path.join(this.s.dataDir, 'update-control.json'), { job: this.journal!.job });
+    await super.snapshot();
+  }
+  override async api(endpoint: string, body?: any) {
+    if (endpoint === 'poll') {
+      const polled = this.queuedJob ?? this.journal!.job;
+      return { protocol: 1, build: { revision: polled.target.baseRevision }, job: polled };
+    }
+    if (endpoint === 'report' && body.state === 'succeeded' && this.failSuccessReport) throw Error('report failed');
+    return super.api(endpoint, body);
+  }
+}
+
+function fixtureRuntime(s: Settings, revision: string) {
+  const dir = path.join(s.stateDir, 'releases', revision);
+  const platform = process.platform === 'win32' ? 'win32' : 'darwin';
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, '.prepared'), '');
+  atomic(path.join(dir, 'runtime.json'), {
+    origin: 'tader/switchboard', version: target.version, protocol: 1, revision, platform,
+    arch: process.arch, archive: `switchboard-runtime-${platform}-${process.arch}.tar.gz`, sha256: '0'.repeat(64),
+  });
+  return dir;
+}
+
+function desktopFixture(name: string) {
+  const s = settings(name);
+  s.mode = 'runtime';
+  s.initialRelease = fixtureRuntime(s, baseRevision);
+  return s;
+}
+
+function desktopJob(step: number, base = baseRevision) {
+  return { ...job(), id: String(step).padStart(32, '0'), target: { ...target, baseRevision: base, revision: String(step).repeat(40) } };
+}
+
+test('desktop retention keeps the initial supervisor runtime until restart, and retains a restorable pair', async t => {
+  const s = desktopFixture('desktop-retention');
+  let unlock = acquireController(s);
+  t.after(() => unlock());
+  const c = new DesktopRetentionController(s);
+  const first = desktopJob(1), second = desktopJob(2, first.target.revision), third = desktopJob(3, second.target.revision);
+  const data = path.join(s.dataDir, 'secret.key');
+  fs.writeFileSync(data, 'before first');
+  await c.execute(first);
+  const firstBackup = c.journal!.backup!;
+  const firstRelease = c.current();
+  const manualBackup = path.join(s.stateDir, 'backups', 'a'.repeat(32));
+  fs.mkdirSync(manualBackup);
+  fs.writeFileSync(path.join(manualBackup, 'switchboard.db'), 'manual export');
+  const unrelatedRelease = path.join(s.stateDir, 'releases', 'f'.repeat(40));
+  fs.mkdirSync(unrelatedRelease);
+  fs.writeFileSync(path.join(unrelatedRelease, '.prepared'), '');
+  const unresolvedRelease = fixtureRuntime(s, 'e'.repeat(40));
+  const unresolved = desktopJob(9);
+  const unresolvedBackup = path.join(s.stateDir, 'backups', unresolved.id);
+  fs.mkdirSync(unresolvedBackup);
+  atomic(path.join(s.stateDir, 'history', unresolved.id + '.json'), {
+    phase: 'recovery-required', job: unresolved, previous: unresolvedRelease, backup: unresolvedBackup,
+  });
+
+  fs.writeFileSync(data, 'before second');
+  await c.execute(second);
+  const secondBackup = c.journal!.backup!;
+  const secondRelease = c.current();
+  assert.ok(!fs.existsSync(firstBackup));
+  fs.mkdirSync(firstBackup);
+  fs.writeFileSync(path.join(firstBackup, 'switchboard.db'), 'replacement export');
+  assert.ok(fs.existsSync(firstRelease));
+
+  fs.writeFileSync(data, 'before third');
+  const rm = fs.rmSync;
+  let interrupted = false;
+  const removal = t.mock.method(fs, 'rmSync', (file: fs.PathLike, options?: fs.RmOptions) => {
+    if (!interrupted && typeof file === 'string' && path.dirname(path.dirname(file)) === path.join(s.stateDir, 'releases') && path.basename(file) === 'payload') {
+      interrupted = true;
+      rm(path.join(file, '.prepared'));
+      throw Object.assign(Error('fixture deletion error'), { code: 'EPERM' });
+    }
+    rm(file, options);
+  });
+  try { await c.execute(third); } finally { removal.mock.restore(); }
+  assert.ok(interrupted);
+  assert.equal(c.journal!.phase, 'succeeded');
+  assert.ok(c.journal!.successReported);
+  assert.ok(!fs.existsSync(firstRelease));
+  assert.ok(!fs.existsSync(secondBackup));
+  const active = c.current();
+  const rollback = JSON.parse(fs.readFileSync(path.join(s.stateDir, 'last-success.json'), 'utf8'));
+  assert.equal(rollback.previous, secondRelease);
+  assert.equal(rollback.release, active);
+  assert.ok(fs.existsSync(s.initialRelease!));
+  assert.ok(fs.readdirSync(path.join(s.stateDir, 'releases')).some(name => name.startsWith('.api-retired-')));
+
+  unlock();
+  const restarted = new DesktopRetentionController({ ...s, initialRelease: active });
+  unlock = acquireController(s);
+  await restarted.recover();
+  assert.equal(restarted.current(), active);
+  await restarted.start(restarted.current());
+  restarted.pruneRuntimeArtifacts();
+  restarted.pruneRuntimeArtifacts();
+  assert.ok(!fs.existsSync(s.initialRelease!));
+  assert.ok(!fs.readdirSync(path.join(s.stateDir, 'releases')).some(name => name.startsWith('.api-retired-')));
+  for (const kept of [active, secondRelease, manualBackup, firstBackup, unrelatedRelease, unresolvedRelease, unresolvedBackup]) assert.ok(fs.existsSync(kept));
+  const restore = path.join(s.stateDir, 'owner-restore');
+  fs.cpSync(rollback.backup, restore, { recursive: true });
+  assert.equal(fs.readFileSync(path.join(restore, 'secret.key'), 'utf8'), 'before third');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(rollback.previous, 'runtime.json'), 'utf8')).revision, second.target.revision);
+});
+
+test('desktop retention leaves recovery artifacts after readiness, open and success reporting failures', async t => {
+  for (const failure of ['failReady', 'failOpen', 'failSuccessReport'] as const) {
+    await t.test(failure, async () => {
+      const s = desktopFixture(failure);
+      const unlock = acquireController(s);
+      try {
+        const c = new DesktopRetentionController(s);
+        const first = desktopJob(4);
+        await c.execute(first);
+        const oldBackup = c.journal!.backup!;
+        const oldRelease = c.current();
+        const stale = fixtureRuntime(s, 'f'.repeat(40));
+        c[failure] = true;
+        await c.execute(desktopJob(5, first.target.revision));
+        assert.equal(c.journal!.phase, failure === 'failReady' ? 'rolled-back' : 'recovery-required');
+        assert.equal(c.journal!.successReported, undefined);
+        const restarted = new DesktopRetentionController(s);
+        restarted.pruneRuntimeArtifacts();
+        for (const kept of [stale, oldBackup, oldRelease, c.journal!.backup!, c.journal!.target!]) assert.ok(fs.existsSync(kept));
+      } finally { unlock(); }
+    });
+  }
+});
+
+test('a restarted desktop controller defers a queued job until Settings confirms its selection', async () => {
+  const s = desktopFixture('native-retention');
+  const c = new DesktopRetentionController(s);
+  let unlock = acquireController(s);
+  try {
+    await c.execute(desktopJob(6));
+    const apiRelease = c.current();
+    const nativeRelease = fixtureRuntime(s, 'f'.repeat(40));
+    const nativeIntent = path.join(s.stateDir, 'runtime-install.json');
+    const nativeRetention = path.join(s.stateDir, 'runtime-retention.json');
+    const current = path.join(s.stateDir, 'current.json');
+    const success = path.join(s.stateDir, 'last-success.json');
+    const confirmed = fs.readFileSync(success, 'utf8');
+    const nativeSelection = { release: nativeRelease, previous: apiRelease, backup: c.journal!.backup };
+    atomic(nativeIntent, nativeSelection);
+
+    unlock();
+    unlock = acquireController(s);
+    const restarted = new DesktopRetentionController({ ...s, initialRelease: nativeRelease });
+    await restarted.recover();
+    restarted.queuedJob = desktopJob(7, 'f'.repeat(40));
+    await restarted.tick();
+    assert.deepEqual(restarted.events, []);
+    assert.ok(fs.existsSync(nativeIntent));
+
+    atomic(current, nativeSelection);
+    const pending = fs.readFileSync(current, 'utf8');
+    fs.rmSync(nativeIntent);
+    await restarted.tick();
+    assert.deepEqual(restarted.events, []);
+    assert.equal(fs.readFileSync(current, 'utf8'), pending);
+    assert.equal(fs.readFileSync(success, 'utf8'), confirmed);
+    for (const kept of [s.initialRelease!, apiRelease, c.journal!.backup!]) assert.ok(fs.existsSync(kept));
+
+    atomic(success, nativeSelection);
+    atomic(nativeRetention, { ...nativeSelection, started: false });
+    await restarted.tick();
+    assert.deepEqual(restarted.events, []);
+    atomic(nativeRetention, { ...nativeSelection, started: true });
+    restarted.failReady = true;
+    await restarted.tick();
+    assert.equal(restarted.journal!.phase, 'rolled-back');
+    assert.deepEqual(JSON.parse(fs.readFileSync(current, 'utf8')), nativeSelection);
+  } finally { unlock(); }
+});
+
+test('a restarted desktop controller preserves failed Settings recovery after selection returns to the confirmed runtime', async () => {
+  const s = desktopFixture('native-reverted-selection');
+  let unlock = acquireController(s);
+  try {
+    const controller = new DesktopRetentionController(s);
+    const first = desktopJob(1);
+    await controller.execute(first);
+    const confirmedRelease = controller.current();
+    const confirmedBackup = controller.journal!.backup!;
+    const current = path.join(s.stateDir, 'current.json');
+    const success = path.join(s.stateDir, 'last-success.json');
+    const records = [current, success].map(file => fs.readFileSync(file, 'utf8'));
+    const failedRelease = fixtureRuntime(s, 'f'.repeat(40));
+    const nativeRetention = path.join(s.stateDir, 'runtime-retention.json');
+    atomic(nativeRetention, {
+      release: failedRelease, previous: confirmedRelease, backup: confirmedBackup, started: false,
+    });
+    const pending = fs.readFileSync(nativeRetention, 'utf8');
+
+    unlock();
+    unlock = acquireController(s);
+    const restarted = new DesktopRetentionController({ ...s, initialRelease: confirmedRelease });
+    await restarted.recover();
+    const queued = desktopJob(2, first.target.revision);
+    restarted.queuedJob = queued;
+    restarted.pruneRuntimeArtifacts();
+    await restarted.tick();
+    assert.deepEqual(restarted.events, []);
+    assert.deepEqual([current, success].map(file => fs.readFileSync(file, 'utf8')), records);
+    assert.equal(fs.readFileSync(nativeRetention, 'utf8'), pending);
+    for (const kept of [s.initialRelease!, confirmedRelease, confirmedBackup, failedRelease]) assert.ok(fs.existsSync(kept));
+
+    // Settings explicitly abandons the failed candidate while holding this lease.
+    fs.rmSync(nativeRetention);
+    await restarted.tick();
+    assert.equal(restarted.journal!.job.id, queued.id);
+    assert.equal(restarted.journal!.phase, 'succeeded');
+    assert.equal(JSON.parse(fs.readFileSync(success, 'utf8')).jobId, queued.id);
+    assert.ok(!fs.existsSync(failedRelease));
+  } finally { unlock(); }
+});
+
+test('desktop retention preserves the older pair if the retained snapshot is empty or incomplete', async t => {
+  for (const replacement of ['empty', 'incomplete'] as const) {
+    await t.test(replacement, async () => {
+      const s = desktopFixture('snapshot-' + replacement);
+      const c = new DesktopRetentionController(s);
+      const unlock = acquireController(s);
+      try {
+        fs.writeFileSync(path.join(s.dataDir, 'secret.key'), 'old key');
+        fs.writeFileSync(path.join(s.dataDir, 'switchboard.db'), 'old database');
+        const first = desktopJob(1);
+        await c.execute(first);
+        const older = { release: c.journal!.previous, backup: c.journal!.backup! };
+        const prune = c.pruneRuntimeArtifacts.bind(c);
+        c.pruneRuntimeArtifacts = () => {};
+        await c.execute(desktopJob(2, first.target.revision));
+        c.pruneRuntimeArtifacts = prune;
+        const retained = c.journal!.backup!;
+        if (replacement === 'empty') {
+          fs.renameSync(retained, retained + '-original');
+          fs.mkdirSync(retained);
+        } else {
+          fs.rmSync(path.join(retained, 'secret.key'));
+          assert.ok(fs.existsSync(path.join(retained, 'update-control.json')));
+        }
+        const restarted = new DesktopRetentionController({ ...s, initialRelease: c.current() });
+        await restarted.recover();
+        restarted.pruneRuntimeArtifacts();
+        const restore = path.join(s.stateDir, 'restore-fixture');
+        fs.cpSync(older.backup, restore, { recursive: true });
+        assert.equal(fs.readFileSync(path.join(restore, 'secret.key'), 'utf8'), 'old key');
+        assert.equal(fs.readFileSync(path.join(restore, 'switchboard.db'), 'utf8'), 'old database');
+        assert.equal(JSON.parse(fs.readFileSync(path.join(older.release, 'runtime.json'), 'utf8')).revision, baseRevision);
+      } finally { unlock(); }
+    });
+  }
+});
+
+test('desktop retirement retries final directory removal and preserves a replacement payload', async t => {
+  const s = desktopFixture('retirement-record');
+  const c = new DesktopRetentionController(s);
+  const unlock = acquireController(s);
+  try {
+    const root = path.join(s.stateDir, 'releases');
+    fixtureRuntime(s, 'd'.repeat(40));
+    fixtureRuntime(s, 'e'.repeat(40));
+    const rmdir = fs.rmdirSync;
+    const blocked: string[] = [];
+    const removal = t.mock.method(fs, 'rmdirSync', (file: fs.PathLike, options?: fs.RmDirOptions) => {
+      if (typeof file === 'string' && path.dirname(file) === root && path.basename(file).startsWith('.api-retired-')) {
+        blocked.push(file);
+        throw Object.assign(Error('fixture final directory error'), { code: 'EPERM' });
+      }
+      rmdir(file, options);
+    });
+    try { await c.execute(desktopJob(1)); } finally { removal.mock.restore(); }
+    assert.equal(blocked.length, 2);
+    const [retry, replaced] = blocked;
+    for (const dir of blocked) assert.ok(fs.existsSync(dir + '.json'));
+    const replacement = path.join(replaced, 'payload');
+    fs.mkdirSync(replacement);
+    fs.writeFileSync(path.join(replacement, 'sentinel'), 'replacement');
+    const restarted = new DesktopRetentionController(s);
+    restarted.pruneRuntimeArtifacts();
+    assert.ok(!fs.existsSync(retry));
+    assert.ok(!fs.existsSync(retry + '.json'));
+    assert.equal(fs.readFileSync(path.join(replacement, 'sentinel'), 'utf8'), 'replacement');
+    assert.ok(fs.existsSync(replaced + '.json'));
+  } finally { unlock(); }
+});
+
 // Isolated in-process API, using real session/token lookup and encryption/database setup.
 test('admin-only jobs and one-time narrow enrollment reject scoped, MCP, peer and updater credentials', async () => {
   const dir = path.join(tmp, 'api'); fs.mkdirSync(dir);

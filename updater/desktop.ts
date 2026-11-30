@@ -24,7 +24,9 @@ async function start(s: Settings) {
     await controller.stop(); await controller.start(controller.current(), false);
     const until = Date.now() + 90000;
     while (true) { try { const r = await fetch(s.appUrl + "/readyz", { signal: AbortSignal.timeout(1000) }); if (r.ok) break; } catch {} if (Date.now() > until) throw Error("Readiness timed out"); await new Promise(r => setTimeout(r, 200)); }
-    const bootstrap = await ipc('bootstrap'); emit({ event: 'started', ...bootstrap });
+    const bootstrap = await ipc('bootstrap');
+    emit({ event: 'started', ...bootstrap });
+    controller.pruneRuntimeArtifacts();
   } catch (e) { await controller.stop().catch(() => {}); controller = undefined; release?.(); release = undefined; throw e; }
 }
 async function stop() {
