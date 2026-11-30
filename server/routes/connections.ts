@@ -442,12 +442,18 @@ oauth.get('/mcp-client-metadata', (c) => c.json(mcpClientMetadata));
 oauth.get('/callback', async (c) => {
   const params = Object.fromEntries(new URL(c.req.url).searchParams.entries());
   const back = (q: Record<string, string>) => c.redirect(`${config.publicUrl}/connections?${new URLSearchParams(q)}`);
+  let reconnectId: string | undefined;
   try {
-    if (!identify(c)) throw new HttpError(401, 'Sign in to Switchboard first, then connect again');
-    if (!params.state) throw badRequest('The provider did not return a state');
-    const conn = await completeRedirect(params.state, params, c.get('user'));
-    return back({ connected: conn.id });
+    if (!identify(c) || !params.state) throw badRequest('This sign-in can’t be completed. Sign in to Switchboard with the account that started it, then start again.');
+    const user = c.get('user');
+    reconnectId = one('SELECT connection_id FROM connect_flows WHERE id = ? AND user_id = ? AND kind = ? AND expires_at >= ?', params.state, user.id, 'redirect', now())?.connection_id ?? undefined;
+    const conn = await completeRedirect(params.state, params, user);
+    return back({ connected: conn.id, ...(reconnectId ? { reconnected: '1' } : {}) });
   } catch (e: any) {
-    return back({ error: e?.message ?? 'Connecting failed' });
+    const message = e?.message ?? 'Connecting failed';
+    const error = /sign-in attempt has expired|started by another user/.test(message)
+      ? 'This sign-in can’t be completed. Sign in to Switchboard with the account that started it, then start again.'
+      : ['access_denied', 'authorization_declined'].includes(params.error) ? 'Access wasn’t approved. Start again when you’re ready.' : message;
+    return back({ error, ...(reconnectId ? { reconnect: reconnectId } : {}) });
   }
 });

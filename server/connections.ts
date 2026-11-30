@@ -43,7 +43,7 @@ export interface ConnectionView {
   credential?: { id: string; name: string; kind: string; version: number } | null;
   reusable?: boolean;
   credentialProvider?: boolean;
-  peer: { id: string; name: string; connectionName?: string; online: boolean; lastSeenAt: number | null } | null;
+  peer: { id: string; name: string; connectionName?: string; consoleUrl?: string; online: boolean; lastSeenAt: number | null } | null;
 }
 
 const NAME = /^[a-zA-Z0-9][a-zA-Z0-9._@+-]{0,99}$/;
@@ -89,7 +89,7 @@ export function toView(r: any): ConnectionView {
       status: unavailable ? 'unavailable' : 'ok', statusMessage: !remote ? 'This connection is no longer shared with you' : !peer?.online ? `${peer.name} is offline` : remote.status !== 'ok' ? 'The connection is unavailable on its peer' : null,
       baseUrl: null, hasOpenapi: !!remote?.hasOpenapi, hasWebSocket: !!remote?.hasWebSocket, canIssueToken: false, redirectUri: null,
       createdAt: r.created_at, updatedAt: r.updated_at, lastUsedAt: r.last_used_at,
-      peer: { id: r.peer_id, name: peer?.name ?? r.peer_id, ...(remote ? { connectionName: remote.name } : {}), online: !!peer?.online, lastSeenAt: peer?.lastSeenAt ?? null } };
+      peer: { id: r.peer_id, name: peer?.name ?? r.peer_id, ...(remote ? { connectionName: remote.name } : {}), ...(peer?.url ? { consoleUrl: peer.url } : {}), online: !!peer?.online, lastSeenAt: peer?.lastSeenAt ?? null } };
   }
   const service = plugins.service(conn.serviceId);
   const method = service && findMethod(service, conn.methodId);
@@ -319,7 +319,7 @@ export interface ServiceView {
   icon?: string;
   docsUrl?: string;
   pluginId: string;
-  methods: { id: string; name: string; description?: string; fields: Field[]; unavailable?: string; redirect: boolean; browserProfile?: boolean; reusable?: boolean }[];
+  methods: { id: string; name: string; description?: string; fields: Field[]; unavailable?: string; redirect: boolean; deviceVerification?: boolean; browserProfile?: boolean; reusable?: boolean }[];
   peer?: { id: string; name: string; online: boolean };
 }
 
@@ -333,7 +333,7 @@ export function listServices(userId?: string): ServiceView[] {
       icon: s.icon,
       docsUrl: s.docsUrl,
       pluginId,
-      methods: s.authMethods.filter((m) => !m.hidden).map((m) => ({ id: m.id, name: m.name, description: m.description, fields: m.fields ?? [], unavailable: m.unavailable, redirect: !!m.callback, browserProfile: !!m.browserProfile, reusable: !!m.reusable && (m.reusable.kind !== 'oauth' || (s.kind !== 'mcp' && !s.websocket)) })),
+      methods: s.authMethods.filter((m) => !m.hidden).map((m) => ({ id: m.id, name: m.name, description: m.description, fields: m.fields ?? [], unavailable: m.unavailable, redirect: !!m.callback, ...(m.deviceVerification ? { deviceVerification: true } : {}), browserProfile: !!m.browserProfile, reusable: !!m.reusable && (m.reusable.kind !== 'oauth' || (s.kind !== 'mcp' && !s.websocket)) })),
     }))
   return local.sort((a, b) => a.name.localeCompare(b.name));
 }
@@ -512,12 +512,15 @@ function existingConn(userId: string, connectionId: string | null) {
   return row ? rowToConnection(row) : undefined;
 }
 
-/** Completes a redirect flow. Returns the flow's user id so the caller can verify the session. */
+const completingRedirects = new Set<string>();
+
+/** Completes a redirect flow after verifying its initiating user. */
 export async function completeRedirect(flowId: string, params: Record<string, string>, user: User): Promise<ConnectionView> {
   if (one('SELECT 1 FROM connect_flows WHERE id = ? AND peer_id IS NOT NULL', flowId)) throw badRequest('Legacy peer sign-in is no longer supported; sign in on the peer');
   const { r, service, method, cfg, pending } = loadFlow(flowId, 'redirect');
   if (r.user_id !== user.id) throw badRequest('This sign-in was started by another user');
-  run('DELETE FROM connect_flows WHERE id = ?', flowId);
+  if (completingRedirects.has(flowId)) throw badRequest('This sign-in is already being completed');
+  completingRedirects.add(flowId);
   try {
     // MCP validates the issuer even on denied-consent callbacks.
     if (params.error && service.kind !== 'mcp') throw badRequest(params.error_description || params.error);
@@ -526,9 +529,19 @@ export async function completeRedirect(flowId: string, params: Record<string, st
     // The token request must name the same redirect URI as the authorization request.
     const redirect = r.redirect_uri ?? callbackUrl;
     const result = await callPlugin(() => credentialCall(user.id, method, cfg, () => method.callback!({ config: cfg, callbackUrl: redirect, state: flowId, pending, params, connection, browserProfile: flowBrowserProfile(flowId) })));
+    loadFlow(flowId, 'redirect');
     return storeConnection(user, { flowId, service, method, cfg, name: r.name ?? undefined, connectionId: r.connection_id ?? undefined, redirectUri: r.redirect_uri ?? undefined }, result);
-  } catch (error) { await method.cancel?.(pending); throw error; }
-  finally { await releaseBrowserFlow(flowId); }
+  } catch (error) {
+    if (one('SELECT 1 FROM connect_flows WHERE id = ?', flowId)) {
+      run('DELETE FROM connect_flows WHERE id = ?', flowId);
+      await method.cancel?.(pending);
+    }
+    throw error;
+  } finally {
+    run('DELETE FROM connect_flows WHERE id = ?', flowId);
+    completingRedirects.delete(flowId);
+    await releaseBrowserFlow(flowId);
+  }
 }
 
 /**
@@ -630,6 +643,10 @@ function storeConnectionUnchecked(user: User, f: FlowInfo, result: Connected): C
   }
   const original = id ? one('SELECT * FROM connections WHERE id = ? AND user_id = ?', id, user.id) : undefined;
   if (id && !original) throw badRequest('The connection was deleted during sign-in');
+  const browserAuthorization = !f.method.browserProfile && (f.method.callback || f.method.deviceVerification);
+  if (f.connectionId && original?.account_id && browserAuthorization && account?.id !== original.account_id) {
+    throw badRequest(`Choose ${original.account_label ?? original.name} to reconnect.`);
+  }
   if (original) authenticationRecovered(original.id);
   const previousCredentials = original ? rowToConnection(original).credentials : undefined;
   let sharedSource: any;

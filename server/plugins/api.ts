@@ -223,6 +223,8 @@ export interface AuthenticationProfile {
 }
 
 export interface AuthMethod {
+  /** Opt in to browser approval with a user-entered device code or PIN. */
+  deviceVerification?: boolean;
   /** Opt in only for host-local browser authentication. Paths are relative to plugin dataDir. */
   browserProfile?: { legacyPath?(connection: Connection): string | undefined; browserPath?: string; browserFamily?: 'chrome' | 'edge' };
   /** Release pending plugin resources when a connect flow is cancelled or expires. */
