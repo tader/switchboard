@@ -185,7 +185,9 @@ export class Controller {
     const selected = this.current();
     if (confirmed && confirmed.release !== selected) return true;
     const native = readJson<{ release: string; started: boolean; previous?: string }>(path.join(state, 'runtime-retention.json'));
-    return native?.release === selected && (!native.started || (!!native.previous && !confirmed));
+    // Settings can restore the confirmed selection while keeping a failed candidate for recovery.
+    if (native && native.started !== true) return true;
+    return native?.release === selected && !!native.previous && !confirmed;
   }
   private finishRuntimeUpdate() {
     if (!this.desktopRuntime()) return;

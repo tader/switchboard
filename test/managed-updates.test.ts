@@ -328,6 +328,48 @@ test('a restarted desktop controller defers a queued job until Settings confirms
   } finally { unlock(); }
 });
 
+test('a restarted desktop controller preserves failed Settings recovery after selection returns to the confirmed runtime', async () => {
+  const s = desktopFixture('native-reverted-selection');
+  let unlock = acquireController(s);
+  try {
+    const controller = new DesktopRetentionController(s);
+    const first = desktopJob(1);
+    await controller.execute(first);
+    const confirmedRelease = controller.current();
+    const confirmedBackup = controller.journal!.backup!;
+    const current = path.join(s.stateDir, 'current.json');
+    const success = path.join(s.stateDir, 'last-success.json');
+    const records = [current, success].map(file => fs.readFileSync(file, 'utf8'));
+    const failedRelease = fixtureRuntime(s, 'f'.repeat(40));
+    const nativeRetention = path.join(s.stateDir, 'runtime-retention.json');
+    atomic(nativeRetention, {
+      release: failedRelease, previous: confirmedRelease, backup: confirmedBackup, started: false,
+    });
+    const pending = fs.readFileSync(nativeRetention, 'utf8');
+
+    unlock();
+    unlock = acquireController(s);
+    const restarted = new DesktopRetentionController({ ...s, initialRelease: confirmedRelease });
+    await restarted.recover();
+    const queued = desktopJob(2, first.target.revision);
+    restarted.queuedJob = queued;
+    restarted.pruneRuntimeArtifacts();
+    await restarted.tick();
+    assert.deepEqual(restarted.events, []);
+    assert.deepEqual([current, success].map(file => fs.readFileSync(file, 'utf8')), records);
+    assert.equal(fs.readFileSync(nativeRetention, 'utf8'), pending);
+    for (const kept of [s.initialRelease!, confirmedRelease, confirmedBackup, failedRelease]) assert.ok(fs.existsSync(kept));
+
+    // Settings explicitly abandons the failed candidate while holding this lease.
+    fs.rmSync(nativeRetention);
+    await restarted.tick();
+    assert.equal(restarted.journal!.job.id, queued.id);
+    assert.equal(restarted.journal!.phase, 'succeeded');
+    assert.equal(JSON.parse(fs.readFileSync(success, 'utf8')).jobId, queued.id);
+    assert.ok(!fs.existsSync(failedRelease));
+  } finally { unlock(); }
+});
+
 test('desktop retention preserves the older pair if the retained snapshot is empty or incomplete', async t => {
   for (const replacement of ['empty', 'incomplete'] as const) {
     await t.test(replacement, async () => {
