@@ -392,7 +392,7 @@ test('browser reconnect rejects a different account and preserves the existing c
       id: 'oauth', name: 'OAuth', connect: ({ state }) => ({ redirect: '${up}/authorize?state=' + state, pending: {} }),
       async callback({ params }) {
         if (params.code === 'late') await fetch('${up}/slow-identity');
-        return { credentials: { token: params.code }, account: { id: params.code === 'late' ? 'original' : params.code, label: params.code } };
+        return { credentials: { token: params.code }, account: { id: params.code === 'legacy' ? undefined : params.code === 'late' ? 'original' : params.code, label: params.code } };
       },
       authorize(request, connection) { request.headers.set('authorization', 'Bearer ' + connection.credentials.token); },
     }],
@@ -427,6 +427,17 @@ test('browser reconnect rejects a different account and preserves the existing c
     const retried = await complete(await req('POST', `/api/connections/${id}/reconnect`, {}), 'original');
     assert.equal(retried.get('connected'), id);
     assert.equal(retried.get('reconnected'), '1');
+    const legacyFlow = await req('POST', '/api/connections', { service: 'browser-identity' });
+    const legacyId = (await complete(legacyFlow, 'legacy')).get('connected');
+    assert.ok(legacyId);
+    const rejectedLegacy = await req('POST', `/api/connections/${legacyId}/reconnect`, {});
+    assert.equal(rejectedLegacy.status, 400);
+    assert.match(rejectedLegacy.data.error, /verify the original provider account.*Use Connect/);
+    const legacy = await req('GET', `/api/connections/${legacyId}`);
+    assert.deepEqual(legacy.data.account, { label: 'legacy' });
+    const legacyCall = await req('POST', '/api/call', { connection: legacyId, url: '/me' });
+    assert.equal(JSON.parse(legacyCall.data.body).auth, 'Bearer legacy');
+    await req('DELETE', `/api/connections/${legacyId}`);
     await req('DELETE', `/api/connections/${id}`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

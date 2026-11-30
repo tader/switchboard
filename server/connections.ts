@@ -367,12 +367,17 @@ function validateConfig(method: AuthMethod, input: Record<string, any>, previous
   return out;
 }
 
+const missingReconnectIdentity = 'Switchboard can’t verify the original provider account. Use Connect to add a separate connection, then update anything that uses the old one.';
+
+function usesProviderBrowser(method: AuthMethod) {
+  return !method.browserProfile && (!!method.callback || !!method.deviceVerification);
+}
+
 export async function startConnect(
   user: User,
   input: { service: string; method?: string; config?: Record<string, any>; name?: string; connection?: string; redirectUri?: string; credentialId?: string; independent?: boolean; browserProfileId?: string; browserProfileName?: string },
 ): Promise<FlowResult> {
   const existingRow = input.connection ? getConnectionRow(user.id, input.connection) : undefined;
-  if (existingRow) connectionChanged(existingRow.id);
   const remoteParsed = existingRow?.peer_id
     ? parseRemoteServiceId(existingRow.service_id)
     : parseRemoteServiceId(existingRow?.service_id ?? input.service ?? '');
@@ -386,6 +391,8 @@ export async function startConnect(
   const method = methodId ? findMethod(service, methodId) : undefined;
   if (!method) throw badRequest(`Unknown sign-in method "${methodId}"`);
   if (method.unavailable) throw badRequest(method.unavailable);
+  if (existingRow && usesProviderBrowser(method) && !existingRow.account_id) throw badRequest(missingReconnectIdentity);
+  if (existingRow) connectionChanged(existingRow.id);
   if (input.browserProfileId && !method.browserProfile) throw badRequest('This sign-in method does not support browser profiles');
   if (existingRow && method.browserProfile) { registerBrowserProfile(existingRow, method, plugins.services.get(service.id)!.pluginId); existing!.browserProfileId = existingRow.browser_profile_id; }
   const sameMethod = existing && existing.methodId === method.id;
@@ -643,9 +650,9 @@ function storeConnectionUnchecked(user: User, f: FlowInfo, result: Connected): C
   }
   const original = id ? one('SELECT * FROM connections WHERE id = ? AND user_id = ?', id, user.id) : undefined;
   if (id && !original) throw badRequest('The connection was deleted during sign-in');
-  const browserAuthorization = !f.method.browserProfile && (f.method.callback || f.method.deviceVerification);
-  if (f.connectionId && original?.account_id && browserAuthorization && account?.id !== original.account_id) {
-    throw badRequest(`Choose ${original.account_label ?? original.name} to reconnect.`);
+  if (f.connectionId && usesProviderBrowser(f.method)) {
+    if (!original?.account_id) throw badRequest(missingReconnectIdentity);
+    if (account?.id !== original.account_id) throw badRequest(`Choose ${original.account_label ?? original.name} to reconnect.`);
   }
   if (original) authenticationRecovered(original.id);
   const previousCredentials = original ? rowToConnection(original).credentials : undefined;

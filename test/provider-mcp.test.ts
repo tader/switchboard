@@ -340,7 +340,7 @@ test('upstream MCP: saved requests and native federation preserve namespaces and
   }
 });
 
-test('upstream MCP OAuth: insufficient scope requires reconnect and renews requested consent', async () => {
+test('upstream MCP OAuth: additional consent requires a new connection when identity is unknown', async () => {
   const start = await startConnect(owner, { service: 'mcp', method: 'oauth', config: { endpoint: `${base}/oauth/mcp` } });
   if (start.status !== 'redirect') throw new Error('Expected redirect');
   const conn = await completeRedirect(start.flowId, { state: start.flowId, code: 'good', iss: base }, owner);
@@ -349,9 +349,14 @@ test('upstream MCP OAuth: insufficient scope requires reconnect and renews reque
   try {
     await assert.rejects(executeMcp(owner, conn.id, { operation: 'tools/call', name: 'echo' }), /additional scopes/);
     assert.equal(decrypt(getConnectionRow(owner.id, conn.id).credentials_enc).requiredScope, 'tools.write');
-    const renew = await startConnect(owner, { service: 'mcp', connection: conn.id, config: conn.config });
-    if (renew.status !== 'redirect') throw new Error('Expected consent redirect');
-    assert.ok(new URL(renew.url).searchParams.get('scope')?.includes('tools.write'));
+    const original = getConnectionRow(owner.id, conn.id);
+    await assert.rejects(startConnect(owner, { service: 'mcp', connection: conn.id, config: conn.config }), /verify the original provider account/);
+    const consent = await startConnect(owner, { service: 'mcp', method: 'oauth', config: { ...conn.config, scope: 'tools.write' } });
+    if (consent.status !== 'redirect') throw new Error('Expected consent redirect');
+    assert.ok(new URL(consent.url).searchParams.get('scope')?.includes('tools.write'));
+    const replacement = await completeRedirect(consent.flowId, { state: consent.flowId, code: 'good', iss: base }, owner);
+    assert.notEqual(replacement.id, conn.id);
+    assert.equal(getConnectionRow(owner.id, conn.id).credentials_enc, original.credentials_enc);
   } finally { requireExtraScope = false; }
 });
 
