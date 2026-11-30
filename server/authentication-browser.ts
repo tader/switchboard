@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-class AdapterError extends Error { code: string; status: number; constructor(code: string, message: string, status: number) { super(message); this.code = code; this.status = status; } }
+import type { AuthenticationBrowserDiagnostics, AuthenticationBrowserFailure } from './plugins/api.ts';
+class AdapterError extends Error { browserFailure?: Readonly<AuthenticationBrowserDiagnostics>; code: string; status: number; constructor(code: string, message: string, status: number) { super(message); this.code = code; this.status = status; } }
+const exitSignals = new Set(['SIGABRT', 'SIGBUS', 'SIGFPE', 'SIGHUP', 'SIGILL', 'SIGINT', 'SIGKILL', 'SIGPIPE', 'SIGQUIT', 'SIGSEGV', 'SIGSYS', 'SIGTERM', 'SIGTRAP', 'SIGXCPU', 'SIGXFSZ', 'SIGBREAK']);
 const children = new Set<import('node:child_process').ChildProcess>();
 process.once('exit', () => { for (const child of children) child.kill('SIGTERM'); });
 
@@ -25,10 +27,11 @@ export class CDP {
   nextId = 0; buffer: Buffer = Buffer.alloc(0); closed = false;
   child: any; exit: Promise<unknown>; private closing?: Promise<void>;
   // failure resolves (never rejects) so consumers can attach after termination.
-  failure: Promise<Error>; private terminal?: AdapterError; private finishFailure!: (error: Error) => void;
+  failure: Promise<AuthenticationBrowserFailure>; private terminal?: AdapterError; private finishFailure!: (error: AuthenticationBrowserFailure) => void;
   private readyState = false; private readiness?: Promise<void>;
   private pipeDeadline?: ReturnType<typeof setTimeout>;
   private managedOwner: boolean;
+  private shutdownRequested = false;
   constructor(executable: string, profile: string, { headless = false, extraArgs = [] as string[], spawnProcess = spawn } = {}) {
     this.managedOwner = spawnProcess === spawn;
     this.failure = new Promise(resolve => { this.finishFailure = resolve; });
@@ -56,13 +59,13 @@ export class CDP {
       if (message?.type !== 'browser-lifecycle') return;
       if (message.event === 'spawn-error') this.fail('browser_start_failed');
       else if (message.event === 'control-error') this.fail('browser_control_failed');
-      else if (message.event === 'exit') this.fail(message.code === 0 && !message.signal ? 'browser_closed' : 'browser_exited');
+      else if (message.event === 'exit') this.fail(message.code === 0 && !message.signal ? 'browser_closed' : 'browser_exited', message.code, message.signal);
     });
     this.child.on('error', () => this.fail('browser_start_failed'));
     // IPC EOF follows the final lifecycle message on the same channel. Process
     // exit alone can arrive before that message has been read.
     if (spawnProcess === spawn) this.child.on('disconnect', () => this.fail('browser_control_failed'));
-    else this.child.on('exit', (code: number | null, signal: string | null) => this.fail(code === 0 && !signal ? 'browser_closed' : 'browser_exited'));
+    else this.child.on('exit', (code: number | null, signal: string | null) => this.fail(code === 0 && !signal ? 'browser_closed' : 'browser_exited', code, signal));
     this.child.stdio[3].on('error', () => this.pipeFailed());
     this.child.stdio[4].on('error', () => this.pipeFailed());
     this.child.stdio[4].on('end', () => this.pipeFailed());
@@ -101,7 +104,7 @@ export class CDP {
     this.pipeDeadline = setTimeout(() => this.fail('browser_control_failed'), 5000);
   }
 
-  private fail(code: string) {
+  private fail(code: string, exitCode: unknown = null, signal: unknown = null) {
     if (this.terminal) return;
     if (!this.readyState) code = 'browser_start_failed';
     const messages: Record<string, string> = {
@@ -111,6 +114,12 @@ export class CDP {
       browser_control_failed: 'Lost contact with the authentication browser. Try again.',
     };
     this.terminal = new AdapterError(code, messages[code], 503);
+    this.terminal.browserFailure = Object.freeze({
+      exitCode: typeof exitCode === 'number' && Number.isInteger(exitCode) && exitCode >= -2147483648 && exitCode <= 4294967295 ? exitCode : null,
+      signal: typeof signal === 'string' && exitSignals.has(signal) ? signal : null,
+      ready: this.readyState,
+      expectedShutdown: this.shutdownRequested,
+    });
     this.closed = true;
     clearTimeout(this.pipeDeadline);
     this.finishFailure(this.terminal);
@@ -135,6 +144,7 @@ export class CDP {
 
   call(method: string, params: any = {}, sessionId?: string, timeout = 20_000): Promise<any> {
     if (this.closed) return Promise.reject(this.terminal);
+    if (method === 'Browser.close') this.shutdownRequested = true;
     return new Promise((resolve, reject) => {
       const id = ++this.nextId;
       const timer = setTimeout(() => {
@@ -156,6 +166,7 @@ export class CDP {
 
   close(): Promise<void> { return this.closing ??= this.closeProcess(); }
   private stopOwner() {
+    this.shutdownRequested = true;
     if (this.managedOwner && this.child.connected) {
       // IPC works on Windows too; SIGTERM there can kill the owner outright.
       this.child.send({ type: 'browser-stop' }, () => {});
@@ -163,6 +174,7 @@ export class CDP {
   }
 
   private async closeProcess() {
+    this.shutdownRequested = true;
     if (this.managedOwner) {
       if (!this.closed) {
         await this.call('Browser.close', {}, undefined, 2000).catch(() => {});

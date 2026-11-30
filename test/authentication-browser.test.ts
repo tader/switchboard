@@ -57,3 +57,46 @@ test('a readiness timeout is a startup failure and cleanup still reaps the brows
   await assert.rejects(f.browser.ready(), { code: 'browser_start_failed' });
   await f.browser.close(); assert.equal(f.child.exitCode, 0);
 });
+
+test('browser failures retain only sanitized lifecycle scalars and one immutable reason', async () => {
+  const f = fixture(); await f.browser.ready();
+  f.child.stdio[3]!.removeAllListeners('data');
+  const pending = f.browser.call('Fixture.wait', { secret: 'fixture-secret' });
+  const checked = assert.rejects(pending, { code: 'browser_exited' });
+  f.child.emit('message', { type: 'browser-lifecycle', event: 'exit', code: null, signal: 'SIGSEGV', stderr: 'fixture-secret', url: 'https://fixture.invalid/secret' });
+  await checked;
+  const error = await f.browser.failure;
+  assert.deepEqual(error.browserFailure, { exitCode: null, signal: 'SIGSEGV', ready: true, expectedShutdown: false });
+  assert.equal(Object.isFrozen(error.browserFailure), true);
+  await assert.rejects(f.browser.call('Browser.getVersion'), value => value === error);
+  f.child.exit(); await f.browser.close();
+  assert.deepEqual(error.browserFailure, { exitCode: null, signal: 'SIGSEGV', ready: true, expectedShutdown: false });
+  assert.ok(!JSON.stringify(error.browserFailure).includes('fixture-secret'));
+});
+
+test('startup exits and requested shutdown retain readiness and shutdown state', async () => {
+  const early = fixture();
+  early.child.emit('message', { type: 'browser-lifecycle', event: 'exit', code: 23, signal: null });
+  assert.deepEqual((await early.browser.failure).browserFailure, { exitCode: 23, signal: null, ready: false, expectedShutdown: false });
+  early.child.exit(); await early.browser.close();
+  const closed = fixture(); await closed.browser.ready(); await closed.browser.close();
+  assert.deepEqual((await closed.browser.failure).browserFailure, { exitCode: 0, signal: null, ready: true, expectedShutdown: true });
+});
+
+test('untrusted IPC fields cannot become diagnostic strings or oversized numeric values', async () => {
+  for (const [exitCode, signal, expected] of [
+    ['fixture-secret', 'SIGSEGV fixture-secret', null],
+    [NaN, { secret: 'fixture-secret' }, null],
+    [Infinity, null, null],
+    [1.5, null, null],
+    [4294967296, null, null],
+    [-2147483649, null, null],
+    [3221225477, null, 3221225477],
+    [-1073741819, null, -1073741819],
+  ]) {
+    const f = fixture(); await f.browser.ready();
+    f.child.emit('message', { type: 'browser-lifecycle', event: 'exit', code: exitCode, signal });
+    assert.deepEqual((await f.browser.failure).browserFailure, { exitCode: expected, signal: null, ready: true, expectedShutdown: false });
+    f.child.exit(); await f.browser.close();
+  }
+});

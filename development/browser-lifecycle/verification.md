@@ -137,3 +137,36 @@ both its tests then passed alone on the changed code and on the clean pre-PR
 snapshot. Thus all five tests in the four failing files passed separately; the
 full suite was not rerun. After the final Windows relay changes, all 11 owner/CDP
 tests passed again locally. Native Windows execution still belongs to CI/re-review.
+
+## Allowlisted terminal diagnostics
+
+The first terminal error now retains a frozen `browserFailure` record containing
+only `exitCode`, `signal`, `ready` and `expectedShutdown`. Exit codes accept signed
+or unsigned 32-bit integers; signals must match a fixed process-signal allowlist.
+Absent or rejected values become null. Readiness means the initial
+`Browser.getVersion` completed. Expected shutdown means a programmatic close or
+owner stop was requested before this first failure; it does not infer user intent.
+Cleanup cannot replace this snapshot with its own exit or signal. Control loss
+without a preceding exit record therefore keeps null exit fields.
+
+The optional browser `failure` promise is now part of the plugin contract. It
+resolves before pending calls reject and before cleanup starts, allowing a caller
+to associate this error with its active operation. Existing generic error codes,
+messages, lease ordering and cleanup behavior are unchanged. Core adds no log or
+browser-output collection. No stderr, CDP payloads, URLs, paths or credentials are
+included in the new record.
+
+All 38 focused browser/owner/lease/profile tests passed on Node 24. New assertions
+cover startup exit, ready signal termination, explicit shutdown, invalid IPC
+fields, Windows-sized exit codes, immutable first-error metadata and secret
+sentinel exclusion. Real-helper event-only lease regressions assert exit/signal
+metadata and still immediately reuse the same disposable profile after cleanup.
+Native Windows execution and independent review remain required before packaging
+another diagnostic release.
+
+The diagnostic-patch full suite reported 313 passes, one failure, one cancelled
+test and one Windows-only skip (316 total). Metadata certificate inspection
+received no expected certificate error code; the upgrade rehearsal exceeded its
+35-second test deadline. All three tests in those two files passed in one isolated
+serial rerun on the changed source. The full suite was not repeated; it is not
+reported as green. No active installation or existing browser profile was used.

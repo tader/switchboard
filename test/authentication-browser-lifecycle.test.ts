@@ -92,7 +92,15 @@ for (const [command, params, code] of [
         operationSignal = signal;
         void browser.call(command, params).catch(() => {});
         return new Promise(() => {});
-      }), { code });
+      }), (error: any) => {
+        assert.equal(error.code, code);
+        assert.deepEqual(error.browserFailure, {
+          exitCode: command === 'Fixture.exit' ? params.code : command === 'Fixture.slowExit' ? 0 : null,
+          signal: command === 'Fixture.signal' ? 'SIGTERM' : null,
+          ready: true, expectedShutdown: false,
+        });
+        return true;
+      });
       assert.equal(operationSignal?.aborted, true);
       // The lock and the exact profile are reusable immediately after cleanup.
       const value = await f.lease.run({ headless: true }, async browser => {
