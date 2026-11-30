@@ -3,13 +3,30 @@ import { test, after } from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+import { spawn, spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+import { desktopSweep, sweepIdentity, type Sweep } from '../updater/retention-sweep.ts';
 import { Hono } from 'hono';
 import { runningBuild, eligible, selectTarget, bindTarget, imageDigest, type Target } from '../server/updates/releases.ts';
-import { Controller, acquireController, assertTarget, atomic, validateSettings, type Settings, type Journal } from '../updater/engine.ts';
+import { Controller, acquireController, assertTarget, atomic, snapshotDigest, validateSettings, type Settings, type Journal } from '../updater/engine.ts';
 import { lockInstance } from '../server/updates/instance-lock.ts';
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'managed-updates-'));
+// Load the packaged adapter before registering any fixtures. Otherwise a
+// top-level await can let the harness run teardown while more tests are loading.
+const packagedSweep: Sweep | undefined = process.env.SWITCHBOARD_TEST_RUNTIME
+  ? (await import(pathToFileURL(path.join(process.env.SWITCHBOARD_TEST_RUNTIME, 'updater/retention-sweep.ts')).href)).desktopSweep
+  : desktopSweep;
+if (process.env.SWITCHBOARD_TEST_RUNTIME) assert.ok(packagedSweep, 'Packaged desktop retention adapter is required');
+const installedSweep = packagedSweep && {
+  rootIdentity: packagedSweep.rootIdentity,
+  childIdentity: packagedSweep.childIdentity,
+  listChildren: packagedSweep.listChildren,
+  removeChild: packagedSweep.removeChild,
+};
+
+const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'managed-updates-'));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 const baseRevision = 'a'.repeat(40), revision = 'b'.repeat(40);
 const target: Target = { version: '1.1.0', baseRevision, revision, protocol: 1, channel: 'stable', notes: 'Synthetic release', url: 'https://example.com/release' };
@@ -138,6 +155,694 @@ test('updater death recovers pre-open only, with no deployment replay', async ()
   assert.equal(recovered.journal!.phase, 'rolled-back'); assert.ok(!recovered.events.includes('prepare')); assert.ok(!recovered.events.includes('start:/synthetic/target'));
   journal.opened = true; atomic(path.join(s.stateDir, 'journal.json'), journal);
   const opened = new FakeController(s); await opened.recover(); assert.equal(opened.journal!.phase, 'recovery-required'); assert.ok(!opened.events.includes('stop'));
+});
+
+// Filesystem-backed test double for controller tests on hosts without the
+// native adapter. Packaged-runtime jobs run the same cases through native code.
+const fixtureSweep: Sweep = {
+  listChildren(state, folder, expected) {
+    const root = path.join(state, folder);
+    if (!fs.lstatSync(root, { throwIfNoEntry: false })?.isDirectory() || sweepIdentity(root) !== expected) return null;
+    return { caseSensitive: true, entries: fs.readdirSync(root).map(name => ({
+      name, identity: sweepIdentity(path.join(root, name))!,
+    })) };
+  },
+  removeChild(state, folder, name, rootIdentity, identity) {
+    if (sweepIdentity(path.join(state, folder)) !== rootIdentity) return 1;
+    const file = path.join(state, folder, name);
+    if (sweepIdentity(file) !== identity) return 1;
+    fs.rmSync(file, { recursive: true });
+    return 0;
+  },
+};
+
+class DesktopRetentionController extends FakeController {
+  sweep = installedSweep ?? fixtureSweep;
+  protected override runtimeSweep() { return this.sweep; }
+  failSuccessReport = false;
+  queuedJob?: ReturnType<typeof desktopJob>;
+  override async identifyCurrent() { return this.current(); }
+  protected override desktopRuntime() { return this.s.mode === 'runtime'; }
+  override async prepare(t = this.journal!.job.target) { return fixtureRuntime(this.s, t.revision); }
+  override async api(endpoint: string, body?: any) {
+    if (endpoint === 'poll') {
+      const polled = this.queuedJob ?? this.journal!.job;
+      return { protocol: 1, build: { revision: polled.target.baseRevision }, job: polled };
+    }
+    if (endpoint === 'report' && body.state === 'succeeded' && this.failSuccessReport) throw Error('report failed');
+    return super.api(endpoint, body);
+  }
+}
+
+function fixtureRuntime(s: Settings, revision: string) {
+  const dir = path.join(s.stateDir, 'releases', revision);
+  const platform = process.platform === 'win32' ? 'win32' : 'darwin';
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, '.prepared'), '');
+  atomic(path.join(dir, 'build-info.json'), { revision });
+  fs.mkdirSync(path.join(dir, 'bin'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'server'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'bin', process.platform === 'win32' ? 'node.exe' : 'node'), '', { mode: 0o700 });
+  fs.writeFileSync(path.join(dir, 'server', 'main.ts'), '');
+  fs.mkdirSync(path.join(dir, 'updater'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'updater', 'desktop.ts'), '');
+  atomic(path.join(dir, 'runtime.json'), {
+    origin: 'tader/switchboard', version: target.version, protocol: 1, revision, platform,
+    arch: process.arch, archive: `switchboard-runtime-${platform}-${process.arch}.tar.gz`, sha256: '0'.repeat(64),
+  });
+  return dir;
+}
+
+function desktopFixture(name: string) {
+  const s = settings(name);
+  s.mode = 'runtime';
+  s.initialRelease = fixtureRuntime(s, baseRevision);
+  return s;
+}
+
+function desktopJob(step: number, base = baseRevision) {
+  return { ...job(), id: String(step).padStart(32, '0'), target: { ...target, baseRevision: base, revision: String(step).repeat(40) } };
+}
+
+function assertUpdateSucceeded(controller: DesktopRetentionController) {
+  const journal = controller.journal;
+  assert.equal(journal?.phase, 'succeeded', JSON.stringify({
+    phase: journal?.phase, failure: journal?.failure, backupRecorded: !!journal?.backup, events: controller.events,
+  }));
+  assert.ok(journal?.successReported && journal.backup, 'Expected acknowledged success and a recorded snapshot');
+}
+
+test('desktop retention keeps the initial supervisor runtime until restart, and retains a restorable pair', async t => {
+  const s = desktopFixture('desktop-retention');
+  let unlock = acquireController(s);
+  t.after(() => unlock());
+  // Swift's first install has no predecessor or snapshot. The supervisor
+  // persists started=true after bootstrap and leaves this two-field record.
+  atomic(path.join(s.stateDir, 'current.json'), { release: s.initialRelease });
+  const native = path.join(s.stateDir, 'runtime-retention.json');
+  atomic(native, { release: s.initialRelease, started: true });
+  const c = new DesktopRetentionController(s);
+  const first = desktopJob(1), second = desktopJob(2, first.target.revision), third = desktopJob(3, second.target.revision);
+  const data = path.join(s.dataDir, 'secret.key');
+  fs.writeFileSync(data, 'before first');
+  await c.execute(first);
+  assertUpdateSucceeded(c);
+  assert.ok(!fs.existsSync(native));
+  const firstBackup = c.journal!.backup!;
+  const firstRelease = c.current();
+  const manualBackup = path.join(s.stateDir, 'backups', 'a'.repeat(32));
+  fs.mkdirSync(manualBackup);
+  fs.writeFileSync(path.join(manualBackup, 'switchboard.db'), 'manual export');
+  const unrelatedRelease = path.join(s.stateDir, 'releases', 'f'.repeat(40));
+  fs.mkdirSync(unrelatedRelease);
+  fs.writeFileSync(path.join(unrelatedRelease, '.prepared'), '');
+  const releases = path.join(s.stateDir, 'releases');
+  const backups = path.join(s.stateDir, 'backups');
+  const external = path.join(s.dataDir, '..', 'outside-sweep');
+  fs.mkdirSync(external);
+  fs.writeFileSync(path.join(external, 'sentinel'), 'untouched');
+  const sibling = path.join(s.stateDir, 'staging-sibling');
+  fs.writeFileSync(sibling, 'staged');
+  const link = (targetDir: string, linkPath: string) =>
+    fs.symlinkSync(targetDir, linkPath, process.platform === 'win32' ? 'junction' : 'dir');
+  link(external, path.join(releases, 'external-link'));
+  link(external, path.join(manualBackup, 'nested-link'));
+  link(path.join(external, 'missing'), path.join(releases, 'dangling-link'));
+  fs.writeFileSync(path.join(backups, '.loose'), 'abandoned');
+  const unresolvedRelease = fixtureRuntime(s, 'e'.repeat(40));
+  const alias = path.join(releases, 'recovery-alias');
+  link(unresolvedRelease, alias);
+  const unresolved = desktopJob(9);
+  const unresolvedBackup = path.join(s.stateDir, 'backups', unresolved.id);
+  fs.mkdirSync(unresolvedBackup);
+  atomic(path.join(s.stateDir, 'history', unresolved.id + '.json'), {
+    phase: 'recovery-required', job: unresolved, previous: path.join(alias, 'pending-subpath'), backup: unresolvedBackup,
+  });
+
+  fs.writeFileSync(data, 'before second');
+  await c.execute(second);
+  assertUpdateSucceeded(c);
+  const secondBackup = c.journal!.backup!;
+  const secondRelease = c.current();
+  assert.ok(!fs.existsSync(firstBackup));
+  fs.mkdirSync(firstBackup);
+  fs.writeFileSync(path.join(firstBackup, 'switchboard.db'), 'replacement export');
+  assert.ok(fs.existsSync(firstRelease));
+
+  fs.writeFileSync(data, 'before third');
+  const pinnedLater = path.join(releases, 'partially-retired');
+  fs.mkdirSync(pinnedLater);
+  fs.writeFileSync(path.join(pinnedLater, 'payload'), 'recovery data');
+  const sweep = c.sweep;
+  const interrupted: string[] = [];
+  c.sweep = { ...sweep, removeChild(state, folder, name, rootIdentity, identity) {
+    assert.ok(c.journal!.successReported);
+    if (folder === 'releases' && [firstRelease, pinnedLater].includes(path.join(releases, name))) {
+      interrupted.push(name);
+      return 1;
+    }
+    return sweep.removeChild(state, folder, name, rootIdentity, identity);
+  } };
+  await c.execute(third);
+  assertUpdateSucceeded(c);
+  assert.equal(interrupted.length, 2);
+  assert.equal(c.journal!.phase, 'succeeded');
+  assert.ok(c.journal!.successReported);
+  assert.ok(fs.existsSync(firstRelease));
+  assert.ok(!fs.existsSync(secondBackup));
+  const active = c.current();
+  const rollback = JSON.parse(fs.readFileSync(path.join(s.stateDir, 'last-success.json'), 'utf8'));
+  assert.equal(rollback.previous, secondRelease);
+  assert.equal(rollback.release, active);
+  assert.ok(fs.existsSync(s.initialRelease!));
+  const intent = path.join(s.stateDir, 'api-retention.json');
+  assert.equal(JSON.parse(fs.readFileSync(intent, 'utf8')).pending.length, 2);
+  const newlyUnresolved = desktopJob(8);
+  atomic(path.join(s.stateDir, 'history', newlyUnresolved.id + '.json'), {
+    phase: 'recovery-required', job: newlyUnresolved, previous: pinnedLater,
+  });
+
+  unlock();
+  const restarted = new DesktopRetentionController({ ...s, initialRelease: active });
+  unlock = acquireController(s);
+  await restarted.recover();
+  assert.equal(restarted.current(), active);
+  await restarted.start(restarted.current());
+  restarted.pruneRuntimeArtifacts();
+  restarted.pruneRuntimeArtifacts();
+  assert.deepEqual(fs.readdirSync(backups).sort(), [path.basename(rollback.backup), path.basename(unresolvedBackup)].sort());
+  assert.deepEqual(fs.readdirSync(releases).sort(),
+    [active, secondRelease, unresolvedRelease, alias, pinnedLater].map(file => path.basename(file)).sort());
+  assert.equal(JSON.parse(fs.readFileSync(intent, 'utf8')).pending.length, 0);
+  assert.equal(fs.readFileSync(path.join(external, 'sentinel'), 'utf8'), 'untouched');
+  assert.equal(fs.readFileSync(sibling, 'utf8'), 'staged');
+
+  // Exercise the controller's actual snapshot restore and previous-runtime selection.
+  fs.writeFileSync(data, 'after third');
+  restarted.journal = { ...restarted.journal!, opened: false };
+  await restarted.rollback();
+  assert.equal(restarted.journal.phase, 'rolled-back');
+  assert.equal(restarted.current(), secondRelease);
+  assert.equal(fs.readFileSync(data, 'utf8'), 'before third');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(restarted.current(), 'runtime.json'), 'utf8')).revision, second.target.revision);
+});
+
+test('desktop retention reconciles confirmed macOS first installs across API successors', async t => {
+  for (const adopted of [false, true]) {
+    await t.test(adopted ? 'existing data with snapshot receipt' : 'older supervisor left a two-field record', async () => {
+      const s = desktopFixture(adopted ? 'adopted-first-install' : 'legacy-first-install');
+      let unlock = acquireController(s);
+      try {
+        const a = s.initialRelease!;
+        const stateFile = path.join(s.stateDir, 'runtime-retention.json');
+        atomic(path.join(s.stateDir, 'current.json'), { release: a });
+        const backup = path.join(s.stateDir, 'backups', 'native-0184c505-51b8-48d8-99ca-9e6ab53b01fc');
+        const recovery = desktopJob(8);
+        const history = path.join(s.stateDir, 'history');
+        let marker: object = { release: a, started: true };
+        if (adopted) {
+          fs.mkdirSync(backup, { recursive: true });
+          fs.writeFileSync(path.join(backup, 'secret.key'), 'adopted data');
+          const snapshot = { inode: String(fs.statSync(backup, { bigint: true }).ino), digest: snapshotDigest(backup) };
+          const ownership = path.join(s.stateDir, 'snapshot-ownership');
+          fs.mkdirSync(ownership);
+          atomic(path.join(ownership, path.basename(backup) + '.json'), snapshot);
+          marker = { ...marker, backup, snapshot };
+        }
+        // Reconstruct the old supervisor's persisted A→B→C state. It
+        // acknowledged both API jobs and left the original Settings marker.
+        const old = new DesktopRetentionController(s);
+        old.pruneRuntimeArtifacts = () => {};
+        const firstJob = desktopJob(1);
+        await old.execute(firstJob);
+        assertUpdateSucceeded(old);
+        const b = old.current();
+        const firstBackup = old.journal!.backup!;
+        const secondJob = desktopJob(2, firstJob.target.revision);
+        fs.writeFileSync(path.join(s.dataDir, 'secret.key'), 'data before C');
+        await old.execute(secondJob);
+        assertUpdateSucceeded(old);
+        const c = old.current();
+        const secondBackup = old.journal!.backup!;
+        atomic(stateFile, marker);
+        atomic(path.join(history, recovery.id + '.json'), {
+          phase: 'recovery-required', job: recovery, previous: a, backup: adopted ? backup : undefined,
+        });
+        const junk = path.join(s.stateDir, 'backups', 'stray');
+        fs.writeFileSync(junk, 'obsolete');
+
+        unlock();
+        unlock = acquireController(s);
+        const resumed = new DesktopRetentionController({ ...s, initialRelease: c });
+        await resumed.recover();
+        resumed.queuedJob = desktopJob(3, secondJob.target.revision);
+
+        // Keep the head acknowledgment but remove the interior A→B link.
+        const ackFile = path.join(history, firstJob.id + '.json');
+        const acknowledged = fs.readFileSync(ackFile);
+        fs.unlinkSync(ackFile);
+        resumed.pruneRuntimeArtifacts();
+        await resumed.tick();
+        assert.deepEqual(resumed.events, []);
+        assert.equal(resumed.current(), c);
+        assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, 'utf8')), marker);
+        assert.equal(fs.readFileSync(path.join(secondBackup, 'secret.key'), 'utf8'), 'data before C');
+        assert.ok(fs.existsSync(path.join(b, 'updater', 'desktop.ts')) && fs.existsSync(firstBackup) && fs.existsSync(junk));
+        fs.writeFileSync(ackFile, acknowledged);
+
+        // Interrupt D's cleanup and resume under the next supervisor lease.
+        resumed.pruneRuntimeArtifacts = () => {};
+        await resumed.tick();
+        assertUpdateSucceeded(resumed);
+        assert.ok(!fs.existsSync(stateFile));
+        assert.ok(fs.existsSync(firstBackup) && fs.existsSync(junk));
+
+        const d = resumed.current();
+        unlock();
+        unlock = acquireController(s);
+        const restarted = new DesktopRetentionController({ ...s, initialRelease: d });
+        await restarted.recover();
+        await restarted.start(d);
+        restarted.pruneRuntimeArtifacts();
+        assert.deepEqual(fs.readdirSync(path.join(s.stateDir, 'releases')).sort(),
+          [a, c, d].map(release => path.basename(release)).sort());
+        assert.deepEqual(fs.readdirSync(path.join(s.stateDir, 'backups')).sort(),
+          [resumed.journal!.backup!, ...(adopted ? [backup] : [])].map(snapshot => path.basename(snapshot)).sort());
+        if (adopted) assert.equal(fs.readFileSync(path.join(backup, 'secret.key'), 'utf8'), 'adopted data');
+      } finally { unlock(); }
+    });
+  }
+});
+
+test('desktop retention leaves recovery artifacts after readiness, open and success reporting failures', async t => {
+  for (const failure of ['failReady', 'failOpen', 'failSuccessReport'] as const) {
+    await t.test(failure, async () => {
+      const s = desktopFixture(failure);
+      const unlock = acquireController(s);
+      try {
+        const c = new DesktopRetentionController(s);
+        const first = desktopJob(4);
+        await c.execute(first);
+        assertUpdateSucceeded(c);
+        const oldBackup = c.journal!.backup!;
+        const oldRelease = c.current();
+        const stale = fixtureRuntime(s, 'f'.repeat(40));
+        c[failure] = true;
+        await c.execute(desktopJob(5, first.target.revision));
+        assert.equal(c.journal!.phase, failure === 'failReady' ? 'rolled-back' : 'recovery-required');
+        assert.equal(c.journal!.successReported, undefined);
+        const restarted = new DesktopRetentionController(s);
+        restarted.pruneRuntimeArtifacts();
+        for (const kept of [stale, oldBackup, oldRelease, c.journal!.backup!, c.journal!.target!]) assert.ok(fs.existsSync(kept));
+      } finally { unlock(); }
+    });
+  }
+});
+
+test('a restarted desktop controller defers a queued job until Settings confirms its selection', async () => {
+  const s = desktopFixture('native-retention');
+  const c = new DesktopRetentionController(s);
+  let unlock = acquireController(s);
+  try {
+    await c.execute(desktopJob(6));
+    const apiRelease = c.current();
+    const nativeRelease = fixtureRuntime(s, 'f'.repeat(40));
+    const nativeIntent = path.join(s.stateDir, 'runtime-install.json');
+    const nativeRetention = path.join(s.stateDir, 'runtime-retention.json');
+    const current = path.join(s.stateDir, 'current.json');
+    const success = path.join(s.stateDir, 'last-success.json');
+    const confirmed = fs.readFileSync(success, 'utf8');
+    const nativeSelection = { release: nativeRelease, previous: apiRelease, backup: c.journal!.backup };
+    atomic(nativeIntent, nativeSelection);
+
+    unlock();
+    unlock = acquireController(s);
+    const restarted = new DesktopRetentionController({ ...s, initialRelease: nativeRelease });
+    await restarted.recover();
+    restarted.queuedJob = desktopJob(7, 'f'.repeat(40));
+    await restarted.tick();
+    assert.deepEqual(restarted.events, []);
+    assert.ok(fs.existsSync(nativeIntent));
+
+    atomic(current, nativeSelection);
+    const pending = fs.readFileSync(current, 'utf8');
+    fs.rmSync(nativeIntent);
+    await restarted.tick();
+    assert.deepEqual(restarted.events, []);
+    assert.equal(fs.readFileSync(current, 'utf8'), pending);
+    assert.equal(fs.readFileSync(success, 'utf8'), confirmed);
+    for (const kept of [s.initialRelease!, apiRelease, c.journal!.backup!]) assert.ok(fs.existsSync(kept));
+
+    atomic(success, nativeSelection);
+    atomic(nativeRetention, { ...nativeSelection, started: false });
+    await restarted.tick();
+    assert.deepEqual(restarted.events, []);
+    atomic(nativeRetention, { ...nativeSelection, started: true });
+    restarted.failReady = true;
+    await restarted.tick();
+    assert.equal(restarted.journal!.phase, 'rolled-back');
+    assert.deepEqual(JSON.parse(fs.readFileSync(current, 'utf8')), nativeSelection);
+  } finally { unlock(); }
+});
+
+test('a restarted desktop controller preserves failed Settings recovery after selection returns to the confirmed runtime', async () => {
+  const s = desktopFixture('native-reverted-selection');
+  let unlock = acquireController(s);
+  try {
+    const controller = new DesktopRetentionController(s);
+    const first = desktopJob(1);
+    await controller.execute(first);
+    const confirmedRelease = controller.current();
+    const confirmedBackup = controller.journal!.backup!;
+    const current = path.join(s.stateDir, 'current.json');
+    const success = path.join(s.stateDir, 'last-success.json');
+    const records = [current, success].map(file => fs.readFileSync(file, 'utf8'));
+    const failedRelease = fixtureRuntime(s, 'f'.repeat(40));
+    const nativeRetention = path.join(s.stateDir, 'runtime-retention.json');
+    atomic(nativeRetention, {
+      release: failedRelease, previous: confirmedRelease, backup: confirmedBackup, started: false,
+    });
+    const pending = fs.readFileSync(nativeRetention, 'utf8');
+
+    unlock();
+    unlock = acquireController(s);
+    const restarted = new DesktopRetentionController({ ...s, initialRelease: confirmedRelease });
+    await restarted.recover();
+    const queued = desktopJob(2, first.target.revision);
+    restarted.queuedJob = queued;
+    restarted.pruneRuntimeArtifacts();
+    await restarted.tick();
+    assert.deepEqual(restarted.events, []);
+    assert.deepEqual([current, success].map(file => fs.readFileSync(file, 'utf8')), records);
+    assert.equal(fs.readFileSync(nativeRetention, 'utf8'), pending);
+    for (const kept of [s.initialRelease!, confirmedRelease, confirmedBackup, failedRelease]) assert.ok(fs.existsSync(kept));
+
+    // Settings explicitly abandons the failed candidate while holding this lease.
+    fs.rmSync(nativeRetention);
+    await restarted.tick();
+    assert.equal(restarted.journal!.job.id, queued.id);
+    assert.equal(restarted.journal!.phase, 'succeeded');
+    assert.equal(JSON.parse(fs.readFileSync(success, 'utf8')).jobId, queued.id);
+    assert.ok(!fs.existsSync(failedRelease));
+  } finally { unlock(); }
+});
+
+test('desktop retention preserves the older pair if the retained snapshot is empty or incomplete', async t => {
+  for (const replacement of ['empty', 'incomplete'] as const) {
+    await t.test(replacement, async () => {
+      const s = desktopFixture('snapshot-' + replacement);
+      const c = new DesktopRetentionController(s);
+      const unlock = acquireController(s);
+      try {
+        fs.writeFileSync(path.join(s.dataDir, 'secret.key'), 'old key');
+        fs.writeFileSync(path.join(s.dataDir, 'switchboard.db'), 'old database');
+        const first = desktopJob(1);
+        await c.execute(first);
+        const older = { release: c.journal!.previous, backup: c.journal!.backup! };
+        const prune = c.pruneRuntimeArtifacts.bind(c);
+        c.pruneRuntimeArtifacts = () => {};
+        await c.execute(desktopJob(2, first.target.revision));
+        c.pruneRuntimeArtifacts = prune;
+        const retained = c.journal!.backup!;
+        if (replacement === 'empty') {
+          fs.renameSync(retained, retained + '-original');
+          fs.mkdirSync(retained);
+        } else {
+          fs.rmSync(path.join(retained, 'secret.key'));
+          assert.ok(fs.existsSync(path.join(retained, 'switchboard.db')));
+        }
+        const restarted = new DesktopRetentionController({ ...s, initialRelease: c.current() });
+        await restarted.recover();
+        restarted.pruneRuntimeArtifacts();
+        const restore = path.join(s.stateDir, 'restore-fixture');
+        fs.cpSync(older.backup, restore, { recursive: true });
+        assert.equal(fs.readFileSync(path.join(restore, 'secret.key'), 'utf8'), 'old key');
+        assert.equal(fs.readFileSync(path.join(restore, 'switchboard.db'), 'utf8'), 'old database');
+        assert.equal(JSON.parse(fs.readFileSync(path.join(older.release, 'runtime.json'), 'utf8')).revision, baseRevision);
+      } finally { unlock(); }
+    });
+  }
+});
+
+test('desktop retention preserves an older pair if the predecessor or acknowledged history is unavailable', async t => {
+  const missingFiles = new Map([
+    ['missing supervisor', path.join('updater', 'desktop.ts')],
+    ...(process.platform !== 'win32' ? [['missing macOS manifest', 'runtime.json'] as const] : []),
+  ]);
+  for (const damage of ['empty predecessor', 'wrong revision', 'missing history', 'missing job history', ...missingFiles.keys()]) {
+    await t.test(damage, async () => {
+      const s = desktopFixture('verify-' + damage.replaceAll(' ', '-'));
+      const unlock = acquireController(s);
+      try {
+        const c = new DesktopRetentionController(s);
+        fs.writeFileSync(path.join(s.dataDir, 'secret.key'), 'older data');
+        const first = desktopJob(1);
+        await c.execute(first);
+        assertUpdateSucceeded(c);
+        const older = { release: c.journal!.previous, backup: c.journal!.backup! };
+        c.pruneRuntimeArtifacts = () => {};
+        const second = desktopJob(2, first.target.revision);
+        await c.execute(second);
+        assertUpdateSucceeded(c);
+        const predecessor = c.journal!.previous;
+        if (damage === 'empty predecessor') {
+          fs.rmSync(predecessor, { recursive: true });
+          fs.mkdirSync(predecessor);
+        } else if (damage === 'wrong revision') {
+          atomic(path.join(predecessor, 'build-info.json'), { revision: baseRevision });
+        } else if (missingFiles.has(damage)) {
+          fs.unlinkSync(path.join(predecessor, missingFiles.get(damage)!));
+        } else {
+          fs.rmSync(path.join(s.stateDir, 'history', ...(damage === 'missing job history' ? [second.id + '.json'] : [])), { recursive: true });
+        }
+        new DesktopRetentionController({ ...s, initialRelease: c.current() }).pruneRuntimeArtifacts();
+        assert.equal(fs.readFileSync(path.join(older.backup, 'secret.key'), 'utf8'), 'older data');
+        assert.equal(JSON.parse(fs.readFileSync(path.join(older.release, 'build-info.json'), 'utf8')).revision, baseRevision);
+      } finally { unlock(); }
+    });
+  }
+});
+
+test('desktop retention waits for the Windows Settings retry and protects native snapshot metadata', async () => {
+  const s = desktopFixture('windows-settings-retry');
+  const c = new DesktopRetentionController(s);
+  const unlock = acquireController(s);
+  try {
+    const first = desktopJob(1);
+    await c.execute(first);
+    assertUpdateSucceeded(c);
+    const active = c.current();
+    const backups = path.join(s.stateDir, 'backups');
+    const name = 'cfb5ca79-6a9e-4119-b665-b00a16031db5';
+    const backup = path.join(backups, name);
+    const sidecar = backup + '.native.json';
+    fs.mkdirSync(backup);
+    const sample = 'native snapshot';
+    fs.writeFileSync(path.join(backup, 'secret.key'), sample);
+    const files = { 'secret.key': createHash('sha256').update(sample).digest('hex').toUpperCase() };
+    const metadata = { Kind: 'windows-settings-snapshot', Name: name, Created: snapshotCreated(backup), Files: files };
+    atomic(sidecar, metadata);
+    const native = path.join(s.stateDir, 'windows-retention.json');
+    const success = path.join(s.stateDir, 'last-success.json');
+    const original = fs.readFileSync(success, 'utf8');
+    atomic(native, { Version: 2, Intent: 'pending-fixture', Active: active, Rollback: { Release: active, Previous: s.initialRelease, Backup: backup } });
+    const recovery = desktopJob(8);
+    atomic(path.join(s.stateDir, 'history', recovery.id + '.json'), {
+      phase: 'recovery-required', job: recovery, previous: active, backup,
+    });
+    const locked = path.join(backups, 'locked-obsolete');
+    fs.writeFileSync(locked, 'locked');
+    const restarted = new DesktopRetentionController(s);
+    // The native adapter supplies identities on Windows. The Linux fixture
+    // uses the same identity contract with local filesystem identities.
+    if (!restarted.sweep.childIdentity) restarted.sweep = { ...fixtureSweep,
+      childIdentity: (state, folder, child) => sweepIdentity(path.join(state, folder, child)) ?? null,
+    };
+    restarted.queuedJob = desktopJob(2, first.target.revision);
+    await withLockedRetentionFile(locked, async () => {
+      if (process.platform === 'win32' && restarted.sweep.rootIdentity) {
+        const sweep = restarted.sweep;
+        const root = sweep.rootIdentity!(s.stateDir, 'backups')!;
+        const identity = sweep.childIdentity!(s.stateDir, 'backups', path.basename(locked), root)!;
+        assert.notEqual(sweep.removeChild(s.stateDir, 'backups', path.basename(locked), root, identity), 0);
+      }
+      restarted.pruneRuntimeArtifacts();
+      await restarted.tick();
+      assert.deepEqual(restarted.events, []);
+      assert.equal(fs.readFileSync(success, 'utf8'), original);
+      assert.ok(fs.existsSync(native) && fs.existsSync(locked) && fs.existsSync(sidecar));
+    });
+    // Model the native Settings finalizer committing its retry after the lock closes.
+    fs.unlinkSync(locked);
+    fs.unlinkSync(native);
+    await restarted.tick();
+    assertUpdateSucceeded(restarted);
+    const observed = JSON.parse(fs.readFileSync(sidecar, 'utf8'));
+    assert.deepEqual(observed, metadata);
+    assert.equal(snapshotCreated(backup), observed.Created);
+    assert.equal(createHash('sha256').update(fs.readFileSync(path.join(backup, 'secret.key'))).digest('hex').toUpperCase(),
+      observed.Files['secret.key']);
+  } finally { unlock(); }
+});
+
+function snapshotCreated(directory: string) {
+  const ns = fs.statSync(directory, { bigint: true }).birthtimeNs;
+  const seconds = new Date(Number(ns / 1_000_000_000n) * 1000).toISOString().slice(0, -5);
+  return seconds + '.' + String(ns % 1_000_000_000n / 100n).padStart(7, '0') + 'Z';
+}
+
+async function withLockedRetentionFile(file: string, run: () => Promise<void>) {
+  if (process.platform !== 'win32') return run();
+  const child = spawn('pwsh', ['-NoProfile', '-Command',
+    "$file = [IO.File]::Open($env:SWITCHBOARD_FIXTURE_LOCK, 'Open', 'Read', 'Read'); [Console]::WriteLine('locked'); [Console]::ReadLine() | Out-Null; $file.Dispose()"],
+    { env: { ...process.env, SWITCHBOARD_FIXTURE_LOCK: file }, stdio: ['pipe', 'pipe', 'inherit'] });
+  const closed = new Promise(resolve => child.once('close', resolve));
+  try {
+    const [line] = await Promise.race([
+      once(child.stdout, 'data'),
+      closed.then(() => { throw Error('Windows file lock helper exited before acquiring the lock'); }),
+    ]);
+    assert.match(String(line), /locked/);
+    await run();
+  } finally {
+    child.stdin.end('\n');
+    await closed;
+  }
+}
+
+test('desktop retention on Windows removes case- and Unicode-distinct siblings and preserves a real volume mount', {
+  skip: process.platform !== 'win32' || !process.env.SWITCHBOARD_TEST_RUNTIME,
+  timeout: 120_000,
+}, async () => {
+  const s = desktopFixture('windows-ntfs-retention');
+  const unlock = acquireController(s);
+  const backups = path.join(s.stateDir, 'backups');
+  const releases = path.join(s.stateDir, 'releases');
+  // DiskPart can retain a handle to the detached VHD past test teardown.
+  // Keep its backing file outside the test tree so it cannot block tree cleanup.
+  const diskDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'switchboard-retention-vhd-'));
+  const disk = path.join(diskDirectory, 'volume.vhdx');
+  const mount = path.join(releases, 'nested-volume');
+  const mountPath = mount + path.sep;
+  const script = path.join(tmp, 'retention-diskpart.txt');
+  function command(program: string, ...args: string[]) {
+    return spawnSync(program, args, { encoding: 'utf8', timeout: 90_000 });
+  }
+  function run(program: string, ...args: string[]) {
+    const result = command(program, ...args);
+    assert.equal(result.status, 0, result.error?.message ?? result.stdout + result.stderr);
+    return result.stdout;
+  }
+  function diskpartScript(...lines: string[]) {
+    fs.writeFileSync(script, lines.join('\r\n') + '\r\n');
+  }
+  let testFailed = false;
+  try {
+    fs.mkdirSync(backups);
+    run('fsutil.exe', 'file', 'setCaseSensitiveInfo', backups, 'enable');
+    const activeNames = ['Case', 'caf\u00e9'];
+    const staleNames = ['case', 'cafe\u0301'];
+    for (const name of [...activeNames, ...staleNames]) fs.mkdirSync(path.join(backups, name));
+    const history = path.join(s.stateDir, 'history');
+    fs.mkdirSync(history);
+    for (const [index, name] of activeNames.entries()) {
+      const job = desktopJob(7 + index);
+      atomic(path.join(history, job.id + '.json'), {
+        phase: 'recovery-required', job, previous: s.initialRelease, backup: path.join(backups, name),
+      });
+    }
+    fs.mkdirSync(mount);
+    diskpartScript(`create vdisk file="${disk}" maximum=64 type=expandable`, `select vdisk file="${disk}"`, 'attach vdisk',
+      'create partition primary', 'format fs=ntfs quick', `assign mount="${mount}"`);
+    run('diskpart.exe', '/s', script);
+    assert.match(run('mountvol.exe', mountPath, '/L'), /Volume\{/i);
+    fs.writeFileSync(path.join(mount, 'sentinel'), 'mounted volume');
+    fs.writeFileSync(path.join(releases, 'ordinary-sibling'), 'obsolete');
+    const c = new DesktopRetentionController(s);
+    await c.execute(desktopJob(1));
+    assertUpdateSucceeded(c);
+    assert.deepEqual(fs.readdirSync(backups).sort(), [...activeNames, path.basename(c.journal!.backup!)].sort());
+    assert.equal(fs.readFileSync(path.join(mount, 'sentinel'), 'utf8'), 'mounted volume');
+    assert.ok(!fs.existsSync(path.join(releases, 'ordinary-sibling')));
+  } catch (error) {
+    testFailed = true;
+    throw error;
+  } finally {
+    try {
+      if (fs.existsSync(disk)) {
+        const volume = command('mountvol.exe', mountPath, '/L');
+        if (/Volume\{/i.test(volume.stdout ?? '')) run('mountvol.exe', mountPath, '/D');
+        diskpartScript(`select vdisk file="${disk}"`, 'detach vdisk');
+        const detached = command('diskpart.exe', '/s', script);
+        if (detached.status !== 0 && !/already detached/i.test(detached.stdout ?? '')) {
+          throw Error(detached.error?.message ?? detached.stdout + detached.stderr);
+        }
+        // A failed setup can leave a detached volume's empty mount directory.
+        if (fs.lstatSync(mount, { throwIfNoEntry: false })?.isSymbolicLink()) fs.rmdirSync(mount);
+      }
+      try {
+        fs.rmSync(diskDirectory, { recursive: true, force: true, maxRetries: 6, retryDelay: 200 });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EPERM') throw error;
+        console.error('The detached VHD backing file is still held by Windows. Runner temp cleanup will remove it.');
+      }
+    } catch (error) {
+      if (!testFailed) throw error;
+      console.error('Could not clean up the mounted test volume:', error);
+    } finally { unlock(); }
+  }
+});
+
+test('desktop retention retries enumeration and preserves a substituted sweep root', async () => {
+  const s = desktopFixture('retirement-record');
+  const c = new DesktopRetentionController(s);
+  const unlock = acquireController(s);
+  try {
+    const root = path.join(s.stateDir, 'releases');
+    const stale = fixtureRuntime(s, 'd'.repeat(40));
+    const sweep = c.sweep;
+    c.sweep = { ...sweep, listChildren(state, folder, identity) {
+      if (folder === 'releases') throw Error('temporarily cannot read directory');
+      return sweep.listChildren(state, folder, identity);
+    } };
+    await c.execute(desktopJob(1));
+    assert.equal(c.journal!.phase, 'succeeded');
+    assert.ok(fs.existsSync(stale));
+
+    const restarted = new DesktopRetentionController(s);
+    const replaced = path.join(root, 'replaced-after-inventory');
+    fs.mkdirSync(replaced);
+    const sentinel = path.join(s.dataDir, 'sentinel');
+    fs.writeFileSync(sentinel, 'untouched');
+    restarted.sweep = { ...sweep, removeChild(state, folder, name, rootIdentity, identity) {
+      if (name === path.basename(replaced)) {
+        fs.rmdirSync(replaced);
+        fs.symlinkSync(s.dataDir, replaced, process.platform === 'win32' ? 'junction' : 'dir');
+      }
+      return sweep.removeChild(state, folder, name, rootIdentity, identity);
+    } };
+    const moved = path.join(s.dataDir, '..', 'moved-releases');
+    fs.renameSync(root, moved);
+    fs.writeFileSync(path.join(moved, 'sentinel'), 'external');
+    fs.symlinkSync(moved, root, process.platform === 'win32' ? 'junction' : 'dir');
+    try {
+      restarted.pruneRuntimeArtifacts();
+      assert.equal(fs.readFileSync(path.join(moved, 'sentinel'), 'utf8'), 'external');
+      assert.ok(fs.lstatSync(root).isSymbolicLink());
+      assert.ok(fs.existsSync(path.join(moved, path.basename(stale))));
+    } finally {
+      if (process.platform === 'win32') fs.rmdirSync(root);
+      else fs.unlinkSync(root);
+      fs.renameSync(moved, root);
+    }
+    restarted.pruneRuntimeArtifacts();
+    assert.ok(!fs.existsSync(stale));
+    assert.ok(fs.lstatSync(replaced).isSymbolicLink());
+    restarted.sweep = sweep;
+    restarted.pruneRuntimeArtifacts();
+    assert.ok(!fs.lstatSync(replaced, { throwIfNoEntry: false }));
+    assert.equal(fs.readFileSync(sentinel, 'utf8'), 'untouched');
+  } finally { unlock(); }
 });
 
 // Isolated in-process API, using real session/token lookup and encryption/database setup.
