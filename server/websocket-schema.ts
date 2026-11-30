@@ -17,6 +17,10 @@ export function validateWebSocketCapability(capability: WebSocketCapability) {
   for (const op of capability.operations) {
     if (!op || typeof op.id !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,199}$/.test(op.id) || ids.has(op.id) || typeof op.title !== 'string' || !op.title || !['command', 'subscription'].includes(op.mode)) throw new Error('Invalid or duplicate WebSocket operation');
     ids.add(op.id);
+    for (const flag of [op.dedicatedSession, op.taskEligible]) {
+      if (flag !== undefined && (typeof flag !== 'boolean' || op.mode !== 'command')) throw new Error('Invalid WebSocket command capability');
+    }
+    if (op.taskEligible && !op.dedicatedSession) throw new Error('Task-eligible commands require a dedicated WebSocket session');
     if (op.rest) {
       const key = `${op.rest.method} ${op.rest.path}`;
       if (op.mode !== 'command' || !['GET', 'POST', 'PUT'].includes(op.rest.method) || !/^\/[a-z0-9][a-z0-9/-]*$/.test(op.rest.path) || routes.has(key) || (op.rest.method === 'GET' && op.readOnlyHint !== true)) throw new Error('Invalid WebSocket REST binding');

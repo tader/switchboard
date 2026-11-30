@@ -138,7 +138,8 @@ export function listConnections(userId: string, only?: string[] | null): Connect
 /** Looks a connection up by id or name. */
 export function getConnectionRow(userId: string, ref: string): any {
   syncPeerConnections(userId);
-  const r = one('SELECT * FROM connections WHERE user_id = ? AND (id = ? OR name = ?)', userId, ref, ref);
+  // Canonical IDs take precedence over names when a name collides with an ID.
+  const r = one('SELECT * FROM connections WHERE user_id = ? AND (id = ? OR name = ?) ORDER BY (id = ?) DESC LIMIT 1', userId, ref, ref, ref);
   if (!r) throw notFound(`Connection "${ref}" not found`);
   return r;
 }

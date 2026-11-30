@@ -1,4 +1,5 @@
-import { executeWebSocket, type WebSocketAction } from './websocket.ts';
+import { executeWebSocket, isWebSocketTaskEligible, type WebSocketAction } from './websocket.ts';
+import { cancelMcpTask, createMcpTask, ownedMcpTask, readMcpTask, TASK_EXTENSIONS, taskCreationEnabled } from './mcp-tasks.ts';
 import { websocketAccess } from './websocket-access.ts';
 // MCP server at /mcp (Streamable HTTP). Dual-era: requests carrying per-request `_meta`
 // (protocol 2026-07-28) are served statelessly with header validation; clients on earlier
@@ -332,12 +333,29 @@ async function runCall(ctx: Ctx, connectionId: string, req: { method: string; ur
   return text(`${head}\n\n${bodyText}`, res.status >= 400);
 }
 
-async function callTool(ctx: Ctx, name: string, args: Json) {
+async function callTool(ctx: Ctx, name: string, args: Json, allowTask = false) {
   if (wsTools[name]) {
     const row = connectionFor(ctx, args.connection);
     try {
-      const result = await executeWebSocket(websocketAccess(ctx.c), row.id, { ...args, action: wsTools[name] }, ctx.c.req.raw.signal, callerFrom(ctx.c, 'mcp'));
-      return { content: [{ type: 'text', text: `WebSocket ${wsTools[name]} completed. See structuredContent for the complete result.` }], structuredContent: result };
+      const access = websocketAccess(ctx.c);
+      const caller = callerFrom(ctx.c, 'mcp');
+      const connectionId: string = row.id;
+      const input = { ...args, action: wsTools[name] };
+      const format = (result: unknown) => ({ content: [{ type: 'text', text: `WebSocket ${input.action} completed. See structuredContent for the complete result.` }], structuredContent: result });
+      if (allowTask && name === 'call_websocket_operation' && !row.peer_id) {
+        const taskInput = { action: input.action, operationId: args.operationId, arguments: args.arguments };
+        if (isWebSocketTaskEligible(access, connectionId, taskInput)) {
+          return createMcpTask(access, connectionId, taskInput.operationId, async signal => {
+            try {
+              return format(await executeWebSocket(access, connectionId, taskInput, signal, caller, true));
+            } catch (error) {
+              if (error instanceof HttpError) return text(error.message, true);
+              throw error;
+            }
+          });
+        }
+      }
+      return format(await executeWebSocket(access, connectionId, input, ctx.c.req.raw.signal, caller));
     } catch (error: any) { throw new ToolError(error.message); }
   }
   if (['search_mcp_tools', 'get_mcp_tool', 'call_mcp_tool', 'list_mcp_resources', 'read_mcp_resource', 'list_mcp_prompts', 'get_mcp_prompt', 'complete_mcp_argument'].includes(name)) {
@@ -488,6 +506,13 @@ async function callTool(ctx: Ctx, name: string, args: Json) {
 
 const capabilities = { tools: { listChanged: false }, resources: { listChanged: false, subscribe: false }, prompts: { listChanged: false }, completions: {} };
 
+const taskMethods = new Set(['tasks/get', 'tasks/update', 'tasks/cancel']);
+
+function supportsTasks(params: Json) {
+  const extension = params._meta?.[`${META}clientCapabilities`]?.extensions?.['io.modelcontextprotocol/tasks'];
+  return extension && typeof extension === 'object' && !Array.isArray(extension);
+}
+
 async function dispatch(ctx: Ctx, msg: Json, modern: boolean) {
   const params = msg.params ?? {};
   switch (msg.method) {
@@ -496,7 +521,7 @@ async function dispatch(ctx: Ctx, msg: Json, modern: boolean) {
       return { protocolVersion: LEGACY.includes(requested) ? requested : LEGACY[0], capabilities, serverInfo: SERVER_INFO, instructions: INSTRUCTIONS };
     }
     case 'server/discover':
-      return { supportedVersions: [...MODERN, ...LEGACY], capabilities, _meta: { [`${META}serverInfo`]: SERVER_INFO }, instructions: INSTRUCTIONS };
+      return { supportedVersions: [...MODERN, ...LEGACY], capabilities: modern && taskCreationEnabled ? { ...capabilities, extensions: TASK_EXTENSIONS } : capabilities, _meta: { [`${META}serverInfo`]: SERVER_INFO }, instructions: INSTRUCTIONS };
     case 'ping':
       return {};
     case 'resources/list':
@@ -509,10 +534,24 @@ async function dispatch(ctx: Ctx, msg: Json, modern: boolean) {
       return federatedRequest({ ...ctx, signal: ctx.c.req.raw.signal, caller: callerFrom(ctx.c, 'mcp') }, msg.method, params);
     case 'tools/list':
       return modern ? { resultType: 'complete', tools, ttlMs: 0, cacheScope: 'private' } : { tools };
+    case 'tasks/get':
+    case 'tasks/update':
+    case 'tasks/cancel': {
+      if (!modern) break;
+      if (!supportsTasks(params)) throw new RpcError(-32021, 'Missing required client capability', 200, { requiredCapabilities: { extensions: TASK_EXTENSIONS } });
+      const task = ownedMcpTask(websocketAccess(ctx.c), params.taskId);
+      if (!task) throw new RpcError(-32602, 'Unknown task');
+      if (msg.method === 'tasks/get') return readMcpTask(task);
+      if (msg.method === 'tasks/update' && (!params.inputResponses || typeof params.inputResponses !== 'object' || Array.isArray(params.inputResponses))) {
+        throw new RpcError(-32602, 'inputResponses must be an object');
+      }
+      if (msg.method === 'tasks/cancel') cancelMcpTask(task);
+      return {};
+    }
     case 'tools/call': {
       if (!tools.some((t) => t.name === params.name)) throw new RpcError(-32602, `Unknown tool: ${params.name}`);
       try {
-        return await callTool(ctx, params.name, params.arguments ?? {});
+        return await callTool(ctx, params.name, params.arguments ?? {}, modern && taskCreationEnabled && supportsTasks(params));
       } catch (e: any) {
         // Tool failures are results the model can read and act on, not protocol errors.
         if (e instanceof ToolError) return text(e.message, true);
@@ -575,6 +614,7 @@ mcp.post('/', async (c) => {
       if (!MODERN.includes(version)) throw new RpcError(-32022, 'Unsupported protocol version', 400, { supported: [...MODERN, ...LEGACY], requested: version });
       if (c.req.header('mcp-method') !== msg.method) mismatch('Mcp-Method does not match the method');
       if (['tools/call', 'prompts/get', 'resources/read'].includes(msg.method) && headerValue(c.req.header('mcp-name')) !== (msg.method === 'resources/read' ? msg.params?.uri : msg.params?.name)) mismatch('Mcp-Name does not match the tool name');
+      if (taskMethods.has(msg.method) && (!c.req.header('mcp-name') || headerValue(c.req.header('mcp-name')) !== msg.params?.taskId)) mismatch('Mcp-Name does not match the task ID');
       if (msg.method === 'initialize') throw new RpcError(-32601, 'initialize is not used in this protocol version', 404);
     } else if (msg.method !== 'initialize') {
       const v = c.req.header('mcp-protocol-version');

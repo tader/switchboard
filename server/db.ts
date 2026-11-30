@@ -329,6 +329,20 @@ const migrations: string[] = [
    CREATE TRIGGER audit_output_delete AFTER DELETE ON audit_outputs BEGIN
      INSERT OR IGNORE INTO audit_output_unlinks VALUES (OLD.capture_id);
    END;`,
+  `CREATE TABLE mcp_tasks (
+     id TEXT PRIMARY KEY,
+     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     principal TEXT NOT NULL,
+     connection_id TEXT NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
+     operation TEXT NOT NULL,
+     status TEXT NOT NULL CHECK (status IN ('working', 'completed', 'failed', 'cancelled')),
+     created_at INTEGER NOT NULL,
+     updated_at INTEGER NOT NULL,
+     expires_at INTEGER NOT NULL,
+     cancel_requested INTEGER NOT NULL DEFAULT 0,
+     payload TEXT
+   );
+   CREATE INDEX mcp_tasks_expiry ON mcp_tasks(expires_at);`,
 ];
 
 export function initDb() {

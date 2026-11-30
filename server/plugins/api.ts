@@ -59,7 +59,7 @@ export interface PluginContext {
   /** True when this instance has a peer connection configured. */
   peer: boolean;
   /** Optional for compatibility with older Switchboard instances. */
-  capabilities?: { deviceQr?: boolean; deviceUpdates?: boolean; deviceBrowser?: boolean; browserProfiles?: boolean };
+  capabilities?: { deviceQr?: boolean; deviceUpdates?: boolean; deviceBrowser?: boolean; browserProfiles?: boolean; dedicatedWebSocketCommands?: boolean };
   /** Backend-only authentication browser access, scoped to this plugin’s connections. */
   browserProfiles?: { forConnection(connection: Connection): AuthenticationProfile };
   /** Core MCP OAuth discovery and encrypted connect-flow integration. */
@@ -310,6 +310,10 @@ export interface WebSocketOperation {
   title: string;
   description?: string;
   mode: 'command' | 'subscription';
+  /** Run this finite command on its own quota-managed adapter session. */
+  dedicatedSession?: boolean;
+  /** Allow modern MCP clients to receive an asynchronous task for this command. */
+  taskEligible?: boolean;
   inputSchema: Record<string, unknown>;
   outputSchema?: Record<string, unknown>;
   eventSchema?: Record<string, unknown>;

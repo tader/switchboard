@@ -28,6 +28,10 @@ For documented APIs, use `list_connections` → `search_operations` → `get_ope
 
 Everything an assistant does is listed under [Activity](/activity?source=mcp) with source **MCP**.
 
+## Long-running commands
+
+When an administrator enables `SWITCHBOARD_MCP_TASKS=1`, eligible local WebSocket commands can return task handles to MCP 2026-07-28 clients that declare the Tasks extension on the request. Clients can poll `tasks/get` or request cancellation with `tasks/cancel` using the same token. Terminal results remain available for 15 minutes from creation while the token still has connection access. A Switchboard restart marks interrupted tasks as failed. Other calls run synchronously. [MCP Tasks specification](https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks)
+
 ## Connecting an MCP server
 
 On [Connections](/connections), choose **MCP server** and enter the exact HTTP endpoint. Choose OAuth, a bearer token, an API-key header, or no authentication. OAuth discovers the server's resource and issuer metadata, then uses a pre-registered client, client metadata document, or dynamic registration supported by that server. If a pre-registered client is required, enter its issuer, client ID and optional secret under advanced fields. Use Switchboard's callback URL when registering it:

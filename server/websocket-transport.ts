@@ -117,13 +117,13 @@ function enforceQuota(access: WebSocketAccess) {
   const entries = [...pool.values(), ...opening.values()];
   if (entries.length >= WS_LIMITS.instance || entries.filter(s => s.access.user.id === access.user.id).length >= WS_LIMITS.user || entries.filter(s => s.access.user.id === access.user.id && s.access.principal === access.principal).length >= WS_LIMITS.principal) throw new HttpError(429, 'WebSocket socket quota reached');
 }
-export async function acquireWebSocket(access: WebSocketAccess, id: string, signal: AbortSignal, raw = false): Promise<ManagedWebSocket> {
+export async function acquireWebSocket(access: WebSocketAccess, id: string, signal: AbortSignal, raw = false, dedicated = false): Promise<ManagedWebSocket> {
   access.check(id);
   const { service, conn } = loadConnection(access.user.id, id);
   if (!service.websocket) throw badRequest('This connection has no WebSocket operations');
   if (raw && !service.websocket.proxy) throw badRequest('This plugin does not support a WebSocket proxy');
   const target = endpoint(service, conn);
-  const key = JSON.stringify([access.user.id, access.principal, id, raw ? randomId('wsproxy') : null]);
+  const key = JSON.stringify([access.user.id, access.principal, id, raw || dedicated ? randomId('ws') : null]);
   let existing = pool.get(key);
   if (existing && (existing.service !== service || existing.fingerprint !== fingerprint(conn) || existing.endpoint !== target.href)) { existing.close('Connection or credentials changed'); existing = undefined; }
   if (existing) { existing.lastUsed = Date.now(); return existing; }

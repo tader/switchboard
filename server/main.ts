@@ -1,3 +1,4 @@
+import { startMcpTasks, stopMcpTasks } from './mcp-tasks.ts';
 import { initOutputStore, maintainOutputs } from './activity-output.ts';
 import { startLocalManager } from './local-manager.ts';
 import { ensureUpdateIdentity, lifecycle, updates, updaterApi, startUpdateChecks } from './updates/control.ts';
@@ -48,6 +49,7 @@ ensureUpdateIdentity();
 runningBuild();
 initKey();
 initDb();
+startMcpTasks();
 startLocalManager();
 
 const app = new Hono<Env>();
@@ -168,6 +170,7 @@ lifecycle.drain = async () => {
     // Arbitrary extension-owned producers have no separate pause contract.
     const deadline = Date.now() + 30_000;
     while ([...requests].some(r => !String(r.getHeader('content-type') ?? '').includes('text/event-stream') && !r.req.url?.startsWith('/api/updater/')) && Date.now() < deadline) await new Promise(r => setTimeout(r, 50));
+    stopMcpTasks();
     stopWebSocketSubscriptions(); stopWebSockets(); stopProviderMcp();
     stopWebSocketProxy(); stopPeerWebSockets();
     await plugins.stop();
