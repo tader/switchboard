@@ -53,7 +53,7 @@ with tempfile.TemporaryDirectory(prefix='switchboard-runtime-') as tmp:
                        cwd=stage, check=True)
     if a.platform == 'win32':
         subprocess.run([str(stage / 'bin/node.exe'), '--input-type=module', '-e',
-                        "if (!(await import('./updater/retention-sweep.ts')).desktopSweep?.rootIdentity) process.exit(1)"],
+                        "if (!(await import('./updater/retention-sweep.ts')).desktopSweep?.childIdentity) process.exit(1)"],
                        cwd=stage, check=True)
         # Exercise the packaged binary, not the build-tree copy, before advertising readiness.
         subprocess.run([str(stage / 'bin/node.exe'), '--input-type=module', '-e', "const {createRequire}=await import('node:module');createRequire(import.meta.url)('./native/activity-preview-store/build/Release/preview_store.node');console.log('Packaged preview adapter loaded')"], cwd=stage, check=True)

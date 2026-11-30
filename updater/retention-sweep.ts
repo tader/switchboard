@@ -11,10 +11,11 @@ export function sweepIdentity(file: string) {
 }
 
 export type Sweep = {
+  childIdentity?(state: string, root: string, name: string, rootIdentity: string): string | null;
   rootIdentity?(state: string, root: string): string | null;
   removeChild(state: string, root: string, entry: string, rootIdentity: string, identity: string): number;
   listChildren(state: string, root: string, rootIdentity: string): {
-    caseSensitive: boolean; entries: { name: string; identity: string; shortName?: string }[];
+    caseSensitive: boolean; entries: { name: string; identity: string }[];
   } | null;
 };
 export const desktopSweep = (() => {
@@ -66,7 +67,7 @@ function pathKeys(file: string) {
   if (parts.length) throw Error('Too many updater recovery path aliases');
   // Keep the resolved lexical target even if its final component does not exist yet.
   keys.push(parent);
-  return keys.map(pathKey);
+  return keys;
 }
 
 export const sweepFolders = ['backups', 'releases'] as const;
@@ -101,13 +102,32 @@ export function planSweep(sweep: Sweep, state: string, sweepRoots: SweepRoots, p
       console.error('Skipping an unsafe or substituted updater sweep root.');
       continue;
     }
-    const fold = (value: string) => inventory.caseSensitive ? value
-      : process.platform === 'win32' ? value.toUpperCase() : value.toLowerCase();
-    const protectedKeys = kept.map(fold);
-    for (const { name, identity, shortName } of inventory.entries) {
-      const names = shortName ? [name, shortName] : [name];
-      const keys = names.flatMap(candidate =>
-        [path.join(root, candidate), path.join(canonicalState, folder, candidate)]).map(file => fold(pathKey(file)));
+    const protectedIds = new Set<string>();
+    if (sweep.childIdentity) {
+      const prefixes = [root, path.join(canonicalState, folder)].map(dir => dir + path.sep);
+      for (const reference of kept) {
+        for (const prefix of prefixes) {
+          if (!reference.toUpperCase().startsWith(prefix.toUpperCase())) continue;
+          const name = reference.slice(prefix.length).split(path.sep)[0];
+          if (!name) continue;
+          const id = sweep.childIdentity(state, folder, name, rootIdentity);
+          if (id) protectedIds.add(id);
+        }
+      }
+      if (folder === 'backups') {
+        // Windows Settings stores snapshot verification metadata beside GUID backups.
+        for (const { name, identity } of inventory.entries) {
+          if (!protectedIds.has(identity) || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(name)) continue;
+          const sidecar = sweep.childIdentity(state, folder, name + '.native.json', rootIdentity);
+          if (sidecar) protectedIds.add(sidecar);
+        }
+      }
+    }
+    const fold = (file: string) => inventory.caseSensitive ? pathKey(file) : pathKey(file).toLowerCase();
+    const protectedKeys = sweep.childIdentity ? [] : kept.map(fold);
+    for (const { name, identity } of inventory.entries) {
+      if (protectedIds.has(identity)) continue;
+      const keys = [path.join(root, name), path.join(canonicalState, folder, name)].map(fold);
       if (protectedKeys.some(p => keys.some(key => p === key || p.startsWith(key + path.sep)))) continue;
       plan.push({ path: folder + '/' + name, identity, rootIdentity });
     }

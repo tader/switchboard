@@ -86,7 +86,7 @@ struct Root {
   HANDLE handle() const { return pinned.back()->value; }
 };
 
-struct Entry { std::wstring name, key, shortName; };
+struct Entry { std::wstring name, key; };
 std::vector<Entry> list(HANDLE handle, DWORD volume) {
   std::vector<Entry> entries;
   alignas(FILE_ID_BOTH_DIR_INFO) char buffer[65536];
@@ -103,8 +103,7 @@ std::vector<Entry> list(HANDLE handle, DWORD volume) {
     for (;;) {
       std::wstring name(member->FileName, member->FileNameLength / sizeof(wchar_t));
       if (childName(name)) entries.push_back({name, identity(volume, member->FileId.QuadPart,
-        member->CreationTime.QuadPart), std::wstring(member->ShortName,
-          member->ShortNameLength / sizeof(wchar_t))});
+        member->CreationTime.QuadPart)});
       if (!member->NextEntryOffset) break;
       member = reinterpret_cast<FILE_ID_BOTH_DIR_INFO*>(reinterpret_cast<char*>(member) + member->NextEntryOffset);
     }
@@ -202,6 +201,15 @@ napi_value rootIdentity(napi_env env, napi_callback_info info) {
     return string(env, Root(args[0], args[1], false).key);
   });
 }
+napi_value childIdentity(napi_env env, napi_callback_info info) {
+  return inventoryCall(env, [&] {
+    auto args = arguments(env, info, 4);
+    Root root(args[0], args[1], false);
+    if (!childName(args[2]) || root.key != args[3]) throw Failure{ERROR_RETRY};
+    Handle child(root.path + L"\\" + args[2], 0);
+    return string(env, identity(information(child.value)));
+  });
+}
 napi_value listChildren(napi_env env, napi_callback_info info) {
   return inventoryCall(env, [&] {
     auto args = arguments(env, info, 3);
@@ -219,8 +227,6 @@ napi_value listChildren(napi_env env, napi_callback_info info) {
       check(napi_create_object(env, &value));
       check(napi_set_named_property(env, value, "name", string(env, entry.name)));
       check(napi_set_named_property(env, value, "identity", string(env, entry.key)));
-      if (!entry.shortName.empty())
-        check(napi_set_named_property(env, value, "shortName", string(env, entry.shortName)));
       check(napi_set_element(env, entries, index++, value));
     }
     return result;
@@ -232,7 +238,7 @@ napi_value removeChild(napi_env env, napi_callback_info info) {
     auto args = arguments(env, info, 5);
     Root root(args[0], args[1], false);
     if (!childName(args[2]) || root.key != args[3]) throw Failure{ERROR_RETRY};
-    remove(root.path, {args[2], args[4], {}}, root.volume);
+    remove(root.path, {args[2], args[4]}, root.volume);
   } catch (Failure failure) { error = missing(failure.code) ? 0 : failure.code; }
   catch (...) { error = ERROR_GEN_FAILURE; }
   napi_value result;
@@ -243,6 +249,7 @@ napi_value removeChild(napi_env env, napi_callback_info info) {
 
 NAPI_MODULE_INIT() {
   napi_property_descriptor methods[] = {
+    {"childIdentity",0,childIdentity,0,0,0,napi_default,0},
     {"rootIdentity",0,rootIdentity,0,0,0,napi_default,0},
     {"listChildren",0,listChildren,0,0,0,napi_default,0},
     {"removeChild",0,removeChild,0,0,0,napi_default,0}
