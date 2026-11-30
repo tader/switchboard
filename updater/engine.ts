@@ -6,7 +6,7 @@ import net from 'node:net';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { DatabaseSync, backup } from 'node:sqlite';
-import { prepareRuntime, runtimeNode, runtimeSupportsPreviews } from './runtime.ts';
+import { prepareRuntime, runtimeNode, runtimeSupportsPreviews, validateManifest, type RuntimeManifest } from './runtime.ts';
 import { createHash } from 'node:crypto';
 import type { Job } from '../server/updates/control.ts';
 import { desktopSweep, planSweep, removeSweep, sweepFolders, sweepIdentity, type Artifact, type SweepRoots } from './retention-sweep.ts';
@@ -84,7 +84,9 @@ export async function assertListenAvailable(host: string, port: number) {
 }
 function entry(file: string) { return fs.lstatSync(file, { throwIfNoEntry: false }); }
 
-export function readRecoveryPaths(state: string, expected?: Journal) {
+type Selection = { release: string; previous?: string; backup?: string; jobId?: string };
+
+export function readRecoveryPaths(state: string, expected?: Selection) {
   const history = path.join(state, 'history');
   const directory = entry(history);
   if (!directory && !expected) return [];
@@ -96,9 +98,9 @@ export function readRecoveryPaths(state: string, expected?: Journal) {
     const file = path.join(history, name);
     const record = entry(file)?.isFile() ? readJson<Journal>(file) : undefined;
     if (!record || typeof record.phase !== 'string' || name !== record.job?.id + '.json') throw Error('Invalid updater history record');
-    if (record.job.id === expected?.job.id) {
+    if (record.job.id === expected?.jobId) {
       acknowledged = record.phase === 'succeeded' && record.successReported === true &&
-        record.previous === expected.previous && record.target === expected.target && record.backup === expected.backup;
+        record.previous === expected.previous && record.target === expected.release && record.backup === expected.backup;
     }
     if (!['succeeded', 'rolled-back', 'failed', 'cancelled'].includes(record.phase)) {
       const refs = [record.previous, record.target, record.backup];
@@ -183,28 +185,51 @@ export class Controller {
   private pendingSettingsRetention() {
     return ['runtime-install.json', 'windows-retention.json'].some(name => entry(path.join(this.s.stateDir, name)));
   }
-  private pendingDesktopSelection() {
+  private pendingDesktopSelection(forSweep = false) {
     if (!this.desktopRuntime()) return false;
     const state = this.s.stateDir;
     if (this.pendingSettingsRetention()) return true;
-    const confirmed = readJson<{ release: string }>(path.join(state, 'last-success.json'));
+    const successFile = path.join(state, 'last-success.json');
+    const successInfo = entry(successFile);
+    if (successInfo && !successInfo.isFile()) return true;
+    const confirmed = readJson<Selection>(successFile);
     const selected = this.current();
     if (confirmed && confirmed.release !== selected) return true;
     const file = path.join(state, 'runtime-retention.json');
     const info = entry(file);
     if (!info) return false;
     if (!info.isFile()) return true;
-    const native = readJson<{ release: string; started: boolean; previous?: string; conflicts?: unknown[]; sweepVersion?: number }>(file);
+    const native = readJson<Selection & {
+      started: boolean; conflicts?: unknown[]; sweepVersion?: number;
+      snapshot?: { inode: string; digest: string };
+    }>(file);
     if (!native || native.started !== true || native.conflicts?.length || native.sweepVersion !== undefined) return true;
-    // Swift leaves this exact first-install record behind after readiness.
-    // Consume it under the controller lease before changing the selection.
-    if (!confirmed && native.release === selected && entry(path.join(state, 'current.json'))?.isFile() &&
-        Object.keys(native).every(key => key === 'release' || key === 'started')) {
-      fs.unlinkSync(file);
-      syncDirectory(state);
-      return false;
+    const firstInstall = typeof native.release === 'string' && path.isAbsolute(native.release) &&
+      Object.keys(native).every(key => ['release', 'started', 'backup', 'snapshot'].includes(key)) &&
+      (native.backup === undefined && native.snapshot === undefined ||
+        typeof native.backup === 'string' && native.backup === path.join(state, 'backups', path.basename(native.backup)) &&
+        /^native-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(path.basename(native.backup)) &&
+        /^\d+$/.test(native.snapshot?.inode ?? '') && /^[a-f0-9]{64}$/.test(native.snapshot?.digest ?? ''));
+    if (!firstInstall) return forSweep || native.release !== selected || (!!native.previous && !confirmed);
+
+    const currentFile = path.join(state, 'current.json');
+    if (!entry(currentFile)?.isFile()) return true;
+    const current = readJson<Selection>(currentFile);
+    if (current?.release !== selected || current.previous !== undefined || current.backup !== undefined) return true;
+    if (!confirmed) {
+      // A confirmed first install can update. Keep any adoption snapshot
+      // intent until the API has acknowledged a replacement rollback pair.
+      return forSweep || native.release !== selected;
     }
-    return native.release !== selected || (!!native.previous && !confirmed);
+    if (confirmed.previous !== native.release || !confirmed.jobId || !/^[a-zA-Z0-9_-]{1,100}$/.test(confirmed.jobId) ||
+        confirmed.backup !== path.join(state, 'backups', confirmed.jobId)) return true;
+    try { readRecoveryPaths(state, confirmed); }
+    catch { return true; }
+    // Only the acknowledgement supersedes the first-install intent. The
+    // sweep separately protects every unresolved history reference.
+    fs.unlinkSync(file);
+    syncDirectory(state);
+    return false;
   }
   private finishRuntimeUpdate() {
     if (!this.desktopRuntime()) return;
@@ -230,7 +255,7 @@ export class Controller {
     const sweep = this.runtimeSweep();
     if (!sweep?.listChildren || state === path.parse(state).root || !entry(state)?.isDirectory()) return;
     // Settings owns its transaction until it has finished cleanup or recovery.
-    if (this.pendingSettingsRetention() || entry(path.join(state, 'runtime-retention.json'))) return;
+    if (this.pendingDesktopSelection(true)) return;
 
     const successFile = path.join(state, 'last-success.json');
     const currentFile = path.join(state, 'current.json');
@@ -249,14 +274,23 @@ export class Controller {
     }
 
     const base = path.join(success.previous, 'build-info.json');
-    if (!entry(base)?.isFile() || !entry(runtimeNode(success.previous))?.isFile() ||
+    const revision = j.job.target.baseRevision;
+    if (!revision || !entry(base)?.isFile() || !entry(runtimeNode(success.previous))?.isFile() ||
         !entry(path.join(success.previous, 'server', 'main.ts'))?.isFile() ||
-        readJson<{ revision: string }>(base)?.revision !== j.job.target.baseRevision) return;
+        !entry(path.join(success.previous, 'updater', 'desktop.ts'))?.isFile() ||
+        readJson<{ revision: string }>(base)?.revision !== revision) return;
     fs.accessSync(runtimeNode(success.previous), fs.constants.X_OK);
+    if (process.platform !== 'win32') {
+      const manifestFile = path.join(success.previous, 'runtime.json');
+      if (!entry(manifestFile)?.isFile()) return;
+      const manifest = readJson<RuntimeManifest>(manifestFile);
+      if (!manifest || typeof manifest.version !== 'string' || typeof manifest.sha256 !== 'string') return;
+      validateManifest(manifest, { version: manifest.version, revision });
+    }
 
     const protectedPaths = [
       this.s.initialRelease, current.release, current.previous, current.backup, success.previous, success.backup,
-      ...readRecoveryPaths(state, j),
+      ...readRecoveryPaths(state, success),
     ];
     const file = path.join(state, 'api-retention.json');
     const recordInfo = entry(file);
