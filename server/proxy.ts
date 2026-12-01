@@ -1,3 +1,4 @@
+import { checkResponseTransport, canStream } from './public-transport.ts';
 import { observeOutput } from './activity-output.ts';
 import { authenticationFailed, authenticationRecovered } from './attention.ts';
 import { terminalAuthenticationError } from './auth-errors.ts';
@@ -24,6 +25,16 @@ const HOP_BY_HOP = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade',
   'host', 'content-length', 'cookie', 'authorization', 'x-switchboard-token', 'x-hub-token', 'origin', 'referer',
 ]);
+/** Filter before the first peer hop as well as before local upstream authorization. */
+export function serviceHeaders(headers?: [string, string][]): [string, string][] {
+  const result = new Headers();
+  for (const [k, v] of headers ?? []) {
+    const lower = k.toLowerCase();
+    if (!k || HOP_BY_HOP.has(lower) || lower.startsWith('x-switchboard-') || lower.startsWith('x-hub-')) continue;
+    try { result.append(k, v); } catch { throw badRequest(`Invalid header ${k}`); }
+  }
+  return [...result.entries()];
+}
 const RESPONSE_DROP = new Set(['connection', 'keep-alive', 'transfer-encoding', 'content-encoding', 'content-length', 'set-cookie', 'alt-svc', 'strict-transport-security']);
 
 export function allowedHosts(service: ServiceDefinition, conn: Connection): string[] {
@@ -128,12 +139,17 @@ export async function execute(user: User, connectionRef: string, input: CallInpu
   if (!/^[A-Z]+$/.test(method)) throw badRequest('Invalid HTTP method');
   const remoteRow = getConnectionRow(user.id, connectionRef);
   if (remoteRow.kind === 'mcp') throw badRequest('This connection is an MCP server; use an MCP operation');
-  if (remoteRow.peer_id) return executeRemote(user, remoteRow, input, method, signal, caller);
+  if (remoteRow.peer_id) {
+    const result = await executeRemote(user, remoteRow, input, method, signal, caller);
+    await checkResponseTransport(result.response);
+    return result;
+  }
   const loaded = loadConnection(user.id, connectionRef);
   const { conn } = loaded;
   const started = Date.now();
   try {
     const ex = await executeLoaded(loaded, user, input, method, signal);
+    await checkResponseTransport(ex.response);
     if (caller) {
       const type = ex.sent.headers.find(([k]) => k === 'content-type')?.[1] ?? '';
       const length = ex.response.headers.get('content-length');
@@ -188,6 +204,7 @@ async function executeRemote(user: User, row: any, input: CallInput, method: str
   const recovered = trackConnectionHealth(row.id);
   const encoded = {
     ...input,
+    headers: serviceHeaders(input.headers),
     body: input.body == null ? null : Buffer.from(input.body as any).toString('base64'),
     bodyEncoding: input.body == null ? undefined : 'base64',
   };
@@ -196,7 +213,7 @@ async function executeRemote(user: User, row: any, input: CallInput, method: str
   signal?.addEventListener('abort', abort, { once: true });
   try {
     if (signal?.aborted) throw new HttpError(499, 'Request cancelled');
-    const r = await requestPeer<any>(row.peer_id, user.id, 'call', { connection: row.remote_connection_id, input: encoded, caller }, 120_000, signal);
+    const r = await requestPeer<any>(row.peer_id, user.id, 'call', { connection: row.remote_connection_id, input: encoded, caller, transport: { sse: canStream() } }, 120_000, signal);
     if (aborted) throw new HttpError(499, 'Request cancelled; the outcome may be unknown');
     const sent: SentRequest = {
       ...r.sent,
@@ -235,16 +252,7 @@ async function executeLoaded(loaded: ReturnType<typeof loadConnection>, user: Us
   const recovered = trackConnectionHealth(conn.id);
   const url = buildUrl(service, conn, input);
 
-  const baseHeaders = new Headers();
-  for (const [k, v] of input.headers ?? []) {
-    const lower = k.toLowerCase();
-    if (!k || HOP_BY_HOP.has(lower) || lower.startsWith('x-switchboard-') || lower.startsWith('x-hub-')) continue;
-    try {
-      baseHeaders.append(k, v);
-    } catch {
-      throw badRequest(`Invalid header ${k}`);
-    }
-  }
+  const baseHeaders = new Headers(serviceHeaders(input.headers));
   const body = method === 'GET' || method === 'HEAD' ? undefined : input.body ?? undefined;
 
   const attempt = async (force: boolean) => {

@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { requestOrigin } from './request-origin.ts';
 
 const root = path.resolve(import.meta.dirname, '..');
 
@@ -25,8 +26,8 @@ export const config = {
   dataDir,
   port,
   host: env.HOST ?? '0.0.0.0',
-  publicUrl,
-  secure: publicUrl.startsWith('https://'),
+  get publicUrl() { return requestOrigin.getStore()?.url ?? publicUrl; },
+  get secure() { return this.publicUrl.startsWith('https://'); },
   adminUsername: env.ADMIN_USERNAME ?? 'admin',
   /** 32 bytes as hex or base64. When unset a key is generated in the data dir. */
   secretKey: env.SECRET_KEY,
@@ -45,4 +46,4 @@ export const config = {
   // Historical environment names are upgrade aliases only.
 };
 
-export const callbackUrl = `${config.publicUrl}/oauth/callback`;
+export const callbackUrl = () => `${config.publicUrl}/oauth/callback`;

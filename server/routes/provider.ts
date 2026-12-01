@@ -1,3 +1,4 @@
+import { assertOriginActive, originKey } from '../request-origin.ts';
 // Switchboard as an OAuth 2.1 authorization server, so other Switchboards and MCP clients can get a Switchboard token
 // by sending the user here. PKCE (S256) is required. Clients identify themselves in one of three ways:
 //  - Client ID Metadata Document: client_id is an https URL (with a path) of a JSON document that
@@ -17,7 +18,7 @@ import { badRequest } from '../http.ts';
 import { listConnections } from '../connections.ts';
 import { createToken, deleteToken, getUser } from '../users.ts';
 
-export const MCP_RESOURCE = `${config.publicUrl}/mcp`;
+export const MCP_RESOURCE = () => `${config.publicUrl}/mcp`;
 const DCR_PREFIX = 'swbc_';
 /** Registered client ids from before the rename to Switchboard. */
 const isRegisteredClient = (id: string) => id.startsWith(DCR_PREFIX) || id.startsWith('hubc_');
@@ -65,14 +66,14 @@ function redirectAllowed(requested: string, allowed: string[]) {
 
 // Fetching a client's metadata document must not become a way to probe Switchboard's network.
 // With a plain-http public URL (local development) these checks are relaxed.
-const devMode = !config.secure;
+const devMode = () => !config.secure;
 
 async function fetchClientMetadata(clientId: string): Promise<{ client_name?: string; redirect_uris: string[] }> {
   const url = new URL(clientId);
   if (url.username || url.password || url.hash) throw badRequest('Invalid client metadata URL');
   let res: Response;
   try {
-    res = await (devMode && url.protocol === 'http:' ? fetch(url, { headers: { accept: 'application/json' }, redirect: 'error', signal: AbortSignal.timeout(5000) }) : publicOAuthFetch(url, { headers: { accept: 'application/json' } }, AbortSignal.timeout(5000), {ca:metadataAuthorities(url.origin),allowPrivate:devMode}));
+    res = await (devMode() && url.protocol === 'http:' ? fetch(url, { headers: { accept: 'application/json' }, redirect: 'error', signal: AbortSignal.timeout(5000) }) : publicOAuthFetch(url, { headers: { accept: 'application/json' } }, AbortSignal.timeout(5000), {ca:metadataAuthorities(url.origin),allowPrivate:devMode()}));
     if (res.status >= 300 && res.status < 400) { await res.body?.cancel(); throw badRequest('Client metadata redirects are not supported'); }
   } catch (e: any) {
     if(certificateFailure(e)) { const error=badRequest('Switchboard doesn’t trust this certificate.'); Object.assign(error,{code:'oauth_metadata_certificate_untrusted'}); throw error; }
@@ -112,7 +113,7 @@ async function resolveClient(clientId: string, redirectUri: string): Promise<Cli
     return { kind: 'local', name: clientId, verifiedName: false };
   }
   if (!/^https?:$/.test(client.protocol)) throw badRequest('client_id must be an http(s) URL');
-  if (client.pathname !== '/' && (client.protocol === 'https:' || devMode)) {
+  if (client.pathname !== '/' && (client.protocol === 'https:' || devMode())) {
     const doc = await fetchClientMetadata(clientId);
     if (!redirectAllowed(redirectUri, doc.redirect_uris)) throw badRequest('redirect_uri is not listed in the client metadata document');
     return { kind: 'metadata', name: String(doc.client_name || client.host).slice(0, 100), verifiedName: false, domain: client.host };
@@ -121,12 +122,12 @@ async function resolveClient(clientId: string, redirectUri: string): Promise<Cli
   return { kind: 'origin', name: client.host, verifiedName: true, domain: client.host };
 }
 
-/** Normalizes a resource indicator (RFC 8707); only Switchboard itself and its MCP endpoint are known resources. */
-function audienceFor(resource?: string): string | null | undefined {
-  if (!resource) return null;
-  const r = resource.replace(/\/+$/, '').replace(/^(https?:\/\/)([^/]+)/i, (_m, s, h) => s.toLowerCase() + h.toLowerCase());
-  if (r === MCP_RESOURCE) return 'mcp';
-  if (r === config.publicUrl) return null;
+/** Resolves an exact resource indicator (RFC 8707); only Switchboard itself and its MCP endpoint are known resources. */
+function audienceFor(resource?: unknown): string | null | undefined {
+  if (resource === undefined) return null;
+  if (typeof resource !== 'string' || !resource) return undefined;
+  if (resource === MCP_RESOURCE()) return 'mcp';
+  if (resource === config.publicUrl) return null;
   return undefined;
 }
 
@@ -151,15 +152,15 @@ function reviewUrl(value: unknown) {
 authorizeApi.post('/certificate-review', requireAdmin, async c=>{
   if(!c.get('sessionToken')) throw badRequest('Use an administrator browser session');
   const {client_id}=await c.req.json(); const url=reviewUrl(client_id);
-  try { const r=await publicOAuthFetch(url,undefined,AbortSignal.timeout(5000),{ca:metadataAuthorities(url.origin),allowPrivate:devMode}); await r.body?.cancel(); throw badRequest('The certificate is already trusted; retry sign-in'); }
+  try { const r=await publicOAuthFetch(url,undefined,AbortSignal.timeout(5000),{ca:metadataAuthorities(url.origin),allowPrivate:devMode()}); await r.body?.cancel(); throw badRequest('The certificate is already trusted; retry sign-in'); }
   catch(e){if(!certificateFailure(e)) throw e;}
-  const pem=await inspectMetadataCertificate(url,devMode);
-  await inspectMetadataCertificate(url,devMode,[pem]);
+  const pem=await inspectMetadataCertificate(url,devMode());
+  await inspectMetadataCertificate(url,devMode(),[pem]);
   return c.json(offerCertificate(c.get('sessionToken')!,url.href,pem));
 });
 authorizeApi.post('/certificate-trust',requireAdmin,async c=>{
   const {reviewToken}=await c.req.json(); const r=takeCertificate(c.get('sessionToken')??'',reviewToken);
-  await inspectMetadataCertificate(new URL(r.url),devMode,[r.pem]);
+  await inspectMetadataCertificate(new URL(r.url),devMode(),[r.pem]);
   saveCertificate(r.origin,r.pem,c.get('user').id); return c.json({ok:true});
 });
 export const certificateApi=new Hono<Env>();
@@ -201,13 +202,14 @@ authorizeApi.post('/', async (c) => {
     ids = b.connectionIds.filter((id) => own.has(id));
     if (!ids.length) throw badRequest('Choose at least one connection');
   }
+  assertOriginActive();
   const code = randomToken();
   run('DELETE FROM oauth_codes WHERE expires_at < ?', now());
   run(
-    `INSERT INTO oauth_codes (code_hash, user_id, client_id, redirect_uri, code_challenge, token_name, connection_ids, expires_at, resource, client_name)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO oauth_codes (code_hash, user_id, client_id, redirect_uri, code_challenge, token_name, connection_ids, expires_at, resource, client_name, origin_key)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     sha256(code), user.id, b.client_id!, b.redirect_uri!, b.code_challenge!, client.name, ids ? JSON.stringify(ids) : null, now() + 5 * 60_000, b.resource ?? null,
-    client.kind === 'origin' ? null : client.name,
+    client.kind === 'origin' ? null : client.name, originKey(),
   );
   if (client.kind === 'registered') run('UPDATE oauth_clients SET last_used_at = ? WHERE client_id = ?', now(), b.client_id);
   redirect.searchParams.set('code', code);
@@ -224,20 +226,20 @@ tokenEndpoint.post('/', async (c) => {
   c.header('cache-control', 'no-store');
   if (p.grant_type !== 'authorization_code') return fail('unsupported_grant_type', 'Only authorization_code is supported');
   const row = p.code ? one('SELECT * FROM oauth_codes WHERE code_hash = ?', sha256(p.code)) : undefined;
-  if (row) run('DELETE FROM oauth_codes WHERE code_hash = ?', row.code_hash);
-  if (!row || row.expires_at < now()) return fail('invalid_grant', 'The code is invalid or expired');
+  if (row && (row.origin_key ?? 'local') === originKey()) run('DELETE FROM oauth_codes WHERE code_hash = ?', row.code_hash);
+  if (!row || (row.origin_key ?? 'local') !== originKey() || row.expires_at < now()) return fail('invalid_grant', 'The code is invalid or expired');
   if (row.client_id !== p.client_id || row.redirect_uri !== p.redirect_uri) return fail('invalid_grant', 'client_id or redirect_uri does not match');
   const challenge = crypto.createHash('sha256').update(p.code_verifier ?? '').digest('base64url');
   if (!p.code_verifier || challenge !== row.code_challenge) return fail('invalid_grant', 'code_verifier does not match');
   // RFC 8707: the token request names the same resource as the authorization request.
-  const resource = p.resource ?? row.resource ?? undefined;
-  if (row.resource && p.resource && audienceFor(p.resource) !== audienceFor(row.resource)) return fail('invalid_target', 'resource does not match the authorization request');
+  const resource = row.resource ?? undefined; // Audience is bounded by the stored consent.
+  if (Object.hasOwn(p, 'resource') && (typeof p.resource !== 'string' || !p.resource || p.resource !== (row.resource ?? config.publicUrl))) return fail('invalid_target', 'resource does not match the authorization request');
   const audience = audienceFor(resource);
   if (audience === undefined) return fail('invalid_target', `Unknown resource ${resource}`);
   const user = getUser(row.user_id);
   if (!user || user.disabled) return fail('invalid_grant', 'The user is not active');
   const name = audience === 'mcp' ? `${row.token_name} (MCP)` : row.token_name;
-  const { token, secret } = createToken(user.id, name, row.connection_ids ? JSON.parse(row.connection_ids) : null, null, { audience, clientName: row.client_name });
+  const { token, secret } = createToken(user.id, name, row.connection_ids ? JSON.parse(row.connection_ids) : null, null, { audience, clientName: row.client_name, originKey: originKey() });
   return c.json({ access_token: secret, token_type: 'bearer', token_id: token.id, scope: row.connection_ids ? 'connections' : 'full' });
 });
 
@@ -262,7 +264,7 @@ registerEndpoint.post('/', async (c) => {
       return c.json({ error: 'invalid_redirect_uri', error_description: `${u} is not a URL` }, 400);
     }
     // Native apps may use custom schemes; plain http only for loopback.
-    if (url.protocol === 'http:' && !isLoopback(url) && !devMode) return c.json({ error: 'invalid_redirect_uri', error_description: 'http redirect URIs must be loopback' }, 400);
+    if (url.protocol === 'http:' && !isLoopback(url) && !devMode()) return c.json({ error: 'invalid_redirect_uri', error_description: 'http redirect URIs must be loopback' }, 400);
     try { callbackUri(u); } catch { return c.json({ error: 'invalid_redirect_uri', error_description: 'Unsupported redirect URI' }, 400); }
   }
   if (b.token_endpoint_auth_method && b.token_endpoint_auth_method !== 'none') return err('Only public clients (token_endpoint_auth_method "none") are supported');
@@ -306,7 +308,7 @@ export function authorizationServerMetadata() {
 /** RFC 9728: tells MCP clients where to get a token for the MCP endpoint. */
 export function protectedResourceMetadata() {
   return {
-    resource: MCP_RESOURCE,
+    resource: MCP_RESOURCE(),
     authorization_servers: [config.publicUrl],
     bearer_methods_supported: ['header'],
     resource_name: 'Switchboard',

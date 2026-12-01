@@ -29,6 +29,7 @@ export function forwardingRoute(timeoutMs: number): PeerRoute {
 }
 
 export const CONTRACT_PEER_FEATURE = 'contracts.v1';
+export const HTTP_TRANSPORT_FEATURE = 'http.transport-policy.v1';
 export function peerFeatures(value: unknown): string[] {
   if (value === undefined) return [];
   if (!Array.isArray(value) || value.length > 32 || value.some(x => typeof x !== 'string' || !x || x.length > 100)) throw Error('Invalid peer features');

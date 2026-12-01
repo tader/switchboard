@@ -1,3 +1,5 @@
+import type { PublicIngress } from './public-ingress.ts';
+import { STABLE_ENDPOINT_RECOVERY_CODE } from '../shared/public-sharing.ts';
 import { createLocalRecoveryInvite, ensureAdmin, listUsers } from './users.ts';
 import { one } from './db.ts';
 import { localUpdateControl, lifecycle } from './updates/control.ts';
@@ -14,6 +16,9 @@ export function localAccountAction(action: string, userId?: unknown): unknown {
   if (action === 'account-recovery' && typeof userId === 'string') return { setupUrl: createLocalRecoveryInvite(userId).url };
   throw Error('Account action unavailable');
 }
+let ingress: PublicIngress | undefined;
+export function registerPublicIngress(value: PublicIngress) { ingress = value; }
+let sharingWork = Promise.resolve();
 let installed = false;
 let bootstrap: string | undefined;
 /** Only installed by a Node IPC parent. No bearer credential or HTTP route. */
@@ -29,12 +34,27 @@ export function startLocalManager(setupUrl?: string) {
       if (message.action === 'status') {
         if (ready) bootstrap = undefined;
         const count = one<{ n: number }>("SELECT COUNT(*) AS n FROM connection_attention")?.n ?? 0;
-        result = { ready, lifecycle: lifecycle.state, attention: count, ...(await localUpdateControl('status') as object) };
+        result = { sharing: ingress?.status(), ready, lifecycle: lifecycle.state, attention: count, ...(await localUpdateControl('status') as object) };
       } else if (message.action === 'bootstrap') { result = { setupUrl: ready ? undefined : bootstrap, accountCapabilities: localAccountCapabilities() }; }
+      else if (message.action === 'sharing-status' && ingress) result = ingress.status();
+      else if (message.action === 'public-sharing-stop' && ingress) result = ingress.retireAll();
+      else if (message.action === 'public-sharing' && ingress) {
+        const epoch = ingress.epoch;
+        const urgent = ['stop', 'revoke', 'suspend'].includes(message.payload?.operation);
+        const perform = () => { if (!urgent && epoch !== ingress!.epoch) throw Error('Sharing work cancelled'); return ingress!.action(message.payload); };
+        const task = urgent ? perform() : sharingWork.then(perform);
+        sharingWork = task.then(() => {}, () => {});
+        result = await task;
+      }
       else if (localAccountCapabilities().includes(message.action)) result = localAccountAction(message.action, message.userId);
       else if (ready && ['pair', 'check', 'update', 'cancel'].includes(message.action)) result = await localUpdateControl(message.action);
       else throw Error('Action unavailable');
       process.send?.({ kind: 'local-manager', id: message.id, result });
-    } catch { process.send?.({ kind: 'local-manager', id: message.id, error: 'Local manager action unavailable' }); }
+    } catch (error: any) {
+      const recovery = message.action === 'public-sharing' && error?.code === STABLE_ENDPOINT_RECOVERY_CODE;
+      process.send?.({ kind: 'local-manager', id: message.id,
+        error: recovery ? 'Stable endpoint requires local recovery' : 'Local manager action unavailable',
+        ...(recovery ? { code: STABLE_ENDPOINT_RECOVERY_CODE } : {}) });
+    }
   });
 }

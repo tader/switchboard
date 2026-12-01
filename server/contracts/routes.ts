@@ -1,3 +1,4 @@
+import { requireStreamingTransport, unsupportedTransport } from "../public-transport.ts";
 import { refreshPeerContract } from "./relay.ts";
 import { describeContract, callContract, contractFailure } from "./engine.ts";
 import { bindActivity, collectors, pushSources } from "./service.ts";
@@ -61,6 +62,7 @@ contracts.use("/connections/:ref/contracts/v1/call", async (c, next) => {
   }
 });
 contracts.onError((error, c) => {
+  if ((error as any).code === 'unsupported_transport') return c.json(unsupportedTransport, 409);
   const failure = contractFailure(error);
   if (failure.retryAfterMs)
     c.header("Retry-After", String(Math.ceil(failure.retryAfterMs / 1000)));
@@ -179,6 +181,7 @@ contracts.get("/contracts/v1/subscriptions/:id/events", async (c) => {
     c.req.header("last-event-id") ?? c.req.query("cursor") ?? 0,
   );
   store().read(c.get("user").id, id, cursor);
+  requireStreamingTransport();
   return streamSSE(c, async (stream) => {
     let abortWake = () => {};
     stream.onAbort(() => abortWake());

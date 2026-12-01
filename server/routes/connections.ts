@@ -437,7 +437,7 @@ proxy.all('/:ref/*', requireUser, proxyHandler);
 // --- OAuth redirect target ---
 
 export const oauth = new Hono<Env>();
-oauth.get('/mcp-client-metadata', (c) => c.json(mcpClientMetadata));
+oauth.get('/mcp-client-metadata', (c) => c.json(mcpClientMetadata()));
 
 oauth.get('/callback', async (c) => {
   const params = Object.fromEntries(new URL(c.req.url).searchParams.entries());

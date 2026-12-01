@@ -1,3 +1,4 @@
+import { assertOriginActive, originKey } from './request-origin.ts';
 import { authenticationFailed, authenticationRecovered } from './attention.ts';
 import { browserProfileView, browserFlowDeadline, registerBrowserProfile, reserveBrowserProfile, flowBrowserProfile, commitBrowserProfile, releaseBrowserFlow, collectBrowserProfile } from './browser-profiles.ts';
 import { isDeepStrictEqual } from 'node:util';
@@ -239,7 +240,7 @@ export async function deleteConnection(userId: string, ref: string) {
     run('UPDATE saved_calls SET connection_id = NULL WHERE connection_id = ?', row.id);
     return;
   }
-  for (const flow of all('SELECT id FROM connect_flows WHERE user_id = ? AND connection_id = ?', userId, row.id)) await cancelFlow(flow.id, { id: userId } as User);
+  for (const flow of all('SELECT id FROM connect_flows WHERE user_id = ? AND connection_id = ?', userId, row.id)) await cancelFlow(flow.id, { id: userId } as User, true);
   connectionChanged(row.id);
   const conn = rowToConnection(row);
   const service = plugins.service(conn.serviceId);
@@ -415,7 +416,7 @@ export async function startConnect(
 
   const flowId = randomToken(24);
   const browserProfile = method.browserProfile ? await reserveBrowserProfile(user.id, plugins.services.get(service.id)!.pluginId, flowId, existingRow?.browser_profile_id, input.browserProfileId, input.browserProfileName) : undefined;
-  const args: ConnectArgs = { browserProfile, config: cfg, callbackUrl: redirectUri ?? callbackUrl, state: flowId, connection: existing };
+  const args: ConnectArgs = { browserProfile, config: cfg, callbackUrl: redirectUri ?? callbackUrl(), state: flowId, connection: existing };
   const reuseOnly = cfg.__credentialRequest?.reuseOnly;
   let step: ConnectStep | undefined;
   try {
@@ -430,7 +431,7 @@ export async function startConnect(
  */
 function checkRedirectUri(value: string | undefined, method: AuthMethod): string | undefined {
   const v = value?.trim();
-  if (!v || v === callbackUrl) return undefined;
+  if (!v || v === callbackUrl()) return undefined;
   if (!method.callback) throw badRequest('This sign-in method does not use a redirect URI');
   let u: URL;
   try {
@@ -490,17 +491,18 @@ function handleStep(user: User, step: ConnectStep, f: FlowInfo): FlowResult {
 }
 
 function saveFlow(user: User, f: FlowInfo, kind: string, pending: unknown, ttlSecs: number) {
+  assertOriginActive();
   browserFlowDeadline(f.flowId, now() + ttlSecs * 1000);
   run(
-    `INSERT INTO connect_flows (id, user_id, service_id, method_id, connection_id, name, config_enc, pending_enc, kind, expires_at, created_at, redirect_uri)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    f.flowId, user.id, f.service.id, f.method.id, f.connectionId ?? null, f.name ?? null, encrypt(f.cfg), encrypt(pending ?? null), kind, now() + ttlSecs * 1000, now(), f.redirectUri ?? null,
+    `INSERT INTO connect_flows (id, user_id, service_id, method_id, connection_id, name, config_enc, pending_enc, kind, expires_at, created_at, redirect_uri, origin_key, redirect_override)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    f.flowId, user.id, f.service.id, f.method.id, f.connectionId ?? null, f.name ?? null, encrypt(f.cfg), encrypt(pending ?? null), kind, now() + ttlSecs * 1000, now(), f.redirectUri ?? callbackUrl(), originKey(), f.redirectUri ?? null,
   );
 }
 
 function loadFlow(flowId: string, kind: string) {
   const r = one('SELECT * FROM connect_flows WHERE id = ? AND kind = ?', flowId, kind);
-  if (!r || r.expires_at < now()) throw badRequest('This sign-in attempt has expired. Please try again.');
+  if (!r || (r.origin_key ?? 'local') !== originKey() || r.expires_at < now()) throw badRequest('This sign-in attempt has expired. Please try again.');
   const service = plugins.service(r.service_id);
   const method = service && findMethod(service, r.method_id);
   if (!service || !method) throw badRequest('The service is no longer available');
@@ -525,9 +527,9 @@ export async function completeRedirect(flowId: string, params: Record<string, st
     if (!method.callback) throw badRequest('This method does not support redirects');
     const connection = existingConn(user.id, r.connection_id);
     // The token request must name the same redirect URI as the authorization request.
-    const redirect = r.redirect_uri ?? callbackUrl;
+    const redirect = r.redirect_uri ?? callbackUrl();
     const result = await callPlugin(() => credentialCall(user.id, method, cfg, () => method.callback!({ config: cfg, callbackUrl: redirect, state: flowId, pending, params, connection, browserProfile: flowBrowserProfile(flowId) })));
-    return storeConnection(user, { flowId, service, method, cfg, name: r.name ?? undefined, connectionId: r.connection_id ?? undefined, redirectUri: r.redirect_uri ?? undefined }, result);
+    return storeConnection(user, { flowId, service, method, cfg, name: r.name ?? undefined, connectionId: r.connection_id ?? undefined, redirectUri: r.redirect_override ?? undefined }, result);
   } catch (error) { await method.cancel?.(pending); throw error; }
   finally { await releaseBrowserFlow(flowId); }
 }
@@ -566,7 +568,7 @@ export async function pollDevice(flowId: string, user: User): Promise<FlowResult
   const connection = existingConn(user.id, r.connection_id);
   let result;
   try {
-    result = await callPlugin(() => credentialCall(user.id, method, cfg, () => method.poll!({ config: cfg, callbackUrl, state: flowId, pending, connection, browserProfile: flowBrowserProfile(flowId) })));
+    result = await callPlugin(() => credentialCall(user.id, method, cfg, () => method.poll!({ config: cfg, callbackUrl: callbackUrl(), state: flowId, pending, connection, browserProfile: flowBrowserProfile(flowId) })));
   } catch (e) {
     run('DELETE FROM connect_flows WHERE id = ?', flowId);
     await releaseBrowserFlow(flowId);
@@ -591,9 +593,10 @@ export async function pollDevice(flowId: string, user: User): Promise<FlowResult
   finally { await releaseBrowserFlow(flowId); }
 }
 
-export async function cancelFlow(flowId: string, user: User) {
+export async function cancelFlow(flowId: string, user: User, internalCleanup = false) {
   const row = one('SELECT * FROM connect_flows WHERE id = ? AND user_id = ?', flowId, user.id);
   if (!row) return;
+  if (!internalCleanup && (row.origin_key ?? 'local') !== originKey()) throw notFound();
   const method = plugins.service(row.service_id)?.authMethods.find(m => m.id === row.method_id);
   run('DELETE FROM connect_flows WHERE id = ? AND user_id = ?', flowId, user.id);
   const releasing = releaseBrowserFlow(flowId);
@@ -603,12 +606,13 @@ export async function cancelFlow(flowId: string, user: User) {
 /** Release pending plugin resources before removing expired sign-in attempts. */
 export async function sweepConnectFlows() {
   for (const row of all('SELECT id,user_id FROM connect_flows WHERE expires_at < ?', now())) {
-    try { await cancelFlow(row.id, { id: row.user_id } as User); }
+    try { await cancelFlow(row.id, { id: row.user_id } as User, true); }
     catch { console.warn('Could not release expired sign-in resources'); }
   }
 }
 
 function storeConnection(user: User, f: FlowInfo, result: Connected): ConnectionView {
+  assertOriginActive();
   db.exec('BEGIN IMMEDIATE');
   try { const value = storeConnectionUnchecked(user, f, result); db.exec('COMMIT'); return value; }
   catch (error) { db.exec('ROLLBACK'); throw error; }

@@ -75,7 +75,7 @@ export function App() {
           <Route path="/peers" element={<Peers />} />
           <Route path="/admin/peers" element={<Navigate to={`/peers${loc.search}`} replace />} />
           {admin && <Route path="/admin/plugins" element={<Plugins />} />}
-          {admin && <Route path="/admin/updates" element={<Updates />} />}
+          {admin && info.localManagement !== false && <Route path="/admin/updates" element={<Updates />} />}
           {admin && <Route path="/admin/certificates" element={<Certificates />} />}
           {admin && <Route path="/admin/activity-retention" element={<ActivityRetention />} />}
           {admin && <Route path="/admin/users" element={<Users />} />}

@@ -1,5 +1,5 @@
 import { config } from './config.ts';
-import { CONTRACT_PEER_FEATURE, peerFeatures } from './peer-protocol.ts';
+import { HTTP_TRANSPORT_FEATURE, CONTRACT_PEER_FEATURE, peerFeatures } from './peer-protocol.ts';
 import { peerDisconnected } from './peer-events.ts';
 import { configuredPeerLinks, onPeersChanged, peersChanged, peerStatuses, peerToken, sharedConnection, validPeerName, validPeerUrl, type PeerStatus } from './peer-settings.ts';
 import type { Server } from 'node:http';
@@ -286,6 +286,7 @@ function registerSession(socket: WebSocket, peerId: string, remote?: string, fea
       session.pending.delete(String(message.requestId)); clearTimeout(pending.timer);
       if (message.type === 'error') {
         const error = new HttpError(Number.isInteger(message.status) && message.status >= 400 && message.status <= 599 ? message.status : 502, String(message.error ?? 'Peer request failed').slice(0, 2000));
+        if (message.code === 'unsupported_transport') Object.assign(error, { transport: 'sse' });
         if (typeof message.code === 'string' && /^[a-z][a-z0-9_.]{0,99}$/.test(message.code)) Object.assign(error, { code: message.code });
         if (typeof message.retryAfterMs === 'number' && Number.isFinite(message.retryAfterMs) && message.retryAfterMs > 0) Object.assign(error, { retryAfterMs: Math.min(86400000, Math.max(1000, Math.ceil(message.retryAfterMs))) });
         pending.reject(error);
@@ -331,7 +332,7 @@ export function attachPeerWebSockets(server: Server) {
     if (!row) { socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n'); socket.destroy(); return; }
     wss.handleUpgrade(request, socket, head, ws => {
       registerSession(ws, row.id);
-      ws.send(JSON.stringify({ protocol: PROTOCOL, type: 'welcome', instanceId: instanceId(), peerId: row.id, heartbeatSeconds: 20, maxMessageBytes: MAX_MESSAGE, features: config.sharedContracts ? [CONTRACT_PEER_FEATURE] : [] }));
+      ws.send(JSON.stringify({ protocol: PROTOCOL, type: 'welcome', instanceId: instanceId(), peerId: row.id, heartbeatSeconds: 20, maxMessageBytes: MAX_MESSAGE, features: [HTTP_TRANSPORT_FEATURE, ...(config.sharedContracts ? [CONTRACT_PEER_FEATURE] : [])] }));
     });
   });
   return () => { for (const id of [...sessions.keys()]) closeSession(id, 1001, 'Server stopping'); wss.close(); };
@@ -396,6 +397,7 @@ export async function requestPeer<T>(peerId: string, userId: string, operation: 
     throw error;
   }
   if (operation === 'contracts' && (!config.sharedContracts || !session.features.includes(CONTRACT_PEER_FEATURE))) throw new HttpError(501, 'contract_peer_upgrade_required');
+  if (operation === 'call' && (payload as any)?.transport?.sse === false && !session.features.includes(HTTP_TRANSPORT_FEATURE)) throw Object.assign(new HttpError(501, 'Update the peer to use Instant Link; use Stable Link or local access'), { code: 'peer_transport_upgrade_required' });
   if (session.pending.size >= 100) throw new HttpError(429, 'Too many pending peer requests');
   const requestId = randomId('pr');
   const handles = new Set(all<{ id: string }>('SELECT id FROM connections WHERE peer_id = ? AND remote_connection_id = ?', peerId, remote).map(c => c.id));

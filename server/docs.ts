@@ -57,7 +57,7 @@ function fill(md: string) {
     .replaceAll('\\{{', ESC)
     .replaceAll('{{publicUrl}}', config.publicUrl)
     .replaceAll('{{mcpUrl}}', `${config.publicUrl}/mcp`)
-    .replaceAll('{{callbackUrl}}', callbackUrl)
+    .replaceAll('{{callbackUrl}}', callbackUrl())
     .replaceAll(ESC, '{{');
 }
 

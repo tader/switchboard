@@ -325,7 +325,7 @@ class PluginManager {
       },
       log,
       publicUrl: config.publicUrl,
-      callbackUrl,
+      callbackUrl: callbackUrl(),
       dir: p.dir,
       dataDir,
       peer: hasConfiguredPeers(),

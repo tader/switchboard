@@ -7,12 +7,12 @@ import { badRequest, HttpError } from './http.ts';
 import { mcpEndpoint, oauthFetch, validateOAuthUrl } from './mcp-network.ts';
 import type { AuthMethod, ConnectArgs, Field } from './plugins/api.ts';
 
-export const mcpClientMetadataUrl = `${config.publicUrl}/oauth/mcp-client-metadata`;
-export const mcpClientMetadata = {
-  client_id: mcpClientMetadataUrl, client_name: 'Switchboard',
-  redirect_uris: [callbackUrl], grant_types: ['authorization_code', 'refresh_token'],
+export const mcpClientMetadataUrl = () => `${config.publicUrl}/oauth/mcp-client-metadata`;
+export const mcpClientMetadata = () => ({
+  client_id: mcpClientMetadataUrl(), client_name: 'Switchboard',
+  redirect_uris: [callbackUrl()], grant_types: ['authorization_code', 'refresh_token'],
   response_types: ['code'], token_endpoint_auth_method: 'none', application_type: 'web' as const,
-};
+});
 
 interface OAuthState {
   clients: Record<string, StoredOAuthClientInformation>;
@@ -29,8 +29,8 @@ function providerFor(args: ConnectArgs, state: OAuthState, interactive: boolean,
   let redirect: string | undefined;
   const provider: OAuthClientProvider = {
     redirectUrl: args.callbackUrl,
-    clientMetadataUrl: config.secure && args.callbackUrl === callbackUrl ? mcpClientMetadataUrl : undefined,
-    clientMetadata: { ...mcpClientMetadata, redirect_uris: [args.callbackUrl], scope: args.config.scope || undefined },
+    clientMetadataUrl: config.secure && args.callbackUrl === callbackUrl() ? mcpClientMetadataUrl() : undefined,
+    clientMetadata: { ...mcpClientMetadata(), redirect_uris: [args.callbackUrl], scope: args.config.scope || undefined },
     state: () => args.state,
     clientInformation(ctx) {
       if (!ctx) return undefined;
@@ -142,7 +142,7 @@ export function mcpOAuth(): AuthMethod {
       const state = structuredClone(conn.credentials) as OAuthState;
       const expired = state.expiresAt !== undefined && state.expiresAt <= Date.now() + 30_000;
       if (!state.tokens || expired || opts.force) {
-        const args = { config: { ...conn.config, clientSecret: conn.credentials?.clientSecret }, callbackUrl, state: '', connection: conn };
+        const args = { config: { ...conn.config, clientSecret: conn.credentials?.clientSecret }, callbackUrl: callbackUrl(), state: '', connection: conn };
         const p = providerFor(args, state, false, opts.signal);
         await auth(p.provider, { serverUrl: p.endpoint, fetchFn: p.fetchFn });
       }

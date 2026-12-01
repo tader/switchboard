@@ -745,3 +745,22 @@ after(async () => {
   db.close();
   fs.rmSync(temp, { recursive: true, force: true });
 });
+
+
+test('public event route returns the documented Instant error after authorization and streams Stable events', async () => {
+  const { requestOrigin } = await import('../server/request-origin.ts');
+  const created = await call('/contracts/v1/subscriptions', { connections: ['first'] });
+  const { id } = await created.json() as any;
+  const route = '/contracts/v1/subscriptions/' + id + '/events?cursor=0';
+  const context = { url: 'https://public.example.test', generation: 'fixture', mode: 'instant' as const, signal: new AbortController().signal };
+  const response = await requestOrigin.run(context, () => call(route));
+  assert.equal(response.status, 409);
+  assert.deepEqual(await response.json(), { error: 'Live event streams require Stable Link or local access', code: 'unsupported_transport', transport: 'sse' });
+  assert.equal((await requestOrigin.run(context, () => call(route, undefined, 'invalid'))).status, 401);
+  assert.equal((await requestOrigin.run(context, () => call(route, undefined, foreign))).status, 404);
+  const streaming = await requestOrigin.run({ ...context, mode: 'stable' }, () => call(route));
+  assert.equal(streaming.status, 200); assert.match(streaming.headers.get('content-type')!, /text\/event-stream/);
+  const reader = streaming.body!.getReader();
+  try { const first = await reader.read(); assert.equal(first.done, false); assert.ok(first.value!.byteLength); }
+  finally { await reader.cancel(); reader.releaseLock(); }
+});
