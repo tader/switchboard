@@ -10,7 +10,7 @@ import { config } from '../config.ts';
 import {
   cancelFlow, completeFromPaste, completeRedirect, deleteConnection, getConnectionRow, listConnections, listServices, loadConnection, pollDevice, renameConnection, startConnect,
 } from '../connections.ts';
-import { randomId } from '../crypto.ts';
+import { decrypt, randomId } from '../crypto.ts';
 import { all, now, one, run } from '../db.ts';
 import { HttpError, badRequest, notFound } from '../http.ts';
 import { describe } from '../openapi.ts';
@@ -442,12 +442,25 @@ oauth.get('/mcp-client-metadata', (c) => c.json(mcpClientMetadata));
 oauth.get('/callback', async (c) => {
   const params = Object.fromEntries(new URL(c.req.url).searchParams.entries());
   const back = (q: Record<string, string>) => c.redirect(`${config.publicUrl}/connections?${new URLSearchParams(q)}`);
+  let reconnectId: string | undefined;
+  let makeIndependent = false;
   try {
-    if (!identify(c)) throw new HttpError(401, 'Sign in to Switchboard first, then connect again');
-    if (!params.state) throw badRequest('The provider did not return a state');
-    const conn = await completeRedirect(params.state, params, c.get('user'));
-    return back({ connected: conn.id });
+    if (!identify(c) || !params.state) throw badRequest('This sign-in can’t be completed. Sign in to Switchboard with the account that started it, then start again.');
+    const user = c.get('user');
+    const flow = one('SELECT connection_id, config_enc FROM connect_flows WHERE id = ? AND user_id = ? AND kind = ? AND expires_at >= ?', params.state, user.id, 'redirect', now());
+    if (flow?.connection_id) {
+      makeIndependent = decrypt(flow.config_enc)?.__credentialRequest?.independent === true;
+      reconnectId = flow.connection_id;
+    }
+    const conn = await completeRedirect(params.state, params, user);
+    return back({ connected: conn.id, ...(reconnectId ? { reconnected: '1' } : {}) });
   } catch (e: any) {
-    return back({ error: e?.message ?? 'Connecting failed' });
+    const message = e?.message ?? 'Connecting failed';
+    const denial = makeIndependent ? 'Access wasn’t approved.' : 'Access wasn’t approved. Start again when you’re ready.';
+    const error = /sign-in attempt has expired|started by another user/.test(message)
+      ? 'This sign-in can’t be completed. Sign in to Switchboard with the account that started it, then start again.'
+      : ['access_denied', 'authorization_declined'].includes(params.error) ? denial : message;
+    if (makeIndependent) return back({ error: `${error} To retry, open the connection’s actions and choose Make independent again.` });
+    return back({ error, ...(reconnectId ? { reconnect: reconnectId } : {}) });
   }
 });
