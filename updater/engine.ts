@@ -136,7 +136,7 @@ export function readRecoveryPaths(state: string, expected?: Selection, firstInst
   return protectedPaths;
 }
 
-export function snapshotDigest(root: string, allowLinks = true) {
+export function snapshotDigest(root: string) {
   const hash = createHash('sha256');
   const buffer = Buffer.allocUnsafe(1024 * 1024);
   function visit(relative: string) {
@@ -146,7 +146,6 @@ export function snapshotDigest(root: string, allowLinks = true) {
       hash.update(JSON.stringify([relative, 'directory']));
       for (const name of fs.readdirSync(file).sort()) visit(path.join(relative, name));
     } else if (stat.isSymbolicLink()) {
-      if (!allowLinks) throw Error('Legacy snapshot contains a symbolic link');
       hash.update(JSON.stringify([relative, 'link', fs.readlinkSync(file)]));
     } else if (stat.isFile()) {
       const contents = createHash('sha256');
@@ -169,20 +168,33 @@ function directoryIdentity(file: string) {
   if (stat?.isDirectory() && stat.ino !== 0n) return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
 }
 
-type StartupStatus = { ready: boolean; lifecycle: string; build?: { mode: string; revision: string }; job?: Job };
+type StartupStatus = { ready: boolean; lifecycle: string; build?: { mode: string; revision: string; version: string; custom: boolean }; job?: Job };
+type NativeFirstInstall = Selection & { started: true; snapshot?: { inode: string; digest: string } };
+
+function completedFirstInstall(state: string, native: NativeFirstInstall | undefined) {
+  return !!native && native.started === true && typeof native.release === 'string' && path.isAbsolute(native.release) &&
+    Object.keys(native).every(key => ['release', 'started', 'backup', 'snapshot'].includes(key)) &&
+    (native.backup === undefined && native.snapshot === undefined ||
+      typeof native.backup === 'string' && native.backup === path.join(state, 'backups', path.basename(native.backup)) &&
+      /^native-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(path.basename(native.backup)) &&
+      /^\d+$/.test(native.snapshot?.inode ?? '') && /^[a-f0-9]{64}$/.test(native.snapshot?.digest ?? ''));
+}
+
+const retentionDeferral = 'api-retention-deferral.json';
+const noCaptureReceipt = 'The snapshot has no complete capture-time receipt. Recovery assets were kept.';
 
 function sameUpdate(a: Job | undefined, b: Job) {
   return a?.id === b.id && a.createdAt === b.createdAt && isDeepStrictEqual(a.target, b.target);
 }
 
-function legacySnapshotMatches(s: Settings, directory: string, job: Job) {
+async function legacySnapshotReadable(s: Settings, directory: string, j: Journal) {
   const snapshotFile = (name: string) => {
     const file = path.join(directory, name);
     if (!entry(file)?.isFile()) throw Error('Missing regular snapshot file');
     return file;
   };
   const saved = readJson<{ job?: Job }>(snapshotFile('update-control.json'))?.job;
-  if (!saved || !sameUpdate(saved, job) || !['draining', 'snapshot'].includes(saved.state) || saved.cancel) return false;
+  if (!saved || !sameUpdate(saved, j.job) || !['draining', 'snapshot'].includes(saved.state) || saved.cancel) return false;
 
   const identity = fs.readFileSync(snapshotFile('update-instance-id'), 'utf8');
   if (!/^[a-f0-9-]{36}$/i.test(identity) ||
@@ -202,10 +214,18 @@ function legacySnapshotMatches(s: Settings, directory: string, job: Job) {
       if (name !== 'switchboard.db' && !entry(path.join(directory, name))) continue;
       fs.copyFileSync(snapshotFile(name), path.join(scratch, name));
     }
-    const db = new DatabaseSync(path.join(scratch, 'switchboard.db'));
+    const env = { ...process.env, SWITCHBOARD_DATA_DIR: scratch };
+    // Use the predecessor's own schema checks and migrations. SQLite page
+    // integrity alone accepts databases that application startup cannot read.
     try {
-      return db.prepare('PRAGMA integrity_check').all().every(row => row.integrity_check === 'ok') &&
-        db.prepare("SELECT count(*) AS count FROM sqlite_schema WHERE type = 'table' AND name IN ('users', 'sessions')").get()?.count === 2;
+      await exec(runtimeNode(j.previous), ['--input-type=module', '-e',
+        "const m = await import('./server/db.ts'); m.initDb(); m.db.close();"],
+      { cwd: j.previous, env, timeout: 15_000, maxBuffer: 64 * 1024 });
+    } catch { return false; }
+    const db = new DatabaseSync(path.join(scratch, 'switchboard.db'), { readOnly: true });
+    try {
+      const result = db.prepare('PRAGMA integrity_check').all();
+      return result.length === 1 && result[0]?.integrity_check === 'ok';
     } finally { db.close(); }
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 }
@@ -262,17 +282,9 @@ export class Controller {
     const info = entry(file);
     if (!info) return false;
     if (!info.isFile()) return true;
-    const native = readJson<Selection & {
-      started: boolean; conflicts?: unknown[]; sweepVersion?: number;
-      snapshot?: { inode: string; digest: string };
-    }>(file);
+    const native = readJson<NativeFirstInstall & { conflicts?: unknown[]; sweepVersion?: number }>(file);
     if (!native || native.started !== true || native.conflicts?.length || native.sweepVersion !== undefined) return true;
-    const firstInstall = typeof native.release === 'string' && path.isAbsolute(native.release) &&
-      Object.keys(native).every(key => ['release', 'started', 'backup', 'snapshot'].includes(key)) &&
-      (native.backup === undefined && native.snapshot === undefined ||
-        typeof native.backup === 'string' && native.backup === path.join(state, 'backups', path.basename(native.backup)) &&
-        /^native-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(path.basename(native.backup)) &&
-        /^\d+$/.test(native.snapshot?.inode ?? '') && /^[a-f0-9]{64}$/.test(native.snapshot?.digest ?? ''));
+    const firstInstall = completedFirstInstall(state, native);
     if (!firstInstall) return forSweep || native.release !== selected || (!!native.previous && !confirmed);
 
     const currentFile = path.join(state, 'current.json');
@@ -288,10 +300,12 @@ export class Controller {
         confirmed.backup !== path.join(state, 'backups', confirmed.jobId)) return true;
     try { readRecoveryPaths(state, confirmed, native.release); }
     catch { return true; }
-    // Only the acknowledgement supersedes the first-install intent. The
-    // sweep separately protects every unresolved history reference.
-    fs.unlinkSync(file);
-    syncDirectory(state);
+    // A verified replacement may supersede this marker at the sweep boundary.
+    // Planning a new update must leave the native recovery references intact.
+    if (forSweep) {
+      fs.unlinkSync(file);
+      syncDirectory(state);
+    }
     return false;
   }
   private finishRuntimeUpdate() {
@@ -317,9 +331,6 @@ export class Controller {
     const state = this.s.stateDir;
     const sweep = this.runtimeSweep();
     if (!sweep?.listChildren || state === path.parse(state).root || !entry(state)?.isDirectory()) return;
-    // Settings owns its transaction until it has finished cleanup or recovery.
-    if (this.pendingDesktopSelection(true)) return;
-
     const successFile = path.join(state, 'last-success.json');
     const currentFile = path.join(state, 'current.json');
     if (![successFile, currentFile].every(file => entry(file)?.isFile())) return;
@@ -337,6 +348,8 @@ export class Controller {
     }
 
     if (!this.validPredecessor(j, success.previous)) return;
+    // A native first-install marker may only be retired once the new pair is verified.
+    if (this.pendingDesktopSelection(true)) return;
 
     const protectedPaths = [
       this.s.initialRelease, current.release, current.previous, current.backup, success.previous, success.backup,
@@ -370,6 +383,7 @@ export class Controller {
     atomic(file, intent);
     const { unfinished } = removeSweep(sweep, state, plan);
     atomic(file, { ...intent, pending: [...unfinished, ...deferredWork] });
+    if (!unfinished.length && !deferred.size) fs.rmSync(path.join(state, retentionDeferral), { force: true });
   }
   private validPredecessor(j: Journal, previous: string) {
     const base = path.join(previous, 'build-info.json');
@@ -392,34 +406,59 @@ export class Controller {
   // controller lease and before polling can modify updater state.
   async reconcileRuntimeStartup(selected: string, status: () => Promise<StartupStatus>) {
     if (!this.desktopRuntime()) return;
-    if (this.needsLegacyReconciliation()) {
-      try {
-        const deferred = await this.reconcileLegacySuccess(selected, status);
-        if (deferred) {
-          console.error(`Legacy desktop runtime cleanup deferred: ${deferred}.`);
-          return;
-        }
-      } catch {
-        console.error('Legacy desktop runtime cleanup deferred: evidence could not be verified or recorded.');
-        return;
+    if (this.missingCaptureReceipt()) {
+      let reason = noCaptureReceipt;
+      if (this.journal!.successReported !== true) {
+        try { reason = await this.reconcileLegacySuccess(selected, status); }
+        catch { reason = 'Legacy rollback evidence could not be verified or recorded. Recovery assets were kept.'; }
       }
+      try {
+        const file = path.join(this.s.stateDir, retentionDeferral);
+        const id = this.journal!.job?.id;
+        const record = { version: 1, jobId: /^[a-zA-Z0-9_-]{1,100}$/.test(id ?? '') ? id : null, reason };
+        const info = entry(file);
+        if (!info || info.isFile() && fs.readFileSync(file, 'utf8') !== JSON.stringify(record, null, 2)) atomic(file, record);
+      } catch {
+        console.error('Desktop runtime cleanup deferral could not be recorded. Recovery assets were kept.');
+      }
+      return;
     }
     this.pruneRuntimeArtifacts();
   }
-  private needsLegacyReconciliation() {
+  private missingCaptureReceipt() {
     const j = this.journal;
-    return j?.phase === 'succeeded' && j.backupIdentity === undefined && j.backupDigest === undefined;
+    return j?.phase === 'succeeded' && (!j.backupIdentity || !j.backupDigest);
+  }
+  private validLegacyRuntime(release: string, revision: string, expected?: Target) {
+    if (!['bin', 'server', 'updater'].every(name => entry(path.join(release, name))?.isDirectory())) return false;
+    const files = ['package.json', 'build-info.json', 'runtime.json', 'server/main.ts', 'updater/desktop.ts']
+      .map(name => path.join(release, name)).concat(runtimeNode(release));
+    if (!files.every(file => { const info = entry(file); return info?.isFile() && info.size > 0; })) return false;
+    const pkg = readJson<{ version: string; managedUpgradeProtocol: number }>(path.join(release, 'package.json'));
+    const build = readJson<{ version: string; revision: string }>(path.join(release, 'build-info.json'));
+    const manifest = readJson<RuntimeManifest>(path.join(release, 'runtime.json'));
+    if (!pkg || typeof pkg.version !== 'string' || pkg.managedUpgradeProtocol !== 1 ||
+        build?.version !== pkg.version || build.revision !== revision || !manifest ||
+        (expected && (expected.version !== pkg.version || !isDeepStrictEqual(expected.runtime, manifest)))) return false;
+    validateManifest(manifest, { version: pkg.version, revision });
+    fs.accessSync(runtimeNode(release), fs.constants.X_OK);
+    return true;
   }
   private async reconcileLegacySuccess(selected: string, status: () => Promise<StartupStatus>) {
     const j = this.journal!;
     const state = this.s.stateDir;
-    if (this.pendingSettingsRetention() || entry(path.join(state, 'runtime-retention.json'))) {
-      return 'a native retention record still owns recovery state';
+    const nativeFile = path.join(state, 'runtime-retention.json');
+    const nativeInfo = entry(nativeFile);
+    const native = nativeInfo?.isFile() ? readJson<NativeFirstInstall>(nativeFile) : undefined;
+    if (this.pendingSettingsRetention() || nativeInfo &&
+        (!completedFirstInstall(state, native) || native?.release !== j.previous)) {
+      return 'A pending or conflicting native transaction owns recovery state.';
     }
+    if (j.backupIdentity !== undefined || j.backupDigest !== undefined) return noCaptureReceipt;
     if (j.opened !== true || j.failure || !/^[a-f0-9]{32}$/.test(j.job?.id ?? '') ||
         !Number.isFinite(j.job.createdAt) || !Number.isFinite(j.startedAt) ||
         j.job.createdAt > j.startedAt || j.target !== selected || j.previous === selected ||
-        j.backup !== path.join(state, 'backups', j.job.id)) return 'the journal does not identify a completed cutover';
+        j.backup !== path.join(state, 'backups', j.job.id)) return 'The journal does not identify a completed cutover.';
     assertTarget(j.job.target);
 
     const journalFile = path.join(state, 'journal.json');
@@ -428,7 +467,7 @@ export class Controller {
     const historyDir = path.join(state, 'history');
     const historyFile = path.join(historyDir, j.job.id + '.json');
     if (!entry(historyDir)?.isDirectory() || ![journalFile, currentFile, successFile, historyFile].every(file => entry(file)?.isFile())) {
-      return 'a regular selection, success or history record is missing';
+      return 'A regular selection, success or history record is missing.';
     }
     const current = readJson<Selection>(currentFile);
     const success = readJson<Selection & { completedAt: number }>(successFile);
@@ -436,41 +475,43 @@ export class Controller {
         current?.release !== selected || current.previous !== undefined || current.backup !== undefined ||
         success?.jobId !== j.job.id || success.release !== selected || success.previous !== j.previous ||
         success.backup !== j.backup || !Number.isFinite(success.completedAt) || success.completedAt < j.startedAt) {
-      return 'the selection and rollback records disagree';
+      return 'The selection and rollback records disagree.';
     }
     if (![state, path.join(state, 'backups'), selected, j.previous, j.backup].every(p =>
       typeof p === 'string' && path.isAbsolute(p) && entry(p)?.isDirectory())) {
-      return 'the active release or rollback pair is missing or unsafe';
+      return 'The active release or rollback pair is missing or unsafe.';
     }
-    const previousPath = fs.realpathSync.native(j.previous);
-    if (previousPath === fs.realpathSync.native(selected) ||
-        !['bin', 'server', 'updater'].every(name => entry(path.join(j.previous, name))?.isDirectory()) ||
-        !this.validPredecessor(j, j.previous)) {
-      return 'the predecessor does not match the recorded base revision';
+    const target = j.job.target;
+    if (fs.realpathSync.native(j.previous) === fs.realpathSync.native(selected) ||
+        !target.baseRevision || !this.validLegacyRuntime(j.previous, target.baseRevision)) {
+      return 'The predecessor does not match the recorded base revision.';
     }
-
+    if (!this.validLegacyRuntime(selected, target.revision, target)) {
+      return 'The selected release does not match the recorded target manifest.';
+    }
     const running = await status();
     if (!running.ready || running.lifecycle !== 'open' || running.build?.mode !== 'runtime' ||
-        running.build.revision !== j.job.target.revision || running.job?.state !== 'succeeded' ||
-        !sameUpdate(running.job, j.job)) return 'the running server has not confirmed the legacy job';
+        running.build.custom !== false || running.build.version !== target.version ||
+        running.build.revision !== target.revision || running.job?.state !== 'succeeded' ||
+        !sameUpdate(running.job, j.job)) return 'The running server has not confirmed the legacy job and target build.';
 
-    const identity = directoryIdentity(j.backup);
-    const digest = snapshotDigest(j.backup, false);
-    if (!identity || !legacySnapshotMatches(this.s, j.backup, j.job) ||
-        directoryIdentity(j.backup) !== identity || snapshotDigest(j.backup, false) !== digest) {
-      return 'the retained snapshot could not be tied to the legacy job';
-    }
-    const upgraded = { ...j, successReported: true, backupIdentity: identity, backupDigest: digest };
+    const acknowledged = { ...j, successReported: true };
     const history = readJson<Journal>(historyFile);
-    if (!isDeepStrictEqual(history, j) && !isDeepStrictEqual(history, upgraded)) {
-      return 'the terminal history does not match the journal';
+    if (!isDeepStrictEqual(history, j) && !isDeepStrictEqual(history, acknowledged)) {
+      return 'The terminal history does not match the journal.';
     }
     readRecoveryPaths(state);
-    // Write history first so an interrupted publication can be verified again.
-    // The existing last-success record already names this exact rollback pair.
-    atomic(historyFile, upgraded);
-    atomic(journalFile, upgraded);
-    this.journal = upgraded;
+    if (!await legacySnapshotReadable(this.s, j.backup, j)) {
+      return 'The retained snapshot could not be tied to the legacy job or read by the predecessor.';
+    }
+    // Acknowledgement establishes the selection and allows the existing
+    // native handoff chain to continue. Shipped legacy records have no
+    // capture inventory, so startup cannot attest to missing snapshot files.
+    // Leave the native marker and every recovery asset in place.
+    atomic(historyFile, acknowledged);
+    atomic(journalFile, acknowledged);
+    this.journal = acknowledged;
+    return noCaptureReceipt;
   }
   async tick() {
     const poll = await this.api('poll', {});
@@ -480,7 +521,7 @@ export class Controller {
     const terminal = ['succeeded', 'rolled-back', 'failed', 'cancelled', 'recovery-required'];
     if (this.journal?.job.id === job.id && terminal.includes(this.journal.phase)) {
       // Do not turn a legacy claim into the server evidence needed to verify it.
-      if (this.desktopRuntime() && this.needsLegacyReconciliation()) return;
+      if (this.desktopRuntime() && this.missingCaptureReceipt()) return;
       if (job.state !== this.journal.phase) await this.report(this.journal.phase);
       if (this.journal.phase === 'succeeded' && !this.journal.successReported) this.finishRuntimeUpdate();
       return;

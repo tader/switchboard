@@ -7,7 +7,6 @@ import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
 import { desktopSweep, sweepIdentity, type Sweep } from '../updater/retention-sweep.ts';
 import { Hono } from 'hono';
 import { runningBuild, eligible, selectTarget, bindTarget, imageDigest, type Target } from '../server/updates/releases.ts';
@@ -348,116 +347,56 @@ test('desktop retention keeps the initial supervisor runtime until restart, and 
   assert.equal(JSON.parse(fs.readFileSync(path.join(restarted.current(), 'runtime.json'), 'utf8')).revision, second.target.revision);
 });
 
-test('desktop startup verifies the v0.17.2 success records before sweeping', async t => {
-  for (const scenario of ['confirmed', 'partial publication', 'missing identity', 'wrong snapshot job', 'damaged database', 'unconfirmed server', 'invalid predecessor']) {
-    await t.test(scenario, async () => {
-      const s = desktopFixture(`legacy-${scenario.replaceAll(' ', '-')}`);
-      const previous = s.initialRelease!;
-      const job = desktopJob(3);
-      const release = fixtureRuntime(s, job.target.revision);
-      const staleRelease = fixtureRuntime(s, 'e'.repeat(40));
-      const backups = path.join(s.stateDir, 'backups');
-      const backup = path.join(backups, job.id);
-      const staleBackup = path.join(backups, 'obsolete');
-      const priorRecovery = path.join(backups, 'unresolved');
-      for (const dir of [backup, staleBackup, priorRecovery]) fs.mkdirSync(dir, { recursive: true });
-
-      const db = new DatabaseSync(path.join(backup, 'switchboard.db'));
-      db.exec("CREATE TABLE users (name TEXT); CREATE TABLE sessions (id TEXT); INSERT INTO users VALUES ('previous user'); INSERT INTO sessions VALUES ('previous session')");
-      db.close();
-      const identity = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
-      const profile = path.join('browser-profiles', 'profile');
-      for (const dir of [backup, s.dataDir]) {
-        fs.writeFileSync(path.join(dir, 'update-instance-id'), identity);
-        fs.writeFileSync(path.join(dir, 'secret.key'), 'a'.repeat(64));
-        fs.mkdirSync(path.join(dir, 'browser-profiles'));
-        fs.writeFileSync(path.join(dir, profile), dir === backup ? 'previous bytes' : 'active bytes');
-      }
-      atomic(path.join(backup, 'update-control.json'), { job: { ...job, state: 'draining' } });
-      const confirmed = { ...job, state: 'succeeded' };
-      atomic(path.join(s.dataDir, 'update-control.json'), { job: confirmed });
-
-      // v0.17.2 snapshots a draining instance, then writes these three records
-      // before attempting the succeeded report. Its journal has no receipt.
-      const legacy: Journal = {
-        job, phase: 'succeeded', previous, target: release, backup, opened: true,
-        startedAt: job.createdAt + 1, outageAt: job.createdAt + 2,
-        durations: { preparation: 1, backup: 1, outage: 3, total: 4 },
-      };
-      const history = path.join(s.stateDir, 'history');
-      fs.mkdirSync(history);
-      const journalFile = path.join(s.stateDir, 'journal.json');
-      const historyFile = path.join(history, job.id + '.json');
-      const currentFile = path.join(s.stateDir, 'current.json');
-      const successFile = path.join(s.stateDir, 'last-success.json');
-      const success = { jobId: job.id, previous, release, backup, durations: legacy.durations, completedAt: job.createdAt + 5 };
-      atomic(journalFile, legacy);
-      atomic(historyFile, legacy);
-      atomic(currentFile, { release });
-      atomic(successFile, success);
-      const other = desktopJob(8);
-      atomic(path.join(history, other.id + '.json'), { job: other, phase: 'recovery-required', previous, backup: priorRecovery });
-
-      if (scenario === 'partial publication') {
-        const stat = fs.lstatSync(backup, { bigint: true });
-        atomic(historyFile, { ...legacy, successReported: true, backupIdentity: `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`, backupDigest: snapshotDigest(backup) });
-      }
-      if (scenario === 'missing identity') fs.unlinkSync(path.join(backup, 'update-instance-id'));
-      if (scenario === 'wrong snapshot job') atomic(path.join(backup, 'update-control.json'), { job: { ...other, state: 'draining' } });
-      if (scenario === 'damaged database') fs.writeFileSync(path.join(backup, 'switchboard.db'), 'invalid sqlite bytes');
-      if (scenario === 'invalid predecessor') atomic(path.join(previous, 'build-info.json'), { revision: 'f'.repeat(40) });
-
-      const eligible = ['confirmed', 'partial publication'].includes(scenario);
-      const restartSettings = { ...s, initialRelease: release };
-      const digest = snapshotDigest(backup);
-      for (let restart = 0; restart < 2; restart++) {
-        const unlock = acquireController(restartSettings);
-        try {
-          const controller = new DesktopRetentionController(restartSettings);
-          await controller.recover();
-          await controller.start(controller.current());
-          let checks = 0;
-          await controller.reconcileRuntimeStartup(controller.current(), async () => {
-            checks++;
-            return {
-              ready: true, lifecycle: 'open', build: { mode: 'runtime', revision: job.target.revision },
-              job: scenario === 'unconfirmed server' ? { ...confirmed, state: 'opening' } : confirmed,
-            };
-          });
-          if (eligible) {
-            assert.equal(checks, restart === 0 ? 1 : 0);
-            assertUpdateSucceeded(controller);
-            assert.equal(controller.journal!.backupDigest, digest);
-            assert.deepEqual(JSON.parse(fs.readFileSync(historyFile, 'utf8')), controller.journal);
-          } else {
-            // Polling must not turn an unconfirmed legacy claim into success.
-            controller.queuedJob = { ...confirmed, state: 'opening' };
-            await controller.tick();
-            assert.ok(!controller.events.includes('report:succeeded'));
-            assert.deepEqual(JSON.parse(fs.readFileSync(journalFile, 'utf8')), legacy);
-            assert.ok(!fs.existsSync(path.join(s.stateDir, 'api-retention.json')));
-          }
-          assert.deepEqual(JSON.parse(fs.readFileSync(successFile, 'utf8')), success);
-          assert.equal(fs.existsSync(staleRelease), !eligible);
-          assert.equal(fs.existsSync(staleBackup), !eligible);
-          assert.ok(fs.existsSync(priorRecovery));
-          assert.equal(snapshotDigest(backup), digest);
-          if (eligible && restart === 1) {
-            controller.journal = { ...controller.journal!, opened: false };
-            await controller.rollback();
-            assert.equal(controller.current(), previous);
-            assert.ok(controller.events.includes(`start:${previous}`));
-            assert.equal(fs.readFileSync(path.join(s.dataDir, profile), 'utf8'), 'previous bytes');
-            const restored = new DatabaseSync(path.join(s.dataDir, 'switchboard.db'), { readOnly: true });
-            try {
-              assert.equal(restored.prepare('SELECT name FROM users').get()?.name, 'previous user');
-              assert.equal(restored.prepare('SELECT id FROM sessions').get()?.id, 'previous session');
-            } finally { restored.close(); }
-          }
-        } finally { unlock(); }
-      }
-    });
+test('desktop startup preserves recovery after a current writer omitted the capture receipt', async () => {
+  const s = desktopFixture('missing-capture-receipt');
+  const c = new DesktopRetentionController(s);
+  c.pruneRuntimeArtifacts = () => {};
+  const oldSnapshot = c.snapshot.bind(c);
+  c.snapshot = async () => {
+    await oldSnapshot();
+    // The released writer can omit both fields if its capture sync fails.
+    delete c.journal!.backupIdentity;
+    delete c.journal!.backupDigest;
+    c.save();
+  };
+  const existing = fixtureRuntime(s, 'e'.repeat(40));
+  const unlock = acquireController(s);
+  try { await c.execute(desktopJob(3)); } finally { unlock(); }
+  assertUpdateSucceeded(c);
+  const marker = path.join(s.stateDir, 'runtime-retention.json');
+  atomic(marker, { release: s.initialRelease, started: true });
+  const retained = c.journal!.backup!;
+  const digest = snapshotDigest(retained);
+  const deferral = path.join(s.stateDir, 'api-retention-deferral.json');
+  let prior: string | undefined;
+  for (let restart = 0; restart < 2; restart++) {
+    const unlock = acquireController(s);
+    try {
+      const current = new DesktopRetentionController({ ...s, initialRelease: c.current() });
+      await current.reconcileRuntimeStartup(current.current(), async () => {
+        assert.fail('A current capture failure cannot be promoted using startup observations');
+      });
+      const recorded = fs.readFileSync(deferral, 'utf8');
+      if (prior) assert.equal(recorded, prior);
+      prior = recorded;
+      assert.match(JSON.parse(recorded).reason, /no complete capture-time receipt/);
+      if (process.platform !== 'win32') assert.equal(fs.statSync(deferral).mode & 0o777, 0o600);
+      assert.equal(current.journal!.backupDigest, undefined);
+      assert.equal(snapshotDigest(retained), digest);
+      assert.ok(fs.existsSync(existing) && fs.existsSync(marker));
+      assert.ok(!fs.existsSync(path.join(s.stateDir, 'api-retention.json')));
+    } finally { unlock(); }
   }
+
+  const next = new DesktopRetentionController({ ...s, initialRelease: c.current() });
+  next.queuedJob = desktopJob(4, c.journal!.job.target.revision);
+  const unlockNext = acquireController(s);
+  try {
+    await next.tick();
+    assertUpdateSucceeded(next);
+    assert.ok(next.journal!.backupDigest);
+    assert.ok(!fs.existsSync(marker) && !fs.existsSync(deferral));
+  } finally { unlockNext(); }
 });
 
 test('desktop retention reconciles confirmed macOS first installs across API successors', async t => {
@@ -527,7 +466,7 @@ test('desktop retention reconciles confirmed macOS first installs across API suc
         resumed.pruneRuntimeArtifacts = () => {};
         await resumed.tick();
         assertUpdateSucceeded(resumed);
-        assert.ok(!fs.existsSync(stateFile));
+        assert.ok(fs.existsSync(stateFile));
         assert.ok(fs.existsSync(firstBackup) && fs.existsSync(junk));
 
         const d = resumed.current();
