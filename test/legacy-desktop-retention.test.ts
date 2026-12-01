@@ -10,6 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { Controller, acquireController, atomic, command, readJson, snapshotDigest, type Journal, type Settings } from '../updater/engine.ts';
 import type { Job } from '../server/updates/control.ts';
+import { sweepIdentity, type Sweep } from '../updater/retention-sweep.ts';
 import type { RuntimeManifest } from '../updater/runtime.ts';
 
 const fixtures = process.env.SWITCHBOARD_TEST_LEGACY_RUNTIME_FIXTURES;
@@ -48,7 +49,7 @@ function stageRelease(parent: string, tag: string) {
 
 class DesktopReplayController extends Controller {
   protected override desktopRuntime() { return true; }
-  async ownedStatus() {
+  async ownedRequest(action: 'status' | 'update') {
     const child = this.child!;
     return new Promise<any>((resolve, reject) => {
       const done = (message: any) => {
@@ -62,15 +63,20 @@ class DesktopReplayController extends Controller {
         reject(Error('Owned child did not answer the replay'));
       }, 5000);
       child.on('message', done);
-      child.send({ kind: 'local-manager', id: 1, action: 'status' });
+      child.send({ kind: 'local-manager', id: 1, action });
     });
   }
 }
 
-test('v0.17.2 desktop update replay preserves recovery across two starts and boots an isolated restore', {
-  skip: !fixtures || process.platform !== 'linux' || process.arch !== 'x64',
-  timeout: 60_000,
-}, async () => {
+const scenarios = ['isolated restore', 'successor already queued', 'successor queued after missing database'] as const;
+for (const scenario of scenarios) {
+  test(`v0.17.2 desktop replay: ${scenario}`, {
+    skip: !fixtures || process.platform !== 'linux' || process.arch !== 'x64',
+    timeout: 60_000,
+  }, () => replay(scenario));
+}
+
+async function replay(scenario: typeof scenarios[number]) {
   const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'legacy-desktop-replay-'));
   try {
     const releases = path.join(root, 'live-state', 'releases');
@@ -146,7 +152,7 @@ test('v0.17.2 desktop update replay preserves recovery across two starts and boo
         assert.equal(current.current(), candidate.release);
         await current.start(current.current(), false);
         await current.ready(candidate.manifest.revision);
-        await current.reconcileRuntimeStartup(current.current(), async () => changeStatus(await current.ownedStatus()));
+        await current.reconcileRuntimeStartup(current.current(), async () => changeStatus(await current.ownedRequest('status')));
         assert.equal(current.journal!.successReported, acknowledged ? true : undefined);
         assert.equal(current.journal!.backupDigest, undefined);
         assert.match(readJson<{ reason: string }>(deferralFile)!.reason, expectedReason);
@@ -158,6 +164,137 @@ test('v0.17.2 desktop update replay preserves recovery across two starts and boo
           assert.equal(fs.readFileSync(path.join(directory, 'recovery'), 'utf8'), 'keep older bytes');
         }
       } finally { try { await current.stop(); } finally { unlock(); } }
+    }
+
+    if (scenario !== 'isolated restore') {
+      const successorRevision = 'e'.repeat(40);
+      const successor = path.join(releases, successorRevision);
+      fs.cpSync(candidate.release, successor, { recursive: true, verbatimSymlinks: true });
+      const successorManifest = { ...candidate.manifest, revision: successorRevision, version: '0.18.1' };
+      atomic(path.join(successor, 'runtime.json'), successorManifest);
+      atomic(path.join(successor, 'build-info.json'), { revision: successorRevision, version: successorManifest.version });
+      const pkgPath = path.join(successor, 'package.json');
+      atomic(pkgPath, { ...readJson<object>(pkgPath), version: successorManifest.version });
+      const target = { ...job.target, version: successorManifest.version, revision: successorRevision,
+        baseRevision: candidate.manifest.revision, runtime: successorManifest };
+      const control = path.join(s.dataDir, 'update-control.json');
+      atomic(control, { ...readJson<object>(control), target, checkedAt: Date.now() });
+      const unresolved = path.join(s.stateDir, 'backups', 'unresolved');
+      fs.mkdirSync(unresolved);
+      fs.writeFileSync(path.join(unresolved, 'recovery'), 'unresolved recovery');
+      atomic(path.join(s.stateDir, 'history', 'unresolved.json'), {
+        job: { id: 'unresolved' }, phase: 'recovery-required', previous: previous.release, backup: unresolved,
+      });
+      if (scenario === 'successor queued after missing database') fs.unlinkSync(path.join(backup, 'switchboard.db'));
+      const priorDigest = snapshotDigest(backup);
+      const assertPreserved = () => {
+        assert.deepEqual(readJson(marker), { release: previous.release, started: true });
+        assert.equal(snapshotDigest(backup), priorDigest);
+        assert.equal(fs.readFileSync(path.join(staleBackup, 'recovery'), 'utf8'), 'keep older bytes');
+        assert.equal(fs.readFileSync(path.join(staleRelease, 'recovery'), 'utf8'), 'keep older bytes');
+        assert.equal(fs.readFileSync(path.join(unresolved, 'recovery'), 'utf8'), 'unresolved recovery');
+        assert.equal(readJson<Journal>(historyFile)!.successReported, undefined);
+      };
+      let captured = false;
+      class SuccessorController extends DesktopReplayController {
+        override async prepare() { assertPreserved(); return successor; }
+        override async snapshot() {
+          await super.snapshot();
+          assertPreserved();
+          assert.equal(this.journal!.backupDigest, snapshotDigest(this.journal!.backup!));
+          captured = true;
+        }
+        override async api(endpoint: string, body?: unknown) {
+          if (endpoint === 'open') assertPreserved();
+          return super.api(endpoint, body);
+        }
+        protected override runtimeSweep(): Sweep {
+          return {
+            listChildren(state, folder, identity) {
+              const dir = path.join(state, folder);
+              if (sweepIdentity(dir) !== identity) return null;
+              return { caseSensitive: true, entries: fs.readdirSync(dir).map(name => ({
+                name, identity: sweepIdentity(path.join(dir, name))!,
+              })) };
+            },
+            removeChild(state, folder, name, rootIdentity, identity) {
+              const dir = path.join(state, folder);
+              const file = path.join(dir, name);
+              if (sweepIdentity(dir) !== rootIdentity || sweepIdentity(file) !== identity) return 1;
+              fs.rmSync(file, { recursive: true });
+              return 0;
+            },
+          };
+        }
+      }
+
+      const unlock = acquireController(currentSettings);
+      const current = new SuccessorController(currentSettings);
+      try {
+        await current.recover();
+        await current.start(candidate.release, false);
+        await current.ready(candidate.manifest.revision);
+        if (scenario === 'successor already queued') {
+          await current.ownedRequest('update');
+          assert.equal((await current.ownedRequest('status')).job.state, 'queued');
+        }
+        await current.reconcileRuntimeStartup(candidate.release, () => current.ownedRequest('status'));
+        assert.match(readJson<{ reason: string }>(deferralFile)!.reason, scenario === 'successor already queued'
+          ? /has not confirmed/ : /could not be verified/);
+        assertPreserved();
+        if (scenario === 'successor queued after missing database') await current.ownedRequest('update');
+        const queued = (await current.ownedRequest('status')).job as Job;
+        assert.equal(queued.state, 'queued');
+
+        const pending = path.join(s.stateDir, 'runtime-install.json');
+        atomic(pending, { release: successor, started: false });
+        await current.tick();
+        fs.unlinkSync(pending);
+        atomic(marker, { release: previous.release, started: true, conflicts: ['fixture'] });
+        await current.tick();
+        assert.equal((await current.ownedRequest('status')).job.state, 'queued');
+        assert.equal(captured, false);
+        atomic(marker, { release: previous.release, started: true });
+        assertPreserved();
+
+        await current.tick();
+        assert.ok(captured);
+        assert.equal(current.journal?.phase, 'succeeded');
+        assert.equal(current.journal?.successReported, true);
+        assert.equal(current.current(), successor);
+        const replacement = current.journal!.backup!;
+        assert.equal(current.journal!.previous, candidate.release);
+        assert.equal(current.journal!.backupDigest, snapshotDigest(replacement));
+        const identity = fs.lstatSync(replacement, { bigint: true });
+        assert.equal(current.journal!.backupIdentity, `${identity.dev}:${identity.ino}:${identity.birthtimeNs}`);
+        const success = readJson<{ release: string; previous: string; backup: string }>(path.join(s.stateDir, 'last-success.json'));
+        assert.equal(success?.release, successor);
+        assert.equal(success.previous, candidate.release);
+        assert.equal(success.backup, replacement);
+        assert.deepEqual(fs.readFileSync(path.join(replacement, profile)), profileBytes);
+        assert.equal((await current.ownedRequest('status')).build.revision, successorRevision);
+        assert.ok(!fs.existsSync(marker) && !fs.existsSync(deferralFile));
+        assert.ok(!fs.existsSync(backup) && !fs.existsSync(staleBackup) && !fs.existsSync(staleRelease));
+        assert.equal(fs.readFileSync(path.join(unresolved, 'recovery'), 'utf8'), 'unresolved recovery');
+        assert.equal(readJson<Journal>(historyFile)!.successReported, undefined);
+
+        const restore = await settings(root, candidate.release, 'replacement-restore');
+        fs.cpSync(replacement, restore.dataDir, { recursive: true, verbatimSymlinks: true });
+        const restored = new DesktopReplayController(restore);
+        const unlockRestore = acquireController(restore);
+        try {
+          await restored.start(candidate.release, false);
+          await restored.ready(candidate.manifest.revision);
+          const headers = { cookie: `switchboard_session=${session}` };
+          const me = await fetch(restore.appUrl + '/api/me', { headers });
+          assert.equal(me.status, 200);
+          const policy = await fetch(restore.appUrl + '/api/admin/activity-retention', { headers });
+          assert.equal(policy.status, 200);
+          assert.equal((await policy.json() as any).hours, 24);
+          assert.deepEqual(fs.readFileSync(path.join(restore.dataDir, profile)), profileBytes);
+        } finally { try { await restored.stop(); } finally { unlockRestore(); } }
+      } finally { try { await current.stop(); } finally { unlock(); } }
+      return;
     }
 
     await restart(/no complete capture-time receipt/);
@@ -207,4 +344,4 @@ test('v0.17.2 desktop update replay preserves recovery across two starts and boo
     await restart(/no complete capture-time receipt/);
     assert.ok(!fs.existsSync(path.join(backup, profile)));
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
+}
