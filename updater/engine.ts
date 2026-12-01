@@ -4,7 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import net from 'node:net';
 import { spawn, execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import { DatabaseSync, backup } from 'node:sqlite';
 import { prepareRuntime, runtimeNode, runtimeSupportsPreviews, validateManifest, type RuntimeManifest } from './runtime.ts';
 import { createHash } from 'node:crypto';
@@ -22,6 +22,7 @@ export interface Settings {
 }
 export interface Journal {
   job: Job; phase: string; previous: string; target?: string; backup?: string; opened?: boolean; successReported?: boolean; backupDigest?: string; backupIdentity?: string;
+  firstInstallSelectionVerified?: NativeFirstInstall;
   failure?: { phase: string; reason: string };
   durations: Record<string, number>; startedAt: number; outageAt?: number;
 }
@@ -86,7 +87,7 @@ function entry(file: string) { return fs.lstatSync(file, { throwIfNoEntry: false
 
 type Selection = { release: string; previous?: string; backup?: string; jobId?: string };
 
-export function readRecoveryPaths(state: string, expected?: Selection, firstInstall?: string) {
+export function readRecoveryPaths(state: string, expected?: Selection, firstInstall?: NativeFirstInstall, requireReportedHead = false) {
   const history = path.join(state, 'history');
   const directory = entry(history);
   if (!directory && !expected) return [];
@@ -99,8 +100,9 @@ export function readRecoveryPaths(state: string, expected?: Selection, firstInst
     const file = path.join(history, name);
     const record = entry(file)?.isFile() ? readJson<Journal>(file) : undefined;
     if (!record || typeof record.phase !== 'string' || name !== record.job?.id + '.json') throw Error('Invalid updater history record');
+    const verifiedSelection = firstInstall !== undefined && verifiedFirstInstallSelection(state, record, firstInstall);
     if (record.job.id === expected?.jobId) {
-      acknowledged = record.phase === 'succeeded' && record.successReported === true &&
+      acknowledged = record.phase === 'succeeded' && (record.successReported === true || !requireReportedHead && verifiedSelection) &&
         record.previous === expected.previous && record.target === expected.release && record.backup === expected.backup;
     }
     if (firstInstall !== undefined && record.phase === 'succeeded') {
@@ -119,16 +121,17 @@ export function readRecoveryPaths(state: string, expected?: Selection, firstInst
   if (!acknowledged) throw Error('Missing acknowledged updater history');
   if (firstInstall !== undefined) {
     // Walk backward from the confirmed selection through consecutive successful
-    // jobs. A missing or unacknowledged transition cannot be skipped.
+    // jobs. The direct transition from the native install may instead have
+    // independent live-selection evidence recorded by successor preflight.
     successful.sort((a, b) => b.startedAt - a.startedAt);
     let release = expected?.release;
     for (const [index, record] of successful.entries()) {
       if ((index === 0 && record.job.id !== expected?.jobId) ||
           successful[index + 1]?.startedAt === record.startedAt ||
-          record.successReported !== true || record.target !== release ||
+          (record.successReported !== true && !verifiedFirstInstallSelection(state, record, firstInstall)) || record.target !== release ||
           typeof record.previous !== 'string' || !path.isAbsolute(record.previous) ||
           record.backup !== path.join(state, 'backups', record.job.id)) break;
-      if (record.previous === firstInstall) return protectedPaths;
+      if (record.previous === firstInstall.release) return protectedPaths;
       release = record.previous;
     }
     throw Error('Incomplete acknowledged first-install history');
@@ -166,6 +169,79 @@ export function snapshotDigest(root: string) {
 function directoryIdentity(file: string) {
   const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
   if (stat?.isDirectory() && stat.ino !== 0n) return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+}
+
+type StartupStatus = { ready: boolean; lifecycle: string; build?: { mode: string; revision: string; version: string; custom: boolean }; job?: Job };
+type NativeFirstInstall = Selection & { started: true; snapshot?: { inode: string; digest: string } };
+
+function completedFirstInstall(state: string, native: NativeFirstInstall | undefined) {
+  return !!native && native.started === true && typeof native.release === 'string' && path.isAbsolute(native.release) &&
+    Object.keys(native).every(key => ['release', 'started', 'backup', 'snapshot'].includes(key)) &&
+    (native.backup === undefined && native.snapshot === undefined ||
+      typeof native.backup === 'string' && native.backup === path.join(state, 'backups', path.basename(native.backup)) &&
+      /^native-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(path.basename(native.backup)) &&
+      /^\d+$/.test(native.snapshot?.inode ?? '') && /^[a-f0-9]{64}$/.test(native.snapshot?.digest ?? ''));
+}
+
+function legacyCutover(state: string, j: Journal, selected: string) {
+  return j.phase === 'succeeded' && j.opened === true && !j.failure && j.backupIdentity === undefined &&
+    j.backupDigest === undefined && /^[a-f0-9]{32}$/.test(j.job?.id ?? '') &&
+    Number.isFinite(j.job.createdAt) && Number.isFinite(j.startedAt) && j.job.createdAt <= j.startedAt &&
+    j.target === selected && j.previous !== selected && j.backup === path.join(state, 'backups', j.job.id);
+}
+
+function verifiedFirstInstallSelection(state: string, record: Journal, native: NativeFirstInstall) {
+  return typeof record.target === 'string' && legacyCutover(state, record, record.target) && record.previous === native.release && isDeepStrictEqual(record.firstInstallSelectionVerified, native);
+}
+
+const retentionDeferral = 'api-retention-deferral.json';
+const noCaptureReceipt = 'The snapshot has no complete capture-time receipt. Recovery assets were kept.';
+
+function sameUpdate(a: Job | undefined, b: Job) {
+  return a?.id === b.id && a.createdAt === b.createdAt && isDeepStrictEqual(a.target, b.target);
+}
+
+async function legacySnapshotReadable(s: Settings, directory: string, j: Journal) {
+  const snapshotFile = (name: string) => {
+    const file = path.join(directory, name);
+    if (!entry(file)?.isFile()) throw Error('Missing regular snapshot file');
+    return file;
+  };
+  const saved = readJson<{ job?: Job }>(snapshotFile('update-control.json'))?.job;
+  if (!saved || !sameUpdate(saved, j.job) || !['draining', 'snapshot'].includes(saved.state) || saved.cancel) return false;
+
+  const identity = fs.readFileSync(snapshotFile('update-instance-id'), 'utf8');
+  if (!/^[a-f0-9-]{36}$/i.test(identity) ||
+      fs.readFileSync(path.join(s.dataDir, 'update-instance-id'), 'utf8') !== identity) return false;
+  const usesFileKey = !['SWITCHBOARD_SECRET_KEY', 'HUB_SECRET_KEY'].some(key => (s.env?.[key] ?? process.env[key]));
+  if (usesFileKey) {
+    const key = fs.readFileSync(snapshotFile('secret.key'), 'utf8').trim();
+    if (!/^[a-f0-9]{64}$/i.test(key) ||
+        fs.readFileSync(path.join(s.dataDir, 'secret.key'), 'utf8').trim() !== key) return false;
+  }
+
+  // Check a private copy so SQLite can replay the legacy WAL without writing
+  // sidecars into the retained snapshot.
+  const scratch = fs.mkdtempSync(path.join(s.stateDir, '.legacy-snapshot-check-'));
+  try {
+    for (const name of ['switchboard.db', 'switchboard.db-wal', 'switchboard.db-journal']) {
+      if (name !== 'switchboard.db' && !entry(path.join(directory, name))) continue;
+      fs.copyFileSync(snapshotFile(name), path.join(scratch, name));
+    }
+    const env = { ...process.env, SWITCHBOARD_DATA_DIR: scratch };
+    // Use the predecessor's own schema checks and migrations. SQLite page
+    // integrity alone accepts databases that application startup cannot read.
+    try {
+      await exec(runtimeNode(j.previous), ['--input-type=module', '-e',
+        "const m = await import('./server/db.ts'); m.initDb(); m.db.close();"],
+      { cwd: j.previous, env, timeout: 15_000, maxBuffer: 64 * 1024 });
+    } catch { return false; }
+    const db = new DatabaseSync(path.join(scratch, 'switchboard.db'), { readOnly: true });
+    try {
+      const result = db.prepare('PRAGMA integrity_check').all();
+      return result.length === 1 && result[0]?.integrity_check === 'ok';
+    } finally { db.close(); }
+  } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 }
 
 export class Controller {
@@ -206,31 +282,23 @@ export class Controller {
   private pendingSettingsRetention() {
     return ['runtime-install.json', 'windows-retention.json'].some(name => entry(path.join(this.s.stateDir, name)));
   }
-  private pendingDesktopSelection(forSweep = false) {
+  private pendingDesktopSelection(forSweep = false, verifyLegacy?: (legacy: Journal, native: NativeFirstInstall) => void) {
     if (!this.desktopRuntime()) return false;
     const state = this.s.stateDir;
     if (this.pendingSettingsRetention()) return true;
     const successFile = path.join(state, 'last-success.json');
     const successInfo = entry(successFile);
     if (successInfo && !successInfo.isFile()) return true;
-    const confirmed = readJson<Selection>(successFile);
+    const confirmed = readJson<Selection & { completedAt?: number }>(successFile);
     const selected = this.current();
     if (confirmed && confirmed.release !== selected) return true;
     const file = path.join(state, 'runtime-retention.json');
     const info = entry(file);
     if (!info) return false;
     if (!info.isFile()) return true;
-    const native = readJson<Selection & {
-      started: boolean; conflicts?: unknown[]; sweepVersion?: number;
-      snapshot?: { inode: string; digest: string };
-    }>(file);
+    const native = readJson<NativeFirstInstall & { conflicts?: unknown[]; sweepVersion?: number }>(file);
     if (!native || native.started !== true || native.conflicts?.length || native.sweepVersion !== undefined) return true;
-    const firstInstall = typeof native.release === 'string' && path.isAbsolute(native.release) &&
-      Object.keys(native).every(key => ['release', 'started', 'backup', 'snapshot'].includes(key)) &&
-      (native.backup === undefined && native.snapshot === undefined ||
-        typeof native.backup === 'string' && native.backup === path.join(state, 'backups', path.basename(native.backup)) &&
-        /^native-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(path.basename(native.backup)) &&
-        /^\d+$/.test(native.snapshot?.inode ?? '') && /^[a-f0-9]{64}$/.test(native.snapshot?.digest ?? ''));
+    const firstInstall = completedFirstInstall(state, native);
     if (!firstInstall) return forSweep || native.release !== selected || (!!native.previous && !confirmed);
 
     const currentFile = path.join(state, 'current.json');
@@ -244,12 +312,26 @@ export class Controller {
     }
     if (!confirmed.jobId || !/^[a-zA-Z0-9_-]{1,100}$/.test(confirmed.jobId) ||
         confirmed.backup !== path.join(state, 'backups', confirmed.jobId)) return true;
-    try { readRecoveryPaths(state, confirmed, native.release); }
-    catch { return true; }
-    // Only the acknowledgement supersedes the first-install intent. The
-    // sweep separately protects every unresolved history reference.
-    fs.unlinkSync(file);
-    syncDirectory(state);
+    try { readRecoveryPaths(state, confirmed, native, verifyLegacy !== undefined); }
+    catch {
+      if (!verifyLegacy) return true;
+      const historyDir = path.join(state, 'history');
+      if (!entry(historyDir)?.isDirectory()) return true;
+      const file = path.join(historyDir, confirmed.jobId + '.json');
+      const legacy = entry(file)?.isFile() ? readJson<Journal>(file) : undefined;
+      if (!legacy || legacy.job?.id !== confirmed.jobId || !legacyCutover(state, legacy, selected) ||
+          typeof confirmed.completedAt !== 'number' || !Number.isFinite(confirmed.completedAt) || confirmed.completedAt < legacy.startedAt ||
+          legacy.previous !== native.release || legacy.previous !== confirmed.previous || legacy.backup !== confirmed.backup) return true;
+      // Malformed unresolved history still blocks a new handoff.
+      try { readRecoveryPaths(state); } catch { return true; }
+      verifyLegacy(legacy, native);
+    }
+    // A verified replacement may supersede this marker at the sweep boundary.
+    // Planning a new update must leave the native recovery references intact.
+    if (forSweep) {
+      fs.unlinkSync(file);
+      syncDirectory(state);
+    }
     return false;
   }
   private finishRuntimeUpdate() {
@@ -275,9 +357,6 @@ export class Controller {
     const state = this.s.stateDir;
     const sweep = this.runtimeSweep();
     if (!sweep?.listChildren || state === path.parse(state).root || !entry(state)?.isDirectory()) return;
-    // Settings owns its transaction until it has finished cleanup or recovery.
-    if (this.pendingDesktopSelection(true)) return;
-
     const successFile = path.join(state, 'last-success.json');
     const currentFile = path.join(state, 'current.json');
     if (![successFile, currentFile].every(file => entry(file)?.isFile())) return;
@@ -294,20 +373,9 @@ export class Controller {
           fs.realpathSync.native(selected) !== fs.realpathSync.native(confirmed!))) return;
     }
 
-    const base = path.join(success.previous, 'build-info.json');
-    const revision = j.job.target.baseRevision;
-    if (!revision || !entry(base)?.isFile() || !entry(runtimeNode(success.previous))?.isFile() ||
-        !entry(path.join(success.previous, 'server', 'main.ts'))?.isFile() ||
-        !entry(path.join(success.previous, 'updater', 'desktop.ts'))?.isFile() ||
-        readJson<{ revision: string }>(base)?.revision !== revision) return;
-    fs.accessSync(runtimeNode(success.previous), fs.constants.X_OK);
-    if (process.platform !== 'win32') {
-      const manifestFile = path.join(success.previous, 'runtime.json');
-      if (!entry(manifestFile)?.isFile()) return;
-      const manifest = readJson<RuntimeManifest>(manifestFile);
-      if (!manifest || typeof manifest.version !== 'string' || typeof manifest.sha256 !== 'string') return;
-      validateManifest(manifest, { version: manifest.version, revision });
-    }
+    if (!this.validPredecessor(j, success.previous)) return;
+    // A native first-install marker may only be retired once the new pair is verified.
+    if (this.pendingDesktopSelection(true)) return;
 
     const protectedPaths = [
       this.s.initialRelease, current.release, current.previous, current.backup, success.previous, success.backup,
@@ -341,6 +409,135 @@ export class Controller {
     atomic(file, intent);
     const { unfinished } = removeSweep(sweep, state, plan);
     atomic(file, { ...intent, pending: [...unfinished, ...deferredWork] });
+    if (!unfinished.length && !deferred.size) fs.rmSync(path.join(state, retentionDeferral), { force: true });
+  }
+  private validPredecessor(j: Journal, previous: string) {
+    const base = path.join(previous, 'build-info.json');
+    const revision = j.job.target.baseRevision;
+    if (!revision || !entry(base)?.isFile() || !entry(runtimeNode(previous))?.isFile() ||
+        !entry(path.join(previous, 'server', 'main.ts'))?.isFile() ||
+        !entry(path.join(previous, 'updater', 'desktop.ts'))?.isFile() ||
+        readJson<{ revision: string }>(base)?.revision !== revision) return false;
+    fs.accessSync(runtimeNode(previous), fs.constants.X_OK);
+    if (process.platform !== 'win32') {
+      const manifestFile = path.join(previous, 'runtime.json');
+      if (!entry(manifestFile)?.isFile()) return false;
+      const manifest = readJson<RuntimeManifest>(manifestFile);
+      if (!manifest || typeof manifest.version !== 'string' || typeof manifest.sha256 !== 'string') return false;
+      validateManifest(manifest, { version: manifest.version, revision });
+    }
+    return true;
+  }
+  // The desktop supervisor calls this after its own child is ready, under the
+  // controller lease and before polling can modify updater state.
+  async reconcileRuntimeStartup(selected: string, status: () => Promise<StartupStatus>) {
+    if (!this.desktopRuntime()) return;
+    if (this.missingCaptureReceipt()) {
+      let reason = noCaptureReceipt;
+      if (this.journal!.successReported !== true) {
+        try { reason = await this.reconcileLegacySuccess(selected, status); }
+        catch { reason = 'Legacy rollback evidence could not be verified or recorded. Recovery assets were kept.'; }
+      }
+      try {
+        const file = path.join(this.s.stateDir, retentionDeferral);
+        const id = this.journal!.job?.id;
+        const record = { version: 1, jobId: /^[a-zA-Z0-9_-]{1,100}$/.test(id ?? '') ? id : null, reason };
+        const info = entry(file);
+        if (!info || info.isFile() && fs.readFileSync(file, 'utf8') !== JSON.stringify(record, null, 2)) atomic(file, record);
+      } catch {
+        console.error('Desktop runtime cleanup deferral could not be recorded. Recovery assets were kept.');
+      }
+      return;
+    }
+    this.pruneRuntimeArtifacts();
+  }
+  private missingCaptureReceipt() {
+    const j = this.journal;
+    return j?.phase === 'succeeded' && (!j.backupIdentity || !j.backupDigest);
+  }
+  private validLegacyRuntime(release: string, revision: string, expected?: Target) {
+    if (!['bin', 'server', 'updater'].every(name => entry(path.join(release, name))?.isDirectory())) return false;
+    const files = ['package.json', 'build-info.json', 'runtime.json', 'server/main.ts', 'updater/desktop.ts']
+      .map(name => path.join(release, name)).concat(runtimeNode(release));
+    if (!files.every(file => { const info = entry(file); return info?.isFile() && info.size > 0; })) return false;
+    const pkg = readJson<{ version: string; managedUpgradeProtocol: number }>(path.join(release, 'package.json'));
+    const build = readJson<{ version: string; revision: string }>(path.join(release, 'build-info.json'));
+    const manifest = readJson<RuntimeManifest>(path.join(release, 'runtime.json'));
+    if (!pkg || typeof pkg.version !== 'string' || pkg.managedUpgradeProtocol !== 1 ||
+        build?.version !== pkg.version || build.revision !== revision || !manifest ||
+        (expected && (expected.version !== pkg.version || !isDeepStrictEqual(expected.runtime, manifest)))) return false;
+    validateManifest(manifest, { version: pkg.version, revision });
+    fs.accessSync(runtimeNode(release), fs.constants.X_OK);
+    return true;
+  }
+  private async reconcileLegacySuccess(selected: string, status: () => Promise<StartupStatus>) {
+    const j = this.journal!;
+    const state = this.s.stateDir;
+    const nativeFile = path.join(state, 'runtime-retention.json');
+    const nativeInfo = entry(nativeFile);
+    const native = nativeInfo?.isFile() ? readJson<NativeFirstInstall>(nativeFile) : undefined;
+    if (this.pendingSettingsRetention() || nativeInfo &&
+        (!completedFirstInstall(state, native) || native?.release !== j.previous)) {
+      return 'A pending or conflicting native transaction owns recovery state.';
+    }
+    if (j.backupIdentity !== undefined || j.backupDigest !== undefined) return noCaptureReceipt;
+    if (!legacyCutover(state, j, selected) || !j.backup) return 'The journal does not identify a completed cutover.';
+    assertTarget(j.job.target);
+
+    const journalFile = path.join(state, 'journal.json');
+    const currentFile = path.join(state, 'current.json');
+    const successFile = path.join(state, 'last-success.json');
+    const historyDir = path.join(state, 'history');
+    const historyFile = path.join(historyDir, j.job.id + '.json');
+    if (!entry(historyDir)?.isDirectory() || ![journalFile, currentFile, successFile, historyFile].every(file => entry(file)?.isFile())) {
+      return 'A regular selection, success or history record is missing.';
+    }
+    const current = readJson<Selection>(currentFile);
+    const success = readJson<Selection & { completedAt: number }>(successFile);
+    if (!isDeepStrictEqual(readJson<Journal>(journalFile), j) ||
+        current?.release !== selected || current.previous !== undefined || current.backup !== undefined ||
+        success?.jobId !== j.job.id || success.release !== selected || success.previous !== j.previous ||
+        success.backup !== j.backup || !Number.isFinite(success.completedAt) || success.completedAt < j.startedAt) {
+      return 'The selection and rollback records disagree.';
+    }
+    if (![state, path.join(state, 'backups'), selected, j.previous, j.backup].every(p =>
+      typeof p === 'string' && path.isAbsolute(p) && entry(p)?.isDirectory())) {
+      return 'The active release or rollback pair is missing or unsafe.';
+    }
+    const target = j.job.target;
+    if (fs.realpathSync.native(j.previous) === fs.realpathSync.native(selected) ||
+        !target.baseRevision || !this.validLegacyRuntime(j.previous, target.baseRevision)) {
+      return 'The predecessor does not match the recorded base revision.';
+    }
+    if (!this.validLegacyRuntime(selected, target.revision, target)) {
+      return 'The selected release does not match the recorded target manifest.';
+    }
+    const running = await status();
+    if (!running.ready || running.lifecycle !== 'open' || running.build?.mode !== 'runtime' ||
+        running.build.custom !== false || running.build.version !== target.version ||
+        running.build.revision !== target.revision || running.job?.state !== 'succeeded' ||
+        !sameUpdate(running.job, j.job)) return 'The running server has not confirmed the legacy job and target build.';
+
+    const history = readJson<Journal>(historyFile);
+    const selectionEvidence = history?.firstInstallSelectionVerified;
+    const verified = selectionEvidence && native && verifiedFirstInstallSelection(state, history!, native)
+      ? { ...j, firstInstallSelectionVerified: selectionEvidence } : j;
+    const acknowledged = { ...verified, successReported: true };
+    if (!isDeepStrictEqual(history, verified) && !isDeepStrictEqual(history, acknowledged)) {
+      return 'The terminal history does not match the journal.';
+    }
+    readRecoveryPaths(state);
+    if (!await legacySnapshotReadable(this.s, j.backup, j)) {
+      return 'The retained snapshot could not be tied to the legacy job or read by the predecessor.';
+    }
+    // Acknowledgement establishes the selection and allows the existing
+    // native handoff chain to continue. Shipped legacy records have no
+    // capture inventory, so startup cannot attest to missing snapshot files.
+    // Leave the native marker and every recovery asset in place.
+    atomic(historyFile, acknowledged);
+    atomic(journalFile, acknowledged);
+    this.journal = acknowledged;
+    return noCaptureReceipt;
   }
   async tick() {
     const poll = await this.api('poll', {});
@@ -349,6 +546,8 @@ export class Controller {
     if (!job || job.state === 'cancelled') return;
     const terminal = ['succeeded', 'rolled-back', 'failed', 'cancelled', 'recovery-required'];
     if (this.journal?.job.id === job.id && terminal.includes(this.journal.phase)) {
+      // Do not turn a legacy claim into the server evidence needed to verify it.
+      if (this.desktopRuntime() && this.missingCaptureReceipt()) return;
       if (job.state !== this.journal.phase) await this.report(this.journal.phase);
       if (this.journal.phase === 'succeeded' && !this.journal.successReported) this.finishRuntimeUpdate();
       return;
@@ -694,14 +893,33 @@ export class Controller {
     return poll;
   }
   async execute(job: Job) {
-    if (this.pendingDesktopSelection()) return;
+    let handoff: { legacy: Journal; native: NativeFirstInstall } | undefined;
+    if (this.pendingDesktopSelection(false, (legacy, native) => { handoff = { legacy, native }; })) return;
     if (!/^[a-zA-Z0-9_-]{1,100}$/.test(job.id)) throw Error('Invalid job identity');
     assertTarget(job.target);
     if (this.journal?.phase === 'recovery-required') throw Error('Owner recovery is required');
     if (this.journal && !['succeeded', 'rolled-back', 'failed', 'cancelled', 'recovery-required'].includes(this.journal.phase)) throw Error('Recover the pending journal first');
     let previous: string;
-    try { previous = await this.identifyCurrent(); await this.verifyInstance(previous); }
-    catch (error) {
+    try {
+      previous = await this.identifyCurrent();
+      const poll = await this.verifyInstance(previous);
+      if (handoff) {
+        const { legacy, native } = handoff;
+        const target = legacy.job.target;
+        if (!this.child?.connected || previous !== legacy.target || poll.lifecycle !== 'open' ||
+            poll.build.custom !== false || poll.build.revision !== target.revision || poll.build.version !== target.version ||
+            job.target.baseRevision !== target.revision || poll.job?.state !== 'queued' || !sameUpdate(poll.job, job) ||
+            !this.validLegacyRuntime(previous, target.revision, target)) return;
+        // This records only which selection the successor verified. The
+        // legacy rollback pair stays unverified and the native marker stays
+        // in place until the successor commits a verified replacement.
+        if (!verifiedFirstInstallSelection(this.s.stateDir, legacy, native)) {
+          atomic(path.join(this.s.stateDir, 'history', legacy.job.id + '.json'),
+            { ...legacy, firstInstallSelectionVerified: native });
+        }
+        if (this.pendingDesktopSelection()) return;
+      }
+    } catch (error) {
       // No application change has happened. Persist the failure before reporting so
       // an API outage cannot cause repeated preflight attempts for the same job.
       atomic(path.join(this.s.stateDir, 'last-preflight-error.json'), { jobId: job.id, at: Date.now(), reason: error instanceof Error ? error.message.slice(0, 500) : 'Preflight failed' });

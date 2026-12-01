@@ -347,6 +347,58 @@ test('desktop retention keeps the initial supervisor runtime until restart, and 
   assert.equal(JSON.parse(fs.readFileSync(path.join(restarted.current(), 'runtime.json'), 'utf8')).revision, second.target.revision);
 });
 
+test('desktop startup preserves recovery after a current writer omitted the capture receipt', async () => {
+  const s = desktopFixture('missing-capture-receipt');
+  const c = new DesktopRetentionController(s);
+  c.pruneRuntimeArtifacts = () => {};
+  const oldSnapshot = c.snapshot.bind(c);
+  c.snapshot = async () => {
+    await oldSnapshot();
+    // The released writer can omit both fields if its capture sync fails.
+    delete c.journal!.backupIdentity;
+    delete c.journal!.backupDigest;
+    c.save();
+  };
+  const existing = fixtureRuntime(s, 'e'.repeat(40));
+  const unlock = acquireController(s);
+  try { await c.execute(desktopJob(3)); } finally { unlock(); }
+  assertUpdateSucceeded(c);
+  const marker = path.join(s.stateDir, 'runtime-retention.json');
+  atomic(marker, { release: s.initialRelease, started: true });
+  const retained = c.journal!.backup!;
+  const digest = snapshotDigest(retained);
+  const deferral = path.join(s.stateDir, 'api-retention-deferral.json');
+  let prior: string | undefined;
+  for (let restart = 0; restart < 2; restart++) {
+    const unlock = acquireController(s);
+    try {
+      const current = new DesktopRetentionController({ ...s, initialRelease: c.current() });
+      await current.reconcileRuntimeStartup(current.current(), async () => {
+        assert.fail('A current capture failure cannot be promoted using startup observations');
+      });
+      const recorded = fs.readFileSync(deferral, 'utf8');
+      if (prior) assert.equal(recorded, prior);
+      prior = recorded;
+      assert.match(JSON.parse(recorded).reason, /no complete capture-time receipt/);
+      if (process.platform !== 'win32') assert.equal(fs.statSync(deferral).mode & 0o777, 0o600);
+      assert.equal(current.journal!.backupDigest, undefined);
+      assert.equal(snapshotDigest(retained), digest);
+      assert.ok(fs.existsSync(existing) && fs.existsSync(marker));
+      assert.ok(!fs.existsSync(path.join(s.stateDir, 'api-retention.json')));
+    } finally { unlock(); }
+  }
+
+  const next = new DesktopRetentionController({ ...s, initialRelease: c.current() });
+  next.queuedJob = desktopJob(4, c.journal!.job.target.revision);
+  const unlockNext = acquireController(s);
+  try {
+    await next.tick();
+    assertUpdateSucceeded(next);
+    assert.ok(next.journal!.backupDigest);
+    assert.ok(!fs.existsSync(marker) && !fs.existsSync(deferral));
+  } finally { unlockNext(); }
+});
+
 test('desktop retention reconciles confirmed macOS first installs across API successors', async t => {
   for (const adopted of [false, true]) {
     await t.test(adopted ? 'existing data with snapshot receipt' : 'older supervisor left a two-field record', async () => {
@@ -414,7 +466,7 @@ test('desktop retention reconciles confirmed macOS first installs across API suc
         resumed.pruneRuntimeArtifacts = () => {};
         await resumed.tick();
         assertUpdateSucceeded(resumed);
-        assert.ok(!fs.existsSync(stateFile));
+        assert.ok(fs.existsSync(stateFile));
         assert.ok(fs.existsSync(firstBackup) && fs.existsSync(junk));
 
         const d = resumed.current();
