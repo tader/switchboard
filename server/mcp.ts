@@ -568,7 +568,7 @@ function headerValue(v: string | undefined) {
   return m ? Buffer.from(m[1], 'base64').toString('utf8') : v;
 }
 
-const resourceMetadataUrl = `${config.publicUrl}/.well-known/oauth-protected-resource/mcp`;
+const resourceMetadataUrl = () => `${config.publicUrl}/.well-known/oauth-protected-resource/mcp`;
 
 export const mcp = new Hono<Env>();
 
@@ -581,7 +581,7 @@ mcp.post('/', async (c) => {
   const secret = auth?.toLowerCase().startsWith('bearer ') ? auth.slice(7).trim() : undefined;
   const found = isApiToken(secret) ? tokenUser(secret) : undefined;
   if (!found) {
-    c.header('www-authenticate', `Bearer resource_metadata="${resourceMetadataUrl}"${secret ? ', error="invalid_token"' : ''}`);
+    c.header('www-authenticate', `Bearer resource_metadata="${resourceMetadataUrl()}"${secret ? ', error="invalid_token"' : ''}`);
     return c.json({ jsonrpc: '2.0', error: { code: -32001, message: secret ? 'Invalid or expired token' : 'Authorization required' } }, 401);
   }
   c.set('user', found.user);

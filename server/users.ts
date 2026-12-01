@@ -1,3 +1,4 @@
+import { assertOriginActive, originKey, requestOrigin } from './request-origin.ts';
 import { accessChanged } from './access-events.ts';
 import { all, db, now, one, run } from './db.ts';
 import { hashPassword, randomId, randomToken, sha256, verifyPassword } from './crypto.ts';
@@ -123,25 +124,27 @@ export function checkLogin(username: string, password: string): User | undefined
 }
 
 export function createSession(userId: string): string {
+  assertOriginActive();
   const token = randomToken();
   run(
-    'INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)',
-    sha256(token), userId, now() + config.sessionTtlSecs * 1000, now(),
+    'INSERT INTO sessions (token_hash, user_id, expires_at, created_at, origin_key) VALUES (?, ?, ?, ?, ?)',
+    sha256(token), userId, now() + config.sessionTtlSecs * 1000, now(), originKey(),
   );
   return token;
 }
 
 export function sessionUser(token: string): User | undefined {
+  if (requestOrigin.getStore()?.signal.aborted) return;
   const r = one(
     `SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id
-     WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled = 0`,
-    sha256(token), now(),
+     WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled = 0 AND COALESCE(s.origin_key, 'local') = ?`,
+    sha256(token), now(), originKey(),
   );
   return r && toUser(r);
 }
 
 export function deleteSession(token: string) {
-  run('DELETE FROM sessions WHERE token_hash = ?', sha256(token));
+  run("DELETE FROM sessions WHERE token_hash = ? AND COALESCE(origin_key, 'local') = ?", sha256(token), originKey());
   accessChanged();
 }
 
@@ -167,6 +170,7 @@ function eligibleInvite(token: string): { user: User; purpose: string } | undefi
      WHERE i.token_hash = ? AND i.expires_at > ?`, sha256(token), now(),
   );
   if (!r) return;
+  if (requestOrigin.getStore() && r.invite_purpose !== 'invite') return;
   if (r.invite_purpose === 'local-recovery' && (r.disabled || r.peer_shadow)) return;
   if (r.invite_purpose === 'initial-setup' && one('SELECT 1 FROM users WHERE password_hash IS NOT NULL')) return;
   return { user: toUser(r), purpose: r.invite_purpose };
@@ -250,16 +254,17 @@ export function createToken(
   name: string,
   connectionIds: string[] | null,
   expiresInDays?: number | null,
-  opts: { audience?: string | null; clientName?: string | null } = {},
+  opts: { audience?: string | null; clientName?: string | null; originKey?: string } = {},
 ) {
+  assertOriginActive();
   name = name.trim();
   if (!name) throw badRequest('Give the token a name');
   const secret = `${TOKEN_PREFIX}${randomToken(24)}`;
   const id = randomId('t');
   const expiresAt = expiresInDays ? now() + expiresInDays * 86400_000 : null;
   run(
-    `INSERT INTO api_tokens (id, user_id, name, token_hash, prefix, connection_ids, created_at, expires_at, audience, client_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    id, userId, name, sha256(secret), secret.slice(0, 10), connectionIds ? JSON.stringify(connectionIds) : null, now(), expiresAt, opts.audience ?? null, opts.clientName ?? null,
+    `INSERT INTO api_tokens (id, user_id, name, token_hash, prefix, connection_ids, created_at, expires_at, audience, client_name, origin_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    id, userId, name, sha256(secret), secret.slice(0, 10), connectionIds ? JSON.stringify(connectionIds) : null, now(), expiresAt, opts.audience ?? null, opts.clientName ?? null, opts.originKey ?? (opts.audience === 'mcp' ? originKey() : null),
   );
   return { token: toToken(one('SELECT * FROM api_tokens WHERE id = ?', id)), secret };
 }
@@ -282,6 +287,8 @@ export function deleteToken(userId: string, id: string) {
 export function tokenUser(secret: string): { user: User; token: ApiToken } | undefined {
   const r = one('SELECT * FROM api_tokens WHERE token_hash = ?', sha256(secret));
   if (!r || (r.expires_at && r.expires_at < now())) return;
+  if ((r.origin_key || r.audience === 'mcp') && (r.origin_key ?? 'local') !== originKey()) return;
+  if (requestOrigin.getStore()?.signal.aborted) return;
   const user = getUser(r.user_id);
   if (!user || user.disabled) return;
   // Avoid a write per request.

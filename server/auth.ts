@@ -13,16 +13,17 @@ export type Env = {
 };
 
 export const COOKIE = config.secure ? '__Host-switchboard_session' : 'switchboard_session';
+const cookieName = () => config.secure ? '__Host-switchboard_session' : 'switchboard_session';
 /** The cookie's name before the rename to Switchboard; still read so nobody is signed out. */
-const LEGACY_COOKIE = config.secure ? '__Host-hub_session' : 'hub_session';
+const legacyCookie = () => config.secure ? '__Host-hub_session' : 'hub_session';
 
 export function sessionCookie(c: Context): string | undefined {
-  return getCookie(c, COOKIE) ?? getCookie(c, LEGACY_COOKIE);
+  return getCookie(c, cookieName()) ?? getCookie(c, legacyCookie());
 }
 
 export function startSession(c: Context, userId: string) {
   const token = createSession(userId);
-  setCookie(c, COOKIE, token, {
+  setCookie(c, cookieName(), token, {
     httpOnly: true,
     secure: config.secure,
     sameSite: 'Lax',
@@ -33,8 +34,8 @@ export function startSession(c: Context, userId: string) {
 }
 
 export function endSession(c: Context) {
-  deleteCookie(c, COOKIE, { path: '/', secure: config.secure });
-  deleteCookie(c, LEGACY_COOKIE, { path: '/', secure: config.secure });
+  deleteCookie(c, cookieName(), { path: '/', secure: config.secure });
+  deleteCookie(c, legacyCookie(), { path: '/', secure: config.secure });
 }
 
 function bearer(c: Context): string | undefined {
@@ -73,7 +74,7 @@ export function identify(c: Context<Env>): boolean {
   const site = c.req.header('sec-fetch-site');
   if (!SAFE.has(c.req.method)) {
     const origin = c.req.header('origin');
-    const ok = site ? site === 'same-origin' : origin === new URL(config.publicUrl).origin;
+    const ok = (!origin || origin === new URL(config.publicUrl).origin) && (site ? site === 'same-origin' : origin === new URL(config.publicUrl).origin);
     if (!ok) throw forbidden('Cross-site request blocked');
   } else if (c.req.path.startsWith('/proxy/') && site && site !== 'same-origin' && site !== 'none') {
     // Some APIs have GET endpoints with side effects; other sites must not trigger them.

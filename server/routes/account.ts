@@ -1,3 +1,4 @@
+import { requestOrigin } from '../request-origin.ts';
 import { Hono } from 'hono';
 import { type Env, endSession, requireBrowserOrigin, sessionCookie, loginAllowed, loginFailed, loginSucceeded, requireFullAccess, requireUser, startSession } from '../auth.ts';
 import { HttpError, badRequest } from '../http.ts';
@@ -11,7 +12,7 @@ import { callbackUrl, config } from '../config.ts';
 
 export const account = new Hono<Env>();
 
-account.get('/info', (c) => c.json({ publicUrl: config.publicUrl, callbackUrl }));
+account.get('/info', (c) => c.json({ publicUrl: config.publicUrl, callbackUrl: callbackUrl(), localManagement: !requestOrigin.getStore() }));
 
 account.post('/auth/login', requireBrowserOrigin, async (c) => {
   const { username, password } = await c.req.json<{ username?: string; password?: string }>();

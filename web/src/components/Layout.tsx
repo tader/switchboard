@@ -40,7 +40,8 @@ function useTheme() {
 }
 
 export function Layout({ children }: { children: ReactNode }) {
-  const { user, setUser } = useSession();
+  const { user, setUser, info } = useSession();
+  const localManagement = info.localManagement !== false;
   const { dark, toggle } = useTheme();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [passwordOpen, setPasswordOpen] = useState(false);
@@ -76,7 +77,7 @@ export function Layout({ children }: { children: ReactNode }) {
           <NavItem to="/admin/plugins" icon={<Puzzle />}>
             Plugins
           </NavItem>
-          <NavItem to="/admin/updates" icon={<RefreshCw />}>Server updates</NavItem>
+          {localManagement && <NavItem to="/admin/updates" icon={<RefreshCw />}>Server updates</NavItem>}
           <NavItem to="/admin/activity-retention" icon={<History />}>Activity retention</NavItem>
           <NavItem to="/admin/certificates" icon={<KeyRound />}>Certificates</NavItem>
           <NavItem to="/admin/users" icon={<Users />}>
@@ -94,7 +95,7 @@ export function Layout({ children }: { children: ReactNode }) {
         <Menu
           block
           align="start"
-          footer={user.role === 'admin' ? <NavLink className="underline" to="/admin/updates">Version {import.meta.env.VITE_APP_VERSION} · Server updates</NavLink> : <>Version {import.meta.env.VITE_APP_VERSION}</>}
+          footer={user.role === 'admin' && localManagement ? <NavLink className="underline" to="/admin/updates">Version {import.meta.env.VITE_APP_VERSION} · Server updates</NavLink> : <>Version {import.meta.env.VITE_APP_VERSION}</>}
           trigger={(p) => (
             <button {...p} className="flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left hover:bg-zinc-200/50 dark:hover:bg-zinc-800/50">
               <Avatar label={user.username} />

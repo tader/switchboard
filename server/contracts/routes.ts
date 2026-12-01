@@ -1,3 +1,4 @@
+import { requireStreamingTransport } from "../public-transport.ts";
 import { refreshPeerContract } from "./relay.ts";
 import { describeContract, callContract, contractFailure } from "./engine.ts";
 import { bindActivity, collectors, pushSources } from "./service.ts";
@@ -179,6 +180,7 @@ contracts.get("/contracts/v1/subscriptions/:id/events", async (c) => {
     c.req.header("last-event-id") ?? c.req.query("cursor") ?? 0,
   );
   store().read(c.get("user").id, id, cursor);
+  requireStreamingTransport();
   return streamSSE(c, async (stream) => {
     let abortWake = () => {};
     stream.onAbort(() => abortWake());

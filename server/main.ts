@@ -1,6 +1,7 @@
 import { startMcpTasks, stopMcpTasks } from './mcp-tasks.ts';
 import { initOutputStore, maintainOutputs } from './activity-output.ts';
-import { startLocalManager } from './local-manager.ts';
+import { PublicIngress } from './public-ingress.ts';
+import { startLocalManager, registerPublicIngress } from './local-manager.ts';
 import { ensureUpdateIdentity, lifecycle, updates, updaterApi, startUpdateChecks } from './updates/control.ts';
 import { runningBuild } from './updates/releases.ts';
 import { lockInstance } from './updates/instance-lock.ts';
@@ -17,7 +18,7 @@ import { serveStatic } from '@hono/node-server/serve-static';
 import { Hono } from 'hono';
 import { config } from './config.ts';
 import { initKey } from './crypto.ts';
-import { initDb } from './db.ts';
+import { initDb, one } from './db.ts';
 import { recoverHistoricalConnectionErrors, sweepConnectFlows } from './connections.ts';
 import { HttpError } from './http.ts';
 import { plugins } from './plugins/manager.ts';
@@ -55,7 +56,7 @@ startLocalManager();
 const app = new Hono<Env>();
 
 app.onError((err, c) => {
-  if (err instanceof HttpError) return c.json({ error: err.message, ...((err as any).code ? { code: (err as any).code } : {}), ...((err as any).plan ? { plan: (err as any).plan } : {}) }, err.status as any);
+  if (err instanceof HttpError) return c.json({ error: err.message, ...((err as any).code ? { code: (err as any).code } : {}), ...((err as any).transport ? { transport: (err as any).transport } : {}), ...((err as any).plan ? { plan: (err as any).plan } : {}) }, err.status as any);
   if (err instanceof SyntaxError && /JSON/.test(err.message)) return c.json({ error: 'Invalid JSON body' }, 400);
   console.error(err);
   return c.json({ error: 'Internal error' }, 500);
@@ -112,6 +113,11 @@ app.get('*', (c) => {
   return c.html(fs.readFileSync(index, 'utf8'));
 });
 
+const publicIngress = new PublicIngress(request => app.fetch(request), () =>
+  ownedProcess && process.env.SWITCHBOARD_INSTALL_MODE === 'runtime' && process.connected && lifecycle.state === 'open' &&
+  !!one("SELECT 1 FROM users WHERE role = 'admin' AND disabled = 0 AND password_hash IS NOT NULL"));
+if (ownedProcess && process.env.SWITCHBOARD_INSTALL_MODE === 'runtime') registerPublicIngress(publicIngress);
+
 let stopPeerAgent = () => {};
 let stopContracts: (() => unknown) | undefined;
 let stopUpdateChecks = () => {};
@@ -163,6 +169,7 @@ let draining: Promise<void> | undefined;
 lifecycle.drain = async () => {
   if (draining) return draining;
   lifecycle.state = 'draining';
+  publicIngress.stop();
   draining = (async () => {
     for (const timer of timers) clearInterval(timer);
     stopUpdateChecks(); stopPeerAgent(); await stopContracts?.();

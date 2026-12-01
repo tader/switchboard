@@ -343,6 +343,10 @@ const migrations: string[] = [
      payload TEXT
    );
    CREATE INDEX mcp_tasks_expiry ON mcp_tasks(expires_at);`,
+  `ALTER TABLE sessions ADD COLUMN origin_key TEXT;
+   ALTER TABLE oauth_codes ADD COLUMN origin_key TEXT;
+   ALTER TABLE connect_flows ADD COLUMN origin_key TEXT;
+   ALTER TABLE api_tokens ADD COLUMN origin_key TEXT;`,
 ];
 
 export function initDb() {

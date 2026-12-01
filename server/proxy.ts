@@ -1,3 +1,4 @@
+import { checkResponseTransport } from './public-transport.ts';
 import { observeOutput } from './activity-output.ts';
 import { authenticationFailed, authenticationRecovered } from './attention.ts';
 import { terminalAuthenticationError } from './auth-errors.ts';
@@ -128,12 +129,17 @@ export async function execute(user: User, connectionRef: string, input: CallInpu
   if (!/^[A-Z]+$/.test(method)) throw badRequest('Invalid HTTP method');
   const remoteRow = getConnectionRow(user.id, connectionRef);
   if (remoteRow.kind === 'mcp') throw badRequest('This connection is an MCP server; use an MCP operation');
-  if (remoteRow.peer_id) return executeRemote(user, remoteRow, input, method, signal, caller);
+  if (remoteRow.peer_id) {
+    const result = await executeRemote(user, remoteRow, input, method, signal, caller);
+    await checkResponseTransport(result.response);
+    return result;
+  }
   const loaded = loadConnection(user.id, connectionRef);
   const { conn } = loaded;
   const started = Date.now();
   try {
     const ex = await executeLoaded(loaded, user, input, method, signal);
+    await checkResponseTransport(ex.response);
     if (caller) {
       const type = ex.sent.headers.find(([k]) => k === 'content-type')?.[1] ?? '';
       const length = ex.response.headers.get('content-length');

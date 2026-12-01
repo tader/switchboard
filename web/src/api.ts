@@ -304,6 +304,7 @@ export interface Peer {
 }
 
 export interface Info {
+  localManagement?: boolean;
   publicUrl: string;
   callbackUrl: string;
 }
