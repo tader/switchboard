@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.18.1](https://github.com/tader/switchboard/compare/v0.18.0...v0.18.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* reconcile legacy desktop update retention ([#86](https://github.com/tader/switchboard/issues/86)) ([dec148a](https://github.com/tader/switchboard/commit/dec148a741c9c01ff2a372855b7dcde4e6bc750c))
+
 ## [0.18.0](https://github.com/tader/switchboard/compare/v0.17.2...v0.18.0) (2026-11-30)
 
 
