@@ -240,7 +240,7 @@ export async function deleteConnection(userId: string, ref: string) {
     run('UPDATE saved_calls SET connection_id = NULL WHERE connection_id = ?', row.id);
     return;
   }
-  for (const flow of all('SELECT id FROM connect_flows WHERE user_id = ? AND connection_id = ?', userId, row.id)) await cancelFlow(flow.id, { id: userId } as User);
+  for (const flow of all('SELECT id FROM connect_flows WHERE user_id = ? AND connection_id = ?', userId, row.id)) await cancelFlow(flow.id, { id: userId } as User, true);
   connectionChanged(row.id);
   const conn = rowToConnection(row);
   const service = plugins.service(conn.serviceId);
@@ -494,9 +494,9 @@ function saveFlow(user: User, f: FlowInfo, kind: string, pending: unknown, ttlSe
   assertOriginActive();
   browserFlowDeadline(f.flowId, now() + ttlSecs * 1000);
   run(
-    `INSERT INTO connect_flows (id, user_id, service_id, method_id, connection_id, name, config_enc, pending_enc, kind, expires_at, created_at, redirect_uri, origin_key)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    f.flowId, user.id, f.service.id, f.method.id, f.connectionId ?? null, f.name ?? null, encrypt(f.cfg), encrypt(pending ?? null), kind, now() + ttlSecs * 1000, now(), f.redirectUri ?? callbackUrl(), originKey(),
+    `INSERT INTO connect_flows (id, user_id, service_id, method_id, connection_id, name, config_enc, pending_enc, kind, expires_at, created_at, redirect_uri, origin_key, redirect_override)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    f.flowId, user.id, f.service.id, f.method.id, f.connectionId ?? null, f.name ?? null, encrypt(f.cfg), encrypt(pending ?? null), kind, now() + ttlSecs * 1000, now(), f.redirectUri ?? callbackUrl(), originKey(), f.redirectUri ?? null,
   );
 }
 
@@ -529,7 +529,7 @@ export async function completeRedirect(flowId: string, params: Record<string, st
     // The token request must name the same redirect URI as the authorization request.
     const redirect = r.redirect_uri ?? callbackUrl();
     const result = await callPlugin(() => credentialCall(user.id, method, cfg, () => method.callback!({ config: cfg, callbackUrl: redirect, state: flowId, pending, params, connection, browserProfile: flowBrowserProfile(flowId) })));
-    return storeConnection(user, { flowId, service, method, cfg, name: r.name ?? undefined, connectionId: r.connection_id ?? undefined, redirectUri: r.redirect_uri ?? undefined }, result);
+    return storeConnection(user, { flowId, service, method, cfg, name: r.name ?? undefined, connectionId: r.connection_id ?? undefined, redirectUri: r.redirect_override ?? undefined }, result);
   } catch (error) { await method.cancel?.(pending); throw error; }
   finally { await releaseBrowserFlow(flowId); }
 }
@@ -593,9 +593,10 @@ export async function pollDevice(flowId: string, user: User): Promise<FlowResult
   finally { await releaseBrowserFlow(flowId); }
 }
 
-export async function cancelFlow(flowId: string, user: User) {
+export async function cancelFlow(flowId: string, user: User, internalCleanup = false) {
   const row = one('SELECT * FROM connect_flows WHERE id = ? AND user_id = ?', flowId, user.id);
   if (!row) return;
+  if (!internalCleanup && (row.origin_key ?? 'local') !== originKey()) throw notFound();
   const method = plugins.service(row.service_id)?.authMethods.find(m => m.id === row.method_id);
   run('DELETE FROM connect_flows WHERE id = ? AND user_id = ?', flowId, user.id);
   const releasing = releaseBrowserFlow(flowId);
@@ -605,7 +606,7 @@ export async function cancelFlow(flowId: string, user: User) {
 /** Release pending plugin resources before removing expired sign-in attempts. */
 export async function sweepConnectFlows() {
   for (const row of all('SELECT id,user_id FROM connect_flows WHERE expires_at < ?', now())) {
-    try { await cancelFlow(row.id, { id: row.user_id } as User); }
+    try { await cancelFlow(row.id, { id: row.user_id } as User, true); }
     catch { console.warn('Could not release expired sign-in resources'); }
   }
 }

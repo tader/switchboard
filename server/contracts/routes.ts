@@ -1,4 +1,4 @@
-import { requireStreamingTransport } from "../public-transport.ts";
+import { requireStreamingTransport, unsupportedTransport } from "../public-transport.ts";
 import { refreshPeerContract } from "./relay.ts";
 import { describeContract, callContract, contractFailure } from "./engine.ts";
 import { bindActivity, collectors, pushSources } from "./service.ts";
@@ -62,6 +62,7 @@ contracts.use("/connections/:ref/contracts/v1/call", async (c, next) => {
   }
 });
 contracts.onError((error, c) => {
+  if ((error as any).code === 'unsupported_transport') return c.json(unsupportedTransport, 409);
   const failure = contractFailure(error);
   if (failure.retryAfterMs)
     c.header("Retry-After", String(Math.ceil(failure.retryAfterMs / 1000)));

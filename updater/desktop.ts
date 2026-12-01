@@ -5,6 +5,8 @@ import { Controller, acquireController, type Settings } from './engine.ts';
 
 let controller: Controller | undefined, release: (() => void) | undefined, quitting = false, busy = false, stopping = false, starting = false, sequence = 0;
 let latestStatus: any;
+let sharingEpoch = 0;
+const urgentWork = new Set<Promise<void>>();
 const pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
 function emit(value: unknown) { process.stdout.write(JSON.stringify(value) + '\n'); }
 async function ipc(action: string, userId?: string, payload?: unknown) {
@@ -49,17 +51,36 @@ async function stop() {
 }
 let work = Promise.resolve();
 const lines = readline.createInterface({ input: process.stdin });
-lines.on('line', line => { work = work.then(async () => {
+async function sharingRequest(m: any, epoch: number) {
+  const urgent = ['stop', 'revoke', 'suspend'].includes(m.payload?.operation);
   try {
-    const m = JSON.parse(line);
+    if ((!urgent && (busy || epoch !== sharingEpoch)) || stopping || quitting) throw Error('Busy or cancelled');
+    const result = await ipc('public-sharing', undefined, m.payload);
+    if (epoch !== sharingEpoch) throw Error('Sharing result cancelled');
+    emit({ event: 'sharing-result', requestId: m.requestId, ...result });
+  } catch { emit({ event: 'sharing-result', requestId: m.requestId, error: 'Sharing unavailable. Update Switchboard or retry when it is idle.' }); }
+}
+function trackUrgent(task: Promise<void>) { urgentWork.add(task); void task.finally(() => urgentWork.delete(task)); }
+lines.on('line', line => {
+  let m: any;
+  try { m = JSON.parse(line); } catch { emit({ event: 'error', message: 'Invalid manager message' }); return; }
+  const sharing = m.action === 'public-sharing' && typeof m.requestId === 'string' && m.requestId.length <= 64;
+  if (sharing && ['stop', 'revoke', 'suspend'].includes(m.payload?.operation)) {
+    // Retirement bypasses both the normal newline queue and an updater tick.
+    sharingEpoch++; trackUrgent(sharingRequest(m, sharingEpoch)); return;
+  }
+  let retirement = Promise.resolve();
+  if (m.action === 'stop' || m.action === 'quit') {
+    sharingEpoch++;
+    retirement = ipc('public-sharing-stop').then(() => {}, () => {});
+    trackUrgent(retirement);
+  }
+  const epoch = sharingEpoch;
+  work = work.then(async () => {
+  try {
     if (m.action === 'start') await start(m.settings);
-    else if (m.action === 'stop' || m.action === 'quit') { quitting = m.action === 'quit'; await stop(); if (quitting && !busy) process.exit(0); }
-    else if (m.action === 'public-sharing' && typeof m.requestId === 'string' && m.requestId.length <= 64) {
-      try {
-        if (busy || stopping || quitting) throw Error('Busy');
-        emit({ event: 'sharing-result', requestId: m.requestId, ...await ipc('public-sharing', undefined, m.payload) });
-      } catch { emit({ event: 'sharing-result', requestId: m.requestId, error: 'Sharing unavailable. Update Switchboard or retry when it is idle.' }); }
-    }
+    else if (m.action === 'stop' || m.action === 'quit') { await retirement; quitting = m.action === 'quit'; await stop(); if (quitting && !busy) process.exit(0); }
+    else if (sharing) await sharingRequest(m, epoch);
     else if (['account-users', 'account-setup', 'account-recovery'].includes(m.action) && typeof m.requestId === 'string' && m.requestId.length <= 64) {
       try {
         if (busy || stopping || quitting) throw Error('Busy');
@@ -67,9 +88,11 @@ lines.on('line', line => { work = work.then(async () => {
       } catch { emit({ event: 'account-result', requestId: m.requestId, action: m.action, error: 'Account action unavailable. Update Switchboard or retry when it is idle.' }); }
     }
     else if (m.action === 'status' && controller) {
-      if (busy) { emit({ event: 'status', ...latestStatus, eligible: false, job: controller.journal?.job && { ...controller.journal.job, state: controller.journal.phase } }); return; }
-      const status = await ipc('status'); latestStatus = status;
+      if (busy) { const live = await ipc('sharing-status').catch(() => undefined); const sharing = epoch === sharingEpoch ? live : undefined; emit({ event: 'status', ...latestStatus, sharing, eligible: false, job: controller.journal?.job && { ...controller.journal.job, state: controller.journal.phase } }); return; }
+      const status = await ipc('status');
       if (status.ready && !controller.s.token) { const paired = await ipc('pair'); controller.s.token = paired.token; emit({ event: 'paired' }); }
+      if (epoch !== sharingEpoch) status.sharing = undefined;
+      latestStatus = status;
       emit({ event: 'status', ...status });
     } else if (['check', 'update', 'cancel'].includes(m.action)) { await ipc(m.action); emit({ event: 'accepted', action: m.action }); }
     else throw Error('Action unavailable');
@@ -88,6 +111,6 @@ const timer = setInterval(async () => {
     }
   } finally { busy = false; if (quitting) { await stop(); process.exit(0); } }
 }, 2000);
-async function exit() { quitting = true; if (busy) return; clearInterval(timer); await work; await stop(); process.exit(0); }
+async function exit() { sharingEpoch++; await ipc('public-sharing-stop').catch(() => {}); quitting = true; if (busy) return; clearInterval(timer); await work; await Promise.all(urgentWork); await stop(); process.exit(0); }
 lines.once('close', () => { void exit(); });
 for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => { void exit(); });

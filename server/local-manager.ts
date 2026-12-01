@@ -35,8 +35,13 @@ export function startLocalManager(setupUrl?: string) {
         const count = one<{ n: number }>("SELECT COUNT(*) AS n FROM connection_attention")?.n ?? 0;
         result = { sharing: ingress?.status(), ready, lifecycle: lifecycle.state, attention: count, ...(await localUpdateControl('status') as object) };
       } else if (message.action === 'bootstrap') { result = { setupUrl: ready ? undefined : bootstrap, accountCapabilities: localAccountCapabilities() }; }
+      else if (message.action === 'sharing-status' && ingress) result = ingress.status();
+      else if (message.action === 'public-sharing-stop' && ingress) result = ingress.retireAll();
       else if (message.action === 'public-sharing' && ingress) {
-        const task = sharingWork.then(() => ingress!.action(message.payload));
+        const epoch = ingress.epoch;
+        const urgent = ['stop', 'revoke', 'suspend'].includes(message.payload?.operation);
+        const perform = () => { if (!urgent && epoch !== ingress!.epoch) throw Error('Sharing work cancelled'); return ingress!.action(message.payload); };
+        const task = urgent ? perform() : sharingWork.then(perform);
         sharingWork = task.then(() => {}, () => {});
         result = await task;
       }

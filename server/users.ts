@@ -100,7 +100,7 @@ export async function deleteUser(id: string) {
   connectionChanged();
   const { cancelFlow, deleteConnection } = await import('./connections.ts');
   const { collectBrowserProfile } = await import('./browser-profiles.ts');
-  for (const flow of all('SELECT id FROM connect_flows WHERE user_id = ?', id)) await cancelFlow(flow.id, user);
+  for (const flow of all('SELECT id FROM connect_flows WHERE user_id = ?', id)) await cancelFlow(flow.id, user, true);
   for (const row of all('SELECT id FROM connections WHERE user_id = ? AND peer_id IS NULL', id)) await deleteConnection(id, row.id);
   run('DELETE FROM connections WHERE user_id = ?', id);
   for (const row of all('SELECT id FROM browser_profiles WHERE user_id = ?', id)) await collectBrowserProfile(row.id);
@@ -228,7 +228,7 @@ export function ensureAdmin(): string | undefined {
   let admin = one('SELECT * FROM users WHERE username = ?', config.adminUsername);
   if (!admin) admin = { id: createUser(config.adminUsername, 'admin').id };
   run(`UPDATE users SET role = 'admin', disabled = 0 WHERE id = ?`, admin.id);
-  return createInvite(admin.id, 24, one('SELECT 1 FROM users WHERE password_hash IS NOT NULL') ? 'invite' : 'initial-setup').url;
+  return createInvite(admin.id, 24, one('SELECT 1 FROM users WHERE password_hash IS NOT NULL') ? 'local-recovery' : 'initial-setup').url;
 }
 
 // --- API tokens ---

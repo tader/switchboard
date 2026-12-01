@@ -2,10 +2,24 @@
 
 Validated against baseline core commit `3c63556`, before desktop integration.
 
-- Node 24.23.0 full suite: 335 tests, 322 passed, 13 platform/feature skips, zero
-  failures. The five public-ingress tests use real loopback TLS and include a
+- Node 24.23.0 full suite: 338 tests, 325 passed, 13 platform/feature skips, zero
+  failures. The public-sharing fixtures use real loopback TLS and include a
   forked production core, PKCE, scoped API/MCP, plugin callback isolation and
   late completion, streaming rotation, and authenticated WebSocket retirement.
+- Focused production regressions: 23 passed. In addition to the original five
+  ingress cases, the actual native newline bridge exercises a fixed Stable rule
+  through Stop/Start and core restart, same-helper recovery in both modes, fresh
+  proof cancellation, and priority Stop during an updater tick and rotation. A deliberately delayed
+  pre-Stop Online status reply cannot restore URLs after the acknowledgement.
+- Two production peer cores verify header filtering in the serialized frame,
+  host/scope checks on absolute-URL proxy targets, JSON-envelope and raw-proxy
+  rejection while SSE upstreams stay open, and direct Stable incremental SSE.
+- Production reconnect/cancellation routes verify current-origin defaults after
+  rotation, explicit manual overrides, and isolation of local/public flows.
+- JSON/form OAuth redemption tests reject malformed/mismatched resources and
+  preserve MCP-only consent. The production contracts event route returns the
+  same authorized Instant error and keeps Stable streaming. Fresh and existing
+  database bootstrap purposes remain private.
 - Server TypeScript and production Web App build pass.
 - Chrome browser checks on the built app, using synthetic public-origin requests
   forwarded to the real loopback TLS listener: admin login works locally and
@@ -15,18 +29,21 @@ Validated against baseline core commit `3c63556`, before desktop integration.
 - Upgrade rehearsal: seeded a scratch database with the baseline source, then
   opened it with this change. Password, connection data, a local browser session,
   scoped general API token, MCP token and pending local flow remained usable.
+  The v2 flow migration also preserves an explicit legacy redirect override.
   New public context refused the old local session and MCP grant while retaining
   the general token's connection scope.
 - Older baseline core: missing sharing capability and unsupported sharing action
   leave local readiness and private bootstrap usable.
 
 The manager's external HTTPS verifier and helper/provider lifecycle are desktop
-consumer responsibilities described in `contract-v1.md`. Fixtures do not prove
+consumer responsibilities described in `contract-v2.md`. Fixtures do not prove
 Cloudflare edge transport behavior or either desktop's native integration.
 No tunnel or public ingress was created. Those tests remain gated on desktop
 implementation and authorization for live exposure.
 
-Review should focus on authority admission, request-local canonical URLs,
-origin/generation binding, late asynchronous completion, private invite/updater
-boundaries and teardown of established streams/upgrades. The PR stays draft
+Re-review should focus on the fixed Stable endpoint/TLS identity, retained-helper
+proof renewal, priority Stop and queued-work fences, consent-bound token audiences,
+pre-peer credential filtering, private bootstrap and origin-bound flow handling.
+The draft v1 contract is superseded by v2; desktop integrations remain parked
+until independent review accepts the revised commit. The PR stays draft
 until that review and the desktop contract handoff are accepted.

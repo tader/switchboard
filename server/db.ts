@@ -347,6 +347,8 @@ const migrations: string[] = [
    ALTER TABLE oauth_codes ADD COLUMN origin_key TEXT;
    ALTER TABLE connect_flows ADD COLUMN origin_key TEXT;
    ALTER TABLE api_tokens ADD COLUMN origin_key TEXT;`,
+  `ALTER TABLE connect_flows ADD COLUMN redirect_override TEXT;
+   UPDATE connect_flows SET redirect_override = redirect_uri WHERE origin_key IS NULL;`,
 ];
 
 export function initDb() {

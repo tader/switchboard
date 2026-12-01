@@ -1,6 +1,7 @@
+import { checkResponseTransport, streamingPolicy } from './public-transport.ts';
 import { contractAuthRevision } from './contracts/auth-revision.ts';
 import { config } from './config.ts';
-import { CONTRACT_PEER_FEATURE } from './peer-protocol.ts';
+import { HTTP_TRANSPORT_FEATURE, CONTRACT_PEER_FEATURE } from './peer-protocol.ts';
 import { provideCredentials } from './credential-providers.ts';
 import { one } from './db.ts';
 import { executeWebSocket } from './websocket.ts';
@@ -36,7 +37,7 @@ export function sharedCatalogue(peerId: string, targetInstance?: string) {
       hasContracts: config.sharedContracts && (row.peer_id ? peerConnection(row.user_id, row.peer_id, row.remote_connection_id).hasContracts : !!plugins.service(c.serviceId)?.contracts),
       hasOpenapi: c.hasOpenapi, hasWebSocket: c.hasWebSocket, status: c.status, route }];
   });
-  return { instanceId: instanceId(), connections, features: config.sharedContracts ? [CONTRACT_PEER_FEATURE] : [] };
+  return { instanceId: instanceId(), connections, features: [HTTP_TRANSPORT_FEATURE, ...(config.sharedContracts ? [CONTRACT_PEER_FEATURE] : [])] };
 }
 function decodeInput(raw: any): CallInput {
   return { method: String(raw?.method ?? 'GET'), url: String(raw?.url ?? ''), pathParams: raw?.pathParams, query: raw?.query, headers: raw?.headers,
@@ -73,7 +74,8 @@ export async function handleSharedRequest(peerId: string, peerUserId: string, op
     }
     const { conn, service } = loadConnection(user.id, row.id); return describe(service, conn, !!payload.refresh);
   }
-  const ex = await execute(user, row.id, decodeInput(payload.input), signal, caller);
+  const ex = await streamingPolicy.run(payload.transport?.sse !== false, () => execute(user, row.id, decodeInput(payload.input), signal, caller));
+  await streamingPolicy.run(payload.transport?.sse !== false, () => checkResponseTransport(ex.response));
   const reader = ex.response.body?.getReader(); const chunks: Buffer[] = []; let size = 0;
   if (reader) try {
     for (;;) { const chunk = await reader.read(); if (chunk.done) break; size += chunk.value.length;

@@ -62,12 +62,12 @@ app.get('/api/buffered-stream', requireUser, async c => {
 app.get('*', c => c.json({ origin: config.publicUrl }));
 let ready = true;
 const ingress = new PublicIngress(r => app.fetch(r), () => ready);
-const command = (operation: string, extra: object = {}) => ingress.action({ protocol: 1, instance: ingress.instance, operation, ...extra }) as Promise<any>;
+const command = (operation: string, extra: object = {}) => ingress.action({ protocol: 2, instance: ingress.instance, operation, ...extra }) as Promise<any>;
 async function prepare(mode = 'instant') { return command('prepare', { mode, cert, key }); }
 async function stage(g: any, origin = 'https://first.trycloudflare.com') { return command('stage', { generation: g.generation, origin }); }
 async function commit(g: any, proof: any) { return command('commit', { generation: g.generation, proof: proof.expectedResponse }); }
 function open(g: any, route: string, options: { host?: string; method?: string; headers?: Record<string, string>; body?: unknown } = {}) {
-  const body = options.body === undefined ? undefined : JSON.stringify(options.body);
+  const body = options.body === undefined ? undefined : (typeof options.body === 'string' ? options.body : JSON.stringify(options.body));
   return new Promise<import('node:http').IncomingMessage>((resolve, reject) => {
     const req = https.request(g.ingressUrl + route, {
       ca: cert, servername: 'ingress.fixture', agent: false, method: options.method ?? 'GET',
@@ -97,8 +97,8 @@ test('public origin parser rejects normalization tricks and Instant extra labels
 });
 
 test('staging, auth, scopes, OAuth, streaming and retirement over verified loopback TLS', { timeout: 20000 }, async () => {
-  await assert.rejects(ingress.action({ protocol: 2, instance: ingress.instance, operation: 'prepare' }));
-  await assert.rejects(ingress.action({ protocol: 1, instance: 'wrong', operation: 'prepare' }));
+  await assert.rejects(ingress.action({ protocol: 99, instance: ingress.instance, operation: 'prepare' }));
+  await assert.rejects(ingress.action({ protocol: 2, instance: 'wrong', operation: 'prepare' }));
   ready = false; await assert.rejects(prepare()); ready = true;
   const g = await prepare(); const proof = await stage(g);
   assert.equal((await request(g, '/api/info')).status, 503);
@@ -161,6 +161,22 @@ test('staging, auth, scopes, OAuth, streaming and retirement over verified loopb
   const secondCode = new URL(secondConsent.json().redirect).searchParams.get('code');
   const mismatchedResource = await request(g, '/oauth/token', { method: 'POST', body: { ...exchange, code: secondCode, resource: params.resource + '/' } });
   assert.equal(mismatchedResource.json().error, 'invalid_target');
+  for (const resource of [null, false, 0, '', [], {}, ['https://first.trycloudflare.com/mcp']]) {
+    const consent = (await request(g, '/api/oauth/authorize', { method: 'POST', headers: { cookie, origin: 'https://first.trycloudflare.com' }, body: params })).json();
+    const code = new URL(consent.redirect).searchParams.get('code');
+    const rejected = await request(g, '/oauth/token', { method: 'POST', body: { ...exchange, code, resource } });
+    assert.equal(rejected.status, 400); assert.equal(rejected.json().access_token, undefined);
+  }
+  for (const resource of ['', 'https://first.trycloudflare.com', 'null', 'false']) {
+    const consent = (await request(g, '/api/oauth/authorize', { method: 'POST', headers: { cookie, origin: 'https://first.trycloudflare.com' }, body: params })).json();
+    const code = new URL(consent.redirect).searchParams.get('code');
+    const rejected = await request(g, '/oauth/token', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ ...exchange, code: code!, resource }).toString() });
+    assert.equal(rejected.status, 400); assert.equal(rejected.json().access_token, undefined);
+  }
+  const formConsent = (await request(g, '/api/oauth/authorize', { method: 'POST', headers: { cookie, origin: 'https://first.trycloudflare.com' }, body: params })).json();
+  const formGrant = (await request(g, '/oauth/token', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ ...exchange, code: new URL(formConsent.redirect).searchParams.get('code')!, resource: params.resource }).toString() })).json();
+  assert.ok(formGrant.access_token);
+  assert.equal((await request(g, '/api/me', { headers: { authorization: 'Bearer ' + formGrant.access_token } })).status, 401);
   const token = (await request(g, '/oauth/token', { method: 'POST', body: exchange })).json().access_token;
   assert.ok(token);
   assert.equal((await request(g, '/mcp', { method: 'POST', body: rpc, headers: { authorization: 'Bearer ' + token } })).status, 200);
@@ -193,7 +209,7 @@ test('staging, auth, scopes, OAuth, streaming and retirement over verified loopb
   const next = await prepare('stable'); const nextProof = await stage(next, 'https://replacement.example.com');
   const closed = new Promise<void>(resolve => stream.once('close', resolve)); stream.on('error', () => {});
   await commit(next, nextProof); await closed;
-  await assert.rejects(request(stable, '/api/info', { host: 'stable.example.com' }));
+  assert.equal((await request(stable, '/api/info', { host: 'stable.example.com' })).status, 421);
   await assert.rejects(command('revoke', { generation: stable.generation }));
   assert.equal(ingress.status().generation, next.generation);
   await command('revoke', { generation: next.generation });
@@ -235,8 +251,8 @@ test('owned runtime advertises the versioned IPC, requires setup, and revokes in
     }
     assert.match(output, /Switchboard listening/);
     let status = (await ipc('status')).result;
-    assert.equal(status.ready, false); assert.equal(status.sharing.protocol, 1);
-    const payload = { protocol: 1, instance: status.sharing.instance, operation: 'prepare', mode: 'instant', cert, key };
+    assert.equal(status.ready, false); assert.equal(status.sharing.protocol, 2);
+    const payload = { protocol: 2, instance: status.sharing.instance, operation: 'prepare', mode: 'instant', cert, key };
     assert.ok((await ipc('public-sharing', payload)).error);
     const setup = (await ipc('bootstrap')).result.setupUrl;
     assert.ok(setup);

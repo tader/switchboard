@@ -123,8 +123,9 @@ async function resolveClient(clientId: string, redirectUri: string): Promise<Cli
 }
 
 /** Resolves an exact resource indicator (RFC 8707); only Switchboard itself and its MCP endpoint are known resources. */
-function audienceFor(resource?: string): string | null | undefined {
-  if (!resource) return null;
+function audienceFor(resource?: unknown): string | null | undefined {
+  if (resource === undefined) return null;
+  if (typeof resource !== 'string' || !resource) return undefined;
   if (resource === MCP_RESOURCE()) return 'mcp';
   if (resource === config.publicUrl) return null;
   return undefined;
@@ -231,8 +232,8 @@ tokenEndpoint.post('/', async (c) => {
   const challenge = crypto.createHash('sha256').update(p.code_verifier ?? '').digest('base64url');
   if (!p.code_verifier || challenge !== row.code_challenge) return fail('invalid_grant', 'code_verifier does not match');
   // RFC 8707: the token request names the same resource as the authorization request.
-  const resource = p.resource ?? row.resource ?? undefined;
-  if (row.resource && p.resource && p.resource !== row.resource) return fail('invalid_target', 'resource does not match the authorization request');
+  const resource = row.resource ?? undefined; // Audience is bounded by the stored consent.
+  if (Object.hasOwn(p, 'resource') && (typeof p.resource !== 'string' || !p.resource || p.resource !== (row.resource ?? config.publicUrl))) return fail('invalid_target', 'resource does not match the authorization request');
   const audience = audienceFor(resource);
   if (audience === undefined) return fail('invalid_target', `Unknown resource ${resource}`);
   const user = getUser(row.user_id);
