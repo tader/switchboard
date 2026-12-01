@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.0](https://github.com/tader/switchboard/compare/v0.18.1...v0.19.0) (2026-12-01)
+
+
+### Features
+
+* add authenticated Cloudflare desktop sharing ([0181dee](https://github.com/tader/switchboard/commit/0181dee76d370bb18b50d6873927a92a3cad14ff))
+
 ## [0.18.1](https://github.com/tader/switchboard/compare/v0.18.0...v0.18.1) (2026-12-01)
 
 
