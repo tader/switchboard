@@ -10,10 +10,11 @@ import { attachWebSocketProxy } from './websocket-proxy.ts';
 import { accessChanged } from './access-events.ts';
 import { run } from './db.ts';
 
-import { SHARING_PROTOCOL, type SharingCapabilities, type SharingStatus } from '../shared/public-sharing.ts';
+import { SHARING_PROTOCOL, STABLE_ENDPOINT_RECOVERY_CODE, type SharingCapabilities, type SharingStatus } from '../shared/public-sharing.ts';
 export { SHARING_PROTOCOL } from '../shared/public-sharing.ts';
 export const PROBE_PATH = '/.well-known/switchboard-ingress-proof';
 const random = () => randomBytes(32).toString('base64url');
+const recoveryError = () => Object.assign(Error('Stable endpoint requires local recovery'), { code: STABLE_ENDPOINT_RECOVERY_CODE });
 const error = (code: string, status = 409) => Response.json({ error: code }, { status, headers: { 'cache-control': 'no-store' } });
 export function sharingOrigin(value: unknown, mode: 'instant' | 'stable'): string {
   if (typeof value !== 'string' || value.length > 253) throw Error('Invalid public origin');
@@ -49,7 +50,7 @@ export class PublicIngress {
   constructor(app: FetchApp, ready: () => boolean) { this.app = app; this.ready = ready; }
   capabilities(): SharingCapabilities {
     return { protocol: SHARING_PROTOCOL, instance: this.instance, modes: ['instant', 'stable'],
-      ingress: 'loopback-tls', proof: 'manager-https-v2', instantSse: false };
+      ingress: 'loopback-tls', proof: 'manager-https-v2', instantSse: false, priorityStop: true };
   }
   status(): SharingStatus {
     const g = this.active;
@@ -124,13 +125,29 @@ export class PublicIngress {
     const cert = new X509Certificate(input.cert);
     if (Date.parse(cert.validTo) <= Date.now() || Date.parse(cert.validFrom) > Date.now()) throw Error('TLS identity expired');
     const stable = input.mode === 'stable';
-    if (stable && this.stableListener) {
-      if (cert.fingerprint256 !== this.stableListener.fingerprint) throw Error('Stable TLS identity changed');
-      return this.stableListener;
-    }
     const file = path.join(config.dataDir, 'public-ingress.json');
-    const saved = stable && fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : undefined;
-    if (saved && (saved.version !== 1 || !Number.isInteger(saved.port) || saved.port < 1 || saved.port > 65535 || saved.fingerprint256 !== cert.fingerprint256)) throw Error('Stable endpoint requires local recovery');
+    let hasMetadata = false;
+    let saved: { version: 1; port: number; fingerprint256: string } | undefined;
+    if (stable) {
+      let info: fs.Stats | undefined;
+      try { info = fs.lstatSync(file); }
+      catch (e: any) { if (e.code !== 'ENOENT') throw recoveryError(); }
+      if (info) {
+        hasMetadata = true;
+        if (!info.isFile() || info.size > 4096) throw recoveryError();
+        try {
+          const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+          if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 3 || value.version !== 1
+              || !Number.isInteger(value.port) || value.port < 1 || value.port > 65535
+              || value.fingerprint256 !== cert.fingerprint256) throw recoveryError();
+          saved = value;
+        } catch { throw recoveryError(); }
+      }
+      if (this.stableListener) {
+        if (!hasMetadata || saved!.port !== this.stableListener.port || cert.fingerprint256 !== this.stableListener.fingerprint) throw recoveryError();
+        return this.stableListener;
+      }
+    }
     const server = createServer({ cert: input.cert, key: input.key, minVersion: 'TLSv1.2' });
     const listener: Listener = { server, sockets: new Set(), port: 0, fingerprint: cert.fingerprint256, stable };
     server.on('connection', socket => { listener.sockets.add(socket); socket.once('close', () => listener.sockets.delete(socket)); });
@@ -162,10 +179,10 @@ export class PublicIngress {
       listener.port = (server.address() as import('node:net').AddressInfo).port;
       if (this.stopped) throw Error('Sharing stopped');
       if (stable) {
-        if (!saved) {
-          const temp = `${file}.${randomUUID()}.tmp`;
-          try { fs.writeFileSync(temp, JSON.stringify({ version: 1, port: listener.port, fingerprint256: cert.fingerprint256 }), { mode: 0o600 }); fs.renameSync(temp, file); }
-          finally { fs.rmSync(temp, { force: true }); }
+        if (!hasMetadata) {
+          // Exclusive creation also preserves a file introduced while listen() was pending.
+          try { fs.writeFileSync(file, JSON.stringify({ version: 1, port: listener.port, fingerprint256: cert.fingerprint256 }), { mode: 0o600, flag: 'wx' }); }
+          catch { throw recoveryError(); }
         }
         this.stableListener = listener;
       }

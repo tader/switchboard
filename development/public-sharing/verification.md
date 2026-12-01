@@ -2,11 +2,11 @@
 
 Validated against baseline core commit `3c63556`, before desktop integration.
 
-- Node 24.23.0 full suite: 338 tests, 325 passed, 13 platform/feature skips, zero
+- Node 24.23.0 full suite: 344 tests, 331 passed, 13 platform/feature skips, zero
   failures. The public-sharing fixtures use real loopback TLS and include a
   forked production core, PKCE, scoped API/MCP, plugin callback isolation and
   late completion, streaming rotation, and authenticated WebSocket retirement.
-- Focused production regressions: 23 passed. In addition to the original five
+- Focused production regressions: 29 passed. In addition to the original five
   ingress cases, the actual native newline bridge exercises a fixed Stable rule
   through Stop/Start and core restart, same-helper recovery in both modes, fresh
   proof cancellation, and priority Stop during an updater tick and rotation. A deliberately delayed
@@ -20,8 +20,16 @@ Validated against baseline core commit `3c63556`, before desktop integration.
   preserve MCP-only consent. The production contracts event route returns the
   same authorized Instant error and keeps Stable streaming. Fresh and existing
   database bootstrap purposes remain private.
+- Four historical bridge/core pairings run over real native pipes. Only the
+  current v2 bridge and core affirm both priority-Stop capabilities and enable
+  Start/autostart; all four preserve local readiness. The v1 bridge's correlated
+  sharing response does not enable sharing without its own bridge capability.
+- Stable endpoint tests preserve exact invalid-file bytes for falsey JSON,
+  malformed JSON, schema errors and a file introduced during allocation. The
+  recovery code survives both core IPC and the actual newline bridge. Valid
+  formatting and the saved endpoint remain unchanged.
 - Server TypeScript and production Web App build pass.
-- Chrome browser checks on the built app, using synthetic public-origin requests
+- Prior Chrome browser checks on the built app, using synthetic public-origin requests
   forwarded to the real loopback TLS listener: admin login works locally and
   publicly; public update navigation is absent while local navigation remains.
   Inspected wide/light (1440×900) and narrow/dark (390×844) screenshots; no
@@ -45,5 +53,7 @@ Re-review should focus on the fixed Stable endpoint/TLS identity, retained-helpe
 proof renewal, priority Stop and queued-work fences, consent-bound token audiences,
 pre-peer credential filtering, private bootstrap and origin-bound flow handling.
 The draft v1 contract is superseded by v2; desktop integrations remain parked
-until independent review accepts the revised commit. The PR stays draft
+until independent review accepts the revised commit. The current review also
+checks independent bridge/core capability negotiation and strict endpoint-file
+preservation. The PR stays draft
 until that review and the desktop contract handoff are accepted.

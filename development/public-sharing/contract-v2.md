@@ -8,8 +8,33 @@ No Cloudflare credential enters core. No new HTTP management endpoint exists.
 ## Capability and IPC envelopes
 
 The existing private Node IPC `local-manager` action `status` returns an optional
-`sharing` object. Require `sharing.protocol === 2` and an exact supported mode
-before enabling Start. Protocol v1 is the superseded draft and must not enable
+`sharing` object, including `protocol:2` and `priorityStop:true`. The bridge
+independently attaches `sharingBridge:{protocol:2,priorityStop:true}` to its own
+newline messages (`started`, `status`, correlated replies and errors). Core
+never supplies this top-level bridge field; the bridge writes it after any
+forwarded core fields.
+
+Before **manual Start or saved autostart**, require affirmative support from
+both processes. Use `supportsPublicSharing(snapshot.sharingBridge,
+snapshot.sharing)` from `shared/public-sharing.ts`, and check readiness and the
+selected mode in the core's advertised modes. Missing fields, non-boolean
+flags, protocol mismatch, or an unknown bridge disable both Start and autostart
+and clear Copy values while preserving local service. A `started` handshake
+alone does not supply core support; wait for a fresh `status`. A core update
+can replace the child while the original bridge remains running, so never
+infer bridge support from `sharing.protocol` or a successful sharing reply.
+The current bridge also checks fresh core capabilities before preparing a route
+or renewing proof.
+
+| Bridge | Core | Start / autostart | Local readiness |
+| --- | --- | --- | --- |
+| Current v2 | Baseline | Disabled | Available |
+| Baseline | Current v2 | Disabled | Available |
+| Superseded v1 | Current v2 | Disabled, even after correlated success | Available |
+| Current v2 | Current v2 | Enabled after affirmative capability checks | Available |
+
+Require an exact supported mode before activation. Protocol v1 is the
+superseded draft and must not enable
 public sharing. Missing capability, an unknown version, an unknown action,
 a timeout or an IPC error leaves public sharing unavailable; local operation
 continues. Do not retry using an HTTP management endpoint.
@@ -51,7 +76,15 @@ Stop, helper replacement, mode switch or loss of the private pipe.
    subsequent starts need only the connector credential. Stable rotation shares
    this endpoint while each exact hostname has independent generation admission.
    Port conflict, corrupt metadata or changed certificate fails closed; core
-   never silently allocates another Stable port. Recover the endpoint/identity
+   never silently allocates another Stable port. Allocation occurs only when
+   the metadata path is absent. Any existing value that fails the schema
+   (including JSON `null`, `false`, `0`, strings, arrays, missing/wrong fields,
+   unknown fields or malformed JSON) returns
+   `code:"stable_endpoint_recovery_required"` and preserves the file byte for
+   byte. This recovery code is retained through core IPC and the newline bridge.
+   Do not automatically delete, rewrite or retry allocation over the file.
+   Exclusive creation also rejects a file introduced while allocation is pending.
+   Valid metadata is reused without rewriting its formatting. Recover the endpoint/identity
    through local owner maintenance before starting again.
    No application traffic is admitted yet. Preparation and proof expire in
    60 seconds; failed preparation must stop the owned connector.
@@ -203,7 +236,7 @@ Run with the project's Node 24 runtime and OpenSSL on PATH:
 ```sh
 npm ci
 npm run typecheck
-node --test test/public-ingress.test.ts test/public-sharing-bridge.test.ts test/public-proxy.test.ts test/contracts-api.test.ts
+node --test test/public-sharing-compatibility.test.ts test/public-ingress.test.ts test/public-sharing-bridge.test.ts test/public-proxy.test.ts test/contracts-api.test.ts
 npm test
 npm ci --prefix web
 npm run build --prefix web
@@ -225,6 +258,12 @@ The proxy fixture runs two real peer cores, inspects serialized service headers,
 leaves SSE upstreams open, tests scoped absolute-URL proxy requests and verifies
 reconnect/manual overrides and origin-bound cancellation via production routes.
 The contracts fixture checks the production event-route error and Stable stream.
+The compatibility fixture runs all four pairings with frozen historical source
+snapshots (provenance in `test/fixtures/public-sharing/README.md`) and proves that
+only affirmative v2/v2 supports Start/autostart while every pairing keeps local
+readiness. The metadata regressions check falsey JSON, malformed values, schema
+errors, valid formatting preservation and a file-creation race, both in core
+and through the production bridge recovery-error path.
 
 Desktop consumers must additionally exercise their announcement parser,
 public HTTPS verifier (redirect, TLS failure, wrong installation, late success),

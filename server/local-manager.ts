@@ -1,4 +1,5 @@
 import type { PublicIngress } from './public-ingress.ts';
+import { STABLE_ENDPOINT_RECOVERY_CODE } from '../shared/public-sharing.ts';
 import { createLocalRecoveryInvite, ensureAdmin, listUsers } from './users.ts';
 import { one } from './db.ts';
 import { localUpdateControl, lifecycle } from './updates/control.ts';
@@ -49,6 +50,11 @@ export function startLocalManager(setupUrl?: string) {
       else if (ready && ['pair', 'check', 'update', 'cancel'].includes(message.action)) result = await localUpdateControl(message.action);
       else throw Error('Action unavailable');
       process.send?.({ kind: 'local-manager', id: message.id, result });
-    } catch { process.send?.({ kind: 'local-manager', id: message.id, error: 'Local manager action unavailable' }); }
+    } catch (error: any) {
+      const recovery = message.action === 'public-sharing' && error?.code === STABLE_ENDPOINT_RECOVERY_CODE;
+      process.send?.({ kind: 'local-manager', id: message.id,
+        error: recovery ? 'Stable endpoint requires local recovery' : 'Local manager action unavailable',
+        ...(recovery ? { code: STABLE_ENDPOINT_RECOVERY_CODE } : {}) });
+    }
   });
 }

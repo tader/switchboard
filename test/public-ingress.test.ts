@@ -368,3 +368,35 @@ test('public WebSocket proxy authenticates in its origin and closes established 
     await new Promise<void>(resolve => upstream.close(() => resolve()));
   }
 });
+
+test('Stable metadata: invalid existing values and creation races preserve exact bytes and require recovery', async () => {
+  const file = path.join(dir, 'public-ingress.json');
+  const original = fs.readFileSync(file), valid = JSON.parse(original.toString());
+  const invalid = ['', 'null\n', ' false \r\n', '0', 'true', '""', '"endpoint"', '[]', '[{}]', '{}', '{',
+    JSON.stringify({ ...valid, version: 0 }), JSON.stringify({ ...valid, port: '8770' }),
+    JSON.stringify({ ...valid, port: 0 }), JSON.stringify({ ...valid, port: 65536 }), JSON.stringify({ ...valid, port: 1.5 }),
+    JSON.stringify({ ...valid, fingerprint256: 'wrong' }), JSON.stringify({ ...valid, extra: true })];
+  const recovery = (error: any) => error?.code === 'stable_endpoint_recovery_required' && /local recovery/.test(error.message);
+  try {
+    for (const raw of invalid) {
+      const bytes = Buffer.from(raw); fs.writeFileSync(file, bytes);
+      const core = new PublicIngress(r => app.fetch(r), () => true);
+      try {
+        await assert.rejects(core.action({ protocol: 2, instance: core.instance, operation: 'prepare', mode: 'stable', cert, key }), recovery);
+        assert.deepEqual(fs.readFileSync(file), bytes); assert.equal(core.status().state, 'off');
+      } finally { core.stop(); }
+    }
+    fs.unlinkSync(file);
+    const core = new PublicIngress(r => app.fetch(r), () => true);
+    try {
+      const preparation = core.action({ protocol: 2, instance: core.instance, operation: 'prepare', mode: 'stable', cert, key });
+      // A file introduced while the ephemeral listener is opening must not be replaced either.
+      const bytes = Buffer.from(' null \r\n'); fs.writeFileSync(file, bytes);
+      await assert.rejects(preparation, recovery); assert.deepEqual(fs.readFileSync(file), bytes);
+    } finally { core.stop(); }
+    const formatted = Buffer.from(JSON.stringify(valid, null, 2) + '\n'); fs.writeFileSync(file, formatted);
+    const restarted = await prepare('stable');
+    assert.equal(new URL(restarted.ingressUrl).port, String(valid.port));
+    assert.deepEqual(fs.readFileSync(file), formatted); await command('revoke', { generation: restarted.generation });
+  } finally { fs.writeFileSync(file, original); }
+});

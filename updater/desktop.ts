@@ -1,5 +1,6 @@
 /** Native hosts speak newline JSON on private pipes. stdout never contains logs. */
 import readline from 'node:readline';
+import { SHARING_BRIDGE_CAPABILITIES, STABLE_ENDPOINT_RECOVERY_CODE, supportsPublicSharing } from '../shared/public-sharing.ts';
 import { finishNativeRetention, nativeRetentionVersion } from './native-retention.ts';
 import { Controller, acquireController, type Settings } from './engine.ts';
 
@@ -8,7 +9,7 @@ let latestStatus: any;
 let sharingEpoch = 0;
 const urgentWork = new Set<Promise<void>>();
 const pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
-function emit(value: unknown) { process.stdout.write(JSON.stringify(value) + '\n'); }
+function emit(value: object) { process.stdout.write(JSON.stringify({ ...value, sharingBridge: SHARING_BRIDGE_CAPABILITIES }) + '\n'); }
 async function ipc(action: string, userId?: string, payload?: unknown) {
   const c = controller?.child; if (!c?.connected) throw Error('Server is not connected');
   const id = ++sequence;
@@ -20,7 +21,7 @@ async function start(s: Settings) {
   // The native host supplies validated settings over a private pipe, never argv.
   s.instance = 'local-manager'; s.mode = 'runtime';
   release = acquireController(s); controller = new Controller(s);
-  controller.onMessage = message => { if (message?.kind !== 'local-manager') return; const p = pending.get(message.id); pending.delete(message.id); if (message.error) p?.reject(Error(message.error)); else p?.resolve(message.result); };
+  controller.onMessage = message => { if (message?.kind !== 'local-manager') return; const p = pending.get(message.id); pending.delete(message.id); if (message.error) p?.reject(Object.assign(Error(message.error), message.code === STABLE_ENDPOINT_RECOVERY_CODE ? { code: message.code } : {})); else p?.resolve(message.result); };
   starting = true;
   try {
     await controller.recover();
@@ -55,10 +56,19 @@ async function sharingRequest(m: any, epoch: number) {
   const urgent = ['stop', 'revoke', 'suspend'].includes(m.payload?.operation);
   try {
     if ((!urgent && (busy || epoch !== sharingEpoch)) || stopping || quitting) throw Error('Busy or cancelled');
+    if (!urgent && m.payload?.operation !== 'status') {
+      const core = await ipc('sharing-status');
+      if (!supportsPublicSharing(SHARING_BRIDGE_CAPABILITIES, core) || epoch !== sharingEpoch) throw Error('Sharing contract unavailable');
+    }
     const result = await ipc('public-sharing', undefined, m.payload);
     if (epoch !== sharingEpoch) throw Error('Sharing result cancelled');
     emit({ event: 'sharing-result', requestId: m.requestId, ...result });
-  } catch { emit({ event: 'sharing-result', requestId: m.requestId, error: 'Sharing unavailable. Update Switchboard or retry when it is idle.' }); }
+  } catch (error: any) {
+    const recovery = error?.code === STABLE_ENDPOINT_RECOVERY_CODE;
+    emit({ event: 'sharing-result', requestId: m.requestId,
+      error: recovery ? 'Stable endpoint requires local recovery' : 'Sharing unavailable. Update Switchboard or retry when it is idle.',
+      ...(recovery ? { code: STABLE_ENDPOINT_RECOVERY_CODE } : {}) });
+  }
 }
 function trackUrgent(task: Promise<void>) { urgentWork.add(task); void task.finally(() => urgentWork.delete(task)); }
 lines.on('line', line => {

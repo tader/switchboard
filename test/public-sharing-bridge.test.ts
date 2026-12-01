@@ -10,6 +10,7 @@ import readline from 'node:readline';
 import { spawn, execFileSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { once } from 'node:events';
+import { supportsPublicSharing } from '../shared/public-sharing.ts';
 import { pathToFileURL } from 'node:url';
 
 const repo = path.resolve(import.meta.dirname, '..');
@@ -101,6 +102,7 @@ const tick=Controller.prototype.tick; Controller.prototype.tick=async function()
     }
     send({ action: 'status' }); const status = await wait(e => e.event === 'status');
     identity = { protocol: 2, instance: status.sharing.instance }; assert.equal(status.sharing.protocol, 2);
+    assert.equal(supportsPublicSharing(status.sharingBridge, status.sharing), true);
     return started;
   };
   const prove = async (g: any, host: string) => {
@@ -170,6 +172,18 @@ const tick=Controller.prototype.tick; Controller.prototype.tick=async function()
     assert.equal((await sharing('stop')).state, 'off');
     fs.writeFileSync(resumeStatus, '');
     const staleStatus = await wait(e => e.event === 'status'); assert.equal(staleStatus.sharing?.urls, undefined);
+    const metadata = path.join(settings.dataDir, 'public-ingress.json');
+    const savedMetadata = fs.readFileSync(metadata);
+    try {
+      for (const raw of ['null\n', ' false \r\n', '0', '""', '[]', '{}', '{']) {
+        const bytes = Buffer.from(raw); fs.writeFileSync(metadata, bytes);
+        const failed = await sharing('prepare', { mode: 'stable', cert, key });
+        assert.equal(failed.code, 'stable_endpoint_recovery_required'); assert.match(failed.error, /local recovery/);
+        assert.equal(failed.generation, undefined); assert.deepEqual(fs.readFileSync(metadata), bytes);
+        assert.equal((await sharing('status')).state, 'off');
+        assert.equal((await fetch(base + '/readyz')).status, 200);
+      }
+    } finally { fs.writeFileSync(metadata, savedMetadata); }
     // The local service remains usable after public Stop.
     assert.equal((await fetch(base + '/readyz')).status, 200);
   } finally {
