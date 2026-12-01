@@ -42,7 +42,8 @@ test('native pipe: unchanged Stable rule across Stop/Start and core restart, ret
   const corePreload = path.join(root, 'status-delay.mjs');
   fs.writeFileSync(corePreload, `import fs from 'node:fs'; const send=process.send; if(send)process.send=function(m,...args){if(m.kind==='local-manager'&&m.result?.sharing?.state==='online'&&fs.existsSync(${JSON.stringify(holdStatus)})&&!fs.existsSync(${JSON.stringify(resumeStatus)})){fs.writeFileSync(${JSON.stringify(statusHeld)},'');const t=setInterval(()=>{if(fs.existsSync(${JSON.stringify(resumeStatus)})){clearInterval(t);send.call(process,m,...args);}},10);return true;}return send.call(process,m,...args);};`);
   const preload = path.join(root, 'tick.mjs');
-  fs.writeFileSync(preload, `import fs from 'node:fs'; import {Controller} from ${JSON.stringify(pathToFileURL(path.join(repo, 'updater/engine.ts')).href)};
+  fs.writeFileSync(preload, `import fs from 'node:fs'; import readline from 'node:readline'; import {Controller} from ${JSON.stringify(pathToFileURL(path.join(repo, 'updater/engine.ts')).href)};
+readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line);if(m.action==='public-sharing')process.stdout.write(JSON.stringify({event:'fixture-request-read',requestId:m.requestId})+'\\n');});
 const tick=Controller.prototype.tick; Controller.prototype.tick=async function(){
  if(fs.existsSync(${JSON.stringify(hold)})&&!fs.existsSync(${JSON.stringify(resume)})){
  process.stdout.write(JSON.stringify({event:'fixture-tick-held'})+'\\n');
@@ -139,7 +140,16 @@ const tick=Controller.prototype.tick; Controller.prototype.tick=async function()
       const host: string = mode === 'stable' ? rule.hostname : 'retained.trycloudflare.com'; const target = g.ingressUrl;
       assert.equal((await sharing('suspend', { generation: g.generation })).state, 'suspended');
       assert.equal((await tls(target, host)).status, 503);
-      const proof = await sharing('recover', { generation: g.generation });
+      // Force recovery to arrive while the real bridge is inside an updater tick.
+      fs.rmSync(resume, { force: true }); fs.writeFileSync(hold, '');
+      await wait(e => e.event === 'fixture-tick-held');
+      const recovering = sharing('recover', { generation: g.generation });
+      await wait(e => e.event === 'fixture-request-read' && e.requestId === 'sharing-' + sequence);
+      assert.equal((await tls(target, host)).status, 503);
+      assert.equal(events.some(e => e.event === 'sharing-result' && e.requestId === 'sharing-' + sequence), false, 'recovery must wait for the tick');
+      fs.writeFileSync(resume, ''); await wait(e => e.event === 'fixture-tick-released');
+      const proof = await recovering;
+      assert.ok(proof.expectedResponse, JSON.stringify(proof));
       assert.equal((await tls(target, host)).status, 503);
       const u = new URL(proof.probeUrl); assert.equal((await tls(target, host, u.pathname + u.search)).text, proof.expectedResponse);
       assert.equal((await sharing('commit', { generation: g.generation, proof: proof.expectedResponse })).state, 'online');
@@ -154,17 +164,20 @@ const tick=Controller.prototype.tick; Controller.prototype.tick=async function()
     g = await sharing('prepare', { mode: 'stable', cert, key }); await prove(g, rule.hostname);
     const candidate = await sharing('prepare', { mode: 'stable', cert, key });
     const proof = await sharing('stage', { generation: candidate.generation, origin: 'https://replacement.example.test' });
-    fs.writeFileSync(hold, ''); await wait(e => e.event === 'fixture-tick-held');
+    fs.rmSync(resume, { force: true }); fs.writeFileSync(hold, ''); await wait(e => e.event === 'fixture-tick-held');
     // Queue delayed commit behind the urgent Stop while the real bridge is busy in its tick.
     send({ action: 'public-sharing', requestId: 'stop-during-tick', payload: { ...identity, operation: 'stop' } });
-    send({ action: 'public-sharing', requestId: 'late-commit', payload: { ...identity, operation: 'commit', generation: candidate.generation, proof: proof.expectedResponse } });
-    assert.equal((await wait(e => e.requestId === 'stop-during-tick')).state, 'off');
-    assert.ok((await wait(e => e.requestId === 'late-commit')).error);
+    assert.equal((await wait(e => e.event === 'sharing-result' && e.requestId === 'stop-during-tick')).state, 'off');
     send({ action: 'status' }); const duringTick = await wait(e => e.event === 'status');
     assert.equal(duringTick.sharing.state, 'off'); assert.equal(duringTick.sharing.urls, undefined);
     assert.equal((await providerRequest()).status, 421);
     assert.equal((await tls(g.ingressUrl, 'replacement.example.test')).status, 421);
+    send({ action: 'public-sharing', requestId: 'late-commit', payload: { ...identity, operation: 'commit', generation: candidate.generation, proof: proof.expectedResponse } });
+    await wait(e => e.event === 'fixture-request-read' && e.requestId === 'late-commit');
+    send({ action: 'public-sharing', requestId: 'cancel-queued-commit', payload: { ...identity, operation: 'stop' } });
+    assert.equal((await wait(e => e.event === 'sharing-result' && e.requestId === 'cancel-queued-commit')).state, 'off');
     fs.writeFileSync(resume, ''); await wait(e => e.event === 'fixture-tick-released');
+    assert.ok((await wait(e => e.event === 'sharing-result' && e.requestId === 'late-commit')).error);
     g = await sharing('prepare', { mode: 'stable', cert, key }); await prove(g, rule.hostname);
     // A pre-Stop status snapshot arriving after the acknowledgement must not restore URLs.
     fs.writeFileSync(holdStatus, ''); send({ action: 'status' });

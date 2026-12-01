@@ -7,6 +7,8 @@ import { Controller, acquireController, type Settings } from './engine.ts';
 let controller: Controller | undefined, release: (() => void) | undefined, quitting = false, busy = false, stopping = false, starting = false, sequence = 0;
 let latestStatus: any;
 let sharingEpoch = 0;
+let sharingActive = false;
+let updaterWork: Promise<void> = Promise.resolve();
 const urgentWork = new Set<Promise<void>>();
 const pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
 function emit(value: object) { process.stdout.write(JSON.stringify({ ...value, sharingBridge: SHARING_BRIDGE_CAPABILITIES }) + '\n'); }
@@ -54,7 +56,11 @@ let work = Promise.resolve();
 const lines = readline.createInterface({ input: process.stdin });
 async function sharingRequest(m: any, epoch: number) {
   const urgent = ['stop', 'revoke', 'suspend'].includes(m.payload?.operation);
+  if (!urgent) sharingActive = true;
   try {
+    // Let an active tick finish, then hold off new ticks through the IPC reply.
+    // Retirement still bypasses this wait and fences the queued request.
+    if (!urgent) await updaterWork;
     if ((!urgent && (busy || epoch !== sharingEpoch)) || stopping || quitting) throw Error('Busy or cancelled');
     if (!urgent && m.payload?.operation !== 'status') {
       const core = await ipc('sharing-status');
@@ -68,6 +74,8 @@ async function sharingRequest(m: any, epoch: number) {
     emit({ event: 'sharing-result', requestId: m.requestId,
       error: recovery ? 'Stable endpoint requires local recovery' : 'Sharing unavailable. Update Switchboard or retry when it is idle.',
       ...(recovery ? { code: STABLE_ENDPOINT_RECOVERY_CODE } : {}) });
+  } finally {
+    if (!urgent) sharingActive = false;
   }
 }
 function trackUrgent(task: Promise<void>) { urgentWork.add(task); void task.finally(() => urgentWork.delete(task)); }
@@ -109,18 +117,21 @@ lines.on('line', line => {
   } catch { emit({ event: 'error', message: 'The action could not complete. Check the selected paths, port and recovery journal.' }); }
 }); });
 let attempts = 0;
-const timer = setInterval(async () => {
-  if (quitting || stopping || starting || !controller?.s.token || busy) return;
+const timer = setInterval(() => {
+  if (quitting || stopping || starting || !controller?.s.token || busy || sharingActive) return;
   busy = true;
+  updaterWork = runUpdaterTick();
+}, 2000);
+async function runUpdaterTick() {
   try {
-    await controller.tick();
+    await controller!.tick();
   } catch {
-    if (!controller.childAlive() && controller.journal?.phase !== 'recovery-required') {
+    if (controller && !controller.childAlive() && controller.journal?.phase !== 'recovery-required') {
       if (attempts++ >= 3) { emit({ event: 'server-failed', message: 'The server stopped repeatedly. Inspect logs before starting it again.' }); quitting = true; return; }
       try { await controller.stop(); await controller.start(controller.current(), true); await controller.ready(); await controller.api('open', {}); } catch { emit({ event: 'error', message: 'Server restart failed. Stop and inspect the updater journal.' }); }
     }
   } finally { busy = false; if (quitting) { await stop(); process.exit(0); } }
-}, 2000);
+}
 async function exit() { sharingEpoch++; await ipc('public-sharing-stop').catch(() => {}); quitting = true; if (busy) return; clearInterval(timer); await work; await Promise.all(urgentWork); await stop(); process.exit(0); }
 lines.once('close', () => { void exit(); });
 for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => { void exit(); });

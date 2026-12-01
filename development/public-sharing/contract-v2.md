@@ -53,6 +53,18 @@ owned core's Node IPC as
 Core replies with the existing `{kind,id,result}` / `{kind,id,error}` envelope.
 Normal requests are serialized; retirement bypasses the queue. IDs correlate messages; they are not credentials.
 
+A normal sharing request waits for an active updater tick to finish. While the
+request is waiting or its core IPC is in flight, the bridge starts no new tick.
+An idle updater poll therefore does not produce a busy error or require a desktop
+retry. Stop/revoke/suspend still bypass that wait and invalidate older queued and
+in-flight requests. A tick that replaces the core can invalidate the supplied
+instance; the bridge does not replay a mutation against a replacement process.
+On an error, timeout or lost pipe, discard the unconfirmed result, obtain fresh
+bridge/core capabilities and status, and reconcile the current generation before
+retrying. Do not blindly replay prepare or commit. For a retained helper and
+generation, use suspend/recover and fresh HTTPS proof as described below; after
+core replacement, follow the fresh-generation Start path with its new instance.
+
 Every payload includes `protocol:2` and the current core instance ID. Instance
 IDs change on every core process start. Discard all in-flight results on restart,
 Stop, helper replacement, mode switch or loss of the private pipe.
@@ -253,7 +265,8 @@ private recovery, local operation and owner-disconnect shutdown. The bridge
 fixture drives the actual newline pipe through one unchanged fake provider rule
 and certificate-verified Stable endpoint across Stop/Start and core restart,
 using only a connector credential. It retains the helper for loss/recovery in
-both modes and holds an updater tick during Stop, rotation and delayed commit.
+both modes and deliberately sends recovery while an updater tick is held. It
+also holds a tick during Stop, rotation and queued-commit cancellation.
 The proxy fixture runs two real peer cores, inspects serialized service headers,
 leaves SSE upstreams open, tests scoped absolute-URL proxy requests and verifies
 reconnect/manual overrides and origin-bound cancellation via production routes.

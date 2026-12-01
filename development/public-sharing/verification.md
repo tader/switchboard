@@ -1,5 +1,24 @@
 # Verification
 
+## Updater overlap correction (TDR-70)
+
+Normal sharing requests now wait for the active updater tick and exclude new
+ticks through their IPC completion. Priority retirement remains independent.
+The production pipe fixture holds a tick before recovery in both modes, then
+verifies fresh proof and restored service after release. It also checks that
+Stop acknowledges Off while a commit is waiting and cancels that queued commit.
+The same regression fails against the original `e5d7156` bridge with the reported
+sharing-unavailable error during recovery.
+
+Node 24.23.0 full suite: 344 tests, 331 passed, 13 skipped, zero failures.
+Server typecheck passes. These are local fixtures; no live tunnel was opened.
+Desktop consumers need the updated bridge, with no wire-version change or
+automatic mutation retry for idle polls. After actual core replacement they must
+refresh capabilities/status and start a fresh generation, as the v2 contract
+requires. Independent verification is required before Windows consumes this fix.
+
+## Original ingress verification
+
 Validated against baseline core commit `3c63556`, before desktop integration.
 
 - Node 24.23.0 full suite: 344 tests, 331 passed, 13 platform/feature skips, zero
