@@ -3,7 +3,7 @@ import readline from 'node:readline';
 import { finishNativeRetention, nativeRetentionVersion } from './native-retention.ts';
 import { Controller, acquireController, type Settings } from './engine.ts';
 
-let controller: Controller | undefined, release: (() => void) | undefined, quitting = false, busy = false, stopping = false, sequence = 0;
+let controller: Controller | undefined, release: (() => void) | undefined, quitting = false, busy = false, stopping = false, starting = false, sequence = 0;
 let latestStatus: any;
 const pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
 function emit(value: unknown) { process.stdout.write(JSON.stringify(value) + '\n'); }
@@ -19,10 +19,12 @@ async function start(s: Settings) {
   s.instance = 'local-manager'; s.mode = 'runtime';
   release = acquireController(s); controller = new Controller(s);
   controller.onMessage = message => { if (message?.kind !== 'local-manager') return; const p = pending.get(message.id); pending.delete(message.id); if (message.error) p?.reject(Error(message.error)); else p?.resolve(message.result); };
+  starting = true;
   try {
     await controller.recover();
     if (controller.journal?.phase === 'recovery-required') throw Error('Owner recovery required; inspect the updater journal');
-    await controller.stop(); await controller.start(controller.current(), false);
+    const selected = controller.current();
+    await controller.stop(); await controller.start(selected, false);
     const until = Date.now() + 90000;
     while (true) { try { const r = await fetch(s.appUrl + "/readyz", { signal: AbortSignal.timeout(1000) }); if (r.ok) break; } catch {} if (Date.now() > until) throw Error("Readiness timed out"); await new Promise(r => setTimeout(r, 200)); }
     const bootstrap = await ipc('bootstrap');
@@ -35,8 +37,9 @@ async function start(s: Settings) {
         emit({ event: 'retention-warning' });
       }
     }
-    controller.pruneRuntimeArtifacts();
+    await controller.reconcileRuntimeStartup(selected, () => ipc('status'));
   } catch (e) { await controller.stop().catch(() => {}); controller = undefined; release?.(); release = undefined; throw e; }
+  finally { starting = false; }
 }
 async function stop() {
   if (busy) { quitting = true; emit({ event: 'finishing' }); return; }
@@ -68,7 +71,7 @@ lines.on('line', line => { work = work.then(async () => {
 }); });
 let attempts = 0;
 const timer = setInterval(async () => {
-  if (quitting || stopping || !controller?.s.token || busy) return;
+  if (quitting || stopping || starting || !controller?.s.token || busy) return;
   busy = true;
   try {
     await controller.tick();
