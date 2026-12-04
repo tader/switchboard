@@ -168,12 +168,24 @@ function lease(userId: string, id: string, pluginId: string, parent?: AbortSigna
       const browser = new CDP(executable, dir, { headless: options.headless });
       const abort = () => { void browser.close(); };
       signal.addEventListener('abort', abort, { once: true });
+      let rejectAbort!: () => void;
       try {
         signal.throwIfAborted();
         // Race plugin I/O too: a plugin that ignores cancellation cannot retain the lease.
-        const aborted = new Promise<never>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
-        return await Promise.race([operation(browser, signal), aborted, browser.exit.then(() => { throw new Error('Authentication browser closed'); })]);
-      } finally { signal.removeEventListener('abort', abort); await browser.close(); }
+        const aborted = new Promise<never>((_, reject) => {
+          rejectAbort = () => reject(signal.reason);
+          signal.addEventListener('abort', rejectAbort, { once: true });
+        });
+        const failed = browser.failure.then(error => { throw error; });
+        await Promise.race([browser.ready(), aborted, failed]);
+        signal.throwIfAborted();
+        return await Promise.race([operation(browser, signal), aborted, failed]);
+      } finally {
+        signal.removeEventListener('abort', abort);
+        if (rejectAbort) signal.removeEventListener('abort', rejectAbort);
+        controller.abort(); // End plugin event waits when the lease has settled.
+        await browser.close();
+      }
     });
     // Track queued operations as well as the running browser for hot reload and shutdown.
     const key = randomUUID(); active.set(key, { id, pluginId, parent, controller, done });
