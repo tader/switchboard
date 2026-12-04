@@ -170,6 +170,7 @@ export function Connections() {
                     <AuthIndicator connection={c} service={service} />
                   </div>
                   <PeerConnectionName connection={c} />
+                  <ConnectionPolicyStatus connection={c} service={service} unavailable={!!connections.error} />
                   {c.account?.label && c.account.label !== c.name && <div className="mt-0.5 truncate text-xs text-zinc-500" title={c.account.label}>{c.account.label}</div>}
                   {c.peer && <div className="mt-1 flex min-w-0 items-center gap-1.5 text-xs text-zinc-500 lg:hidden" title={`Peer: ${location}`}><Laptop className="size-3 shrink-0" aria-hidden="true" /><span className="truncate">{location}</span></div>}
                   {c.status !== 'ok' && c.statusMessage && <div className="mt-0.5 truncate text-xs text-rose-600 dark:text-rose-400" title={c.statusMessage}>{c.statusMessage}</div>}
@@ -200,6 +201,7 @@ export function Connections() {
                     {c.account?.label && c.account.label !== c.name && <code className="max-w-full truncate rounded bg-zinc-100 px-1.5 py-px font-mono text-[11.5px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">{c.name}</code>}
                   </div>
                   <PeerConnectionName connection={c} />
+                  <ConnectionPolicyStatus connection={c} service={service} unavailable={!!connections.error} />
                   <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400">
                     <span className="inline-flex min-w-0 max-w-[45%] items-center gap-1 shrink-0" title={c.peer ? `Peer: ${c.peer.name}${c.peer.online ? '' : ' (offline)'}` : 'Local'}>
                       {c.peer ? <Laptop className="size-3 shrink-0" aria-hidden="true" /> : <Server className="size-3 shrink-0" aria-hidden="true" />}
@@ -241,6 +243,14 @@ export function Connections() {
       <ScriptsDialog connection={scripts} onClose={() => setScripts(null)} />
     </>
   );
+}
+
+function ConnectionPolicyStatus({ connection, service, unavailable }: { connection: Connection; service?: Service; unavailable: boolean }) {
+  const policies = connection.connectionPolicyLabels ?? service?.connectionPolicies ?? Object.keys(connection.connectionPolicies ?? {}).map(key => ({ key, label: key }));
+  return <>{policies.map(policy => {
+    const value = unavailable || connection.peer ? undefined : connection.connectionPolicies?.[policy.key];
+    return <div key={policy.key} className="mt-1 text-xs text-zinc-600 dark:text-zinc-400"><span>{policy.label}: {value === undefined ? 'Write status unavailable' : value ? 'Enabled' : 'Disabled'}</span>{value === false && <p className="mt-0.5">Contact your Switchboard administrator to enable writes for this connection.</p>}</div>;
+  })}</>;
 }
 
 function AuthIndicator({ connection: c, service }: { connection: Connection; service?: Service }) {

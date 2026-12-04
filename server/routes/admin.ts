@@ -1,4 +1,6 @@
 import { outputRetentionSettings, setOutputRetention } from '../activity-output.ts';
+import { adminConnectionPolicies, setConnectionPolicy } from '../connection-policies.ts';
+import { acknowledgeConnectionPolicyNotice, connectionPolicyNotice } from '../connection-policy-upgrades.ts';
 import { Hono, type Context } from 'hono';
 import { type Env, requireAdmin, requireUser } from '../auth.ts';
 import { badRequest } from '../http.ts';
@@ -14,6 +16,17 @@ import { createPeerLink, hasConfiguredPeers } from '../peer-settings.ts';
 export const admin = new Hono<Env>();
 admin.use('*', requireUser, requireAdmin);
 
+admin.get('/services/:id/connection-policies', c => {
+  c.header('cache-control', 'no-store');
+  return c.json(adminConnectionPolicies(c.req.param('id')));
+});
+admin.put('/connections/:id/policies/:key', async c => {
+  c.header('cache-control', 'no-store');
+  const body = await c.req.json();
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw badRequest('Expected a JSON object');
+  return c.json(setConnectionPolicy(c.req.param('id'), c.req.param('key'), body.value, body.bindingRevision));
+});
+
 admin.get('/activity-retention', c => { c.header('cache-control', 'no-store'); return c.json(outputRetentionSettings()); });
 admin.put('/activity-retention', async c => {
   c.header('cache-control', 'no-store');
@@ -24,6 +37,7 @@ admin.put('/activity-retention', async c => {
 });
 
 const view = (p: PluginRecord) => ({
+  connectionPolicyNotice: connectionPolicyNotice(p.manifest),
   id: p.id,
   name: p.manifest.name,
   version: p.manifest.version,
@@ -38,7 +52,7 @@ const view = (p: PluginRecord) => ({
   status: p.status,
   error: p.error,
   hasSettings: !!p.manifest.settings?.length,
-  services: p.services.map((s) => ({ id: s.id, name: s.name, methods: s.authMethods.filter((m) => !m.hidden).map((m) => ({ id: m.id, name: m.name, unavailable: m.unavailable })) })),
+  services: p.services.map((s) => ({ id: s.id, name: s.name, connectionPolicies: s.connectionPolicies, methods: s.authMethods.filter((m) => !m.hidden).map((m) => ({ id: m.id, name: m.name, unavailable: m.unavailable })) })),
   icon: pluginIcon(p),
   loadedAt: p.loadedAt,
 });
@@ -127,6 +141,10 @@ admin.patch('/plugins/:id', async (c) => {
 });
 
 admin.get('/plugins/:id/settings', (c) => c.json(plugins.settingsForAdmin(c.req.param('id'))));
+admin.post('/plugins/:id/connection-policy-notice/acknowledge', async c => {
+  acknowledgeConnectionPolicyNotice(plugins.get(c.req.param('id')).manifest, (await pluginRequest(c)).version);
+  return c.json({ ok: true });
+});
 
 admin.put('/plugins/:id/settings', async (c) => {
   await plugins.saveSettings(c.req.param('id'), await c.req.json());

@@ -14,7 +14,7 @@ process.env.SWITCHBOARD_WATCH_PLUGINS = 'false';
 fs.mkdirSync(process.env.SWITCHBOARD_DATA_DIR, { recursive: true });
 const realFetch = globalThis.fetch;
 const catalogUrl = 'https://api.github.com/repos/tader/switchboard-plugins/contents/plugins.json?ref=main';
-interface Fixture { id: string; version?: string; dependencies?: string[]; dependencyVersions?: Record<string, string>; broken?: boolean; atRoot?: boolean }
+interface Fixture { id: string; version?: string; dependencies?: string[]; dependencyVersions?: Record<string, string>; broken?: boolean; atRoot?: boolean; connectionPolicyUpgrade?: PluginManifest['connectionPolicyUpgrade'] }
 interface Release { tag_name: string; published_at: string; draft?: boolean; prerelease?: boolean }
 interface Repo { latest?: string; releases: Release[]; refs: Map<string, string>; files: Map<string, Buffer>; allowed?: string[]; redirect?: string }
 const repos = new Map<string, Repo>();
@@ -35,7 +35,7 @@ async function fixture(repo: string, fixtures: Fixture[], ref = 'HEAD', allowed?
   for (const p of fixtures) {
     const dir = p.atRoot ? root : path.join(root, 'plugins', p.id);
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, 'plugin.json'), JSON.stringify({ id: p.id, name: p.id, version: p.version ?? '1.0.0', dependencies: p.dependencies, dependencyVersions: p.dependencyVersions }));
+    fs.writeFileSync(path.join(dir, 'plugin.json'), JSON.stringify({ id: p.id, name: p.id, version: p.version ?? '1.0.0', dependencies: p.dependencies, dependencyVersions: p.dependencyVersions, connectionPolicyUpgrade: p.connectionPolicyUpgrade }));
     fs.writeFileSync(path.join(dir, 'index.ts'), p.broken ? 'export default () => { throw new Error("fixture activation failure"); };' : 'export default () => ({ exports: { value: 1 } });');
   }
   const out = path.join(tmp, `${sha}.tgz`);
@@ -705,4 +705,26 @@ test('desktop token is a rate-limit fallback restricted to installation flows', 
     catalog = previousCatalog;
     catalogResponse = undefined;
   }
+});
+
+test('version-aware policy advisory survives remembered/batch planning and blocks direct update bypass', async () => {
+  const gh = await import('../server/plugins/github.ts');
+  const { plugins } = await import('../server/plugins/manager.ts');
+  await fixture('owner/policy-upgrade', [{ id: 'policy-upgrade', version: '1.0.0' }]);
+  await gh.install({ repo: 'owner/policy-upgrade' }, { user: alice });
+  await fixture('owner/policy-other', [{ id: 'policy-other' }]);
+  await gh.install({ repo: 'owner/policy-other' }, { user: alice });
+  const upgrade = { version: '2.0.0', legacySetting: 'oldWrites', serviceId: 'fixture-service' };
+  await fixture('owner/policy-upgrade', [{ id: 'policy-upgrade', version: '2.0.0', connectionPolicyUpgrade: upgrade }]);
+  const single = await gh.previewUpdates([{ id: 'policy-upgrade' }], { user: alice });
+  assert.match(single.changes[0].connectionPolicyAdvisory!, /every existing connection/);
+  assert.equal(single.requiresReview, true);
+  const batch = await gh.previewUpdates([{ id: 'policy-upgrade' }, { id: 'policy-other' }], { user: alice });
+  assert.equal(batch.changes.find(c => c.id === 'policy-upgrade')?.connectionPolicyAdvisory, single.changes[0].connectionPolicyAdvisory);
+  assert.equal(batch.changes.find(c => c.id === 'policy-other')?.connectionPolicyAdvisory, undefined);
+  await assert.rejects(gh.update('policy-upgrade', {}, { user: alice }), (e: any) => e.status === 409 && e.code === 'plugin_review_required' && !!e.plan.changes[0].connectionPolicyAdvisory);
+  assert.equal(plugins.get('policy-upgrade').manifest.version, '1.0.0');
+  await gh.applyPlan(batch.planId, { user: alice });
+  const repeated = await gh.previewUpdates([{ id: 'policy-upgrade' }], { user: alice });
+  assert.equal(repeated.changes[0].connectionPolicyAdvisory, undefined);
 });

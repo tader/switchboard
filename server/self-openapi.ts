@@ -72,6 +72,14 @@ export function openapiDocument() {
         get: op('Admin', 'Read output preview retention', { description: 'Returns hours, revision and server-derived capture availability (available and reason). Availability describes the server installation, independent of the viewing client.' }),
         put: op('Admin', 'Set output preview retention', { requestBody: json({ type: 'object', required: ['hours', 'revision'], properties: { hours: { type: 'integer', minimum: 0, default: 4 }, revision: { type: 'string', description: 'Opaque policy revision from the preceding GET, bound to its value and restore epoch; stale revisions return 409 without applying the change.' } } }), description: 'Zero disables and removes stored previews. Shorter values clamp existing deadlines; increases apply to future captures. Request retention is independent.' }),
       },
+      '/api/admin/services/{id}/connection-policies': { get: op('Admin', 'List administrator-managed connection policies', {
+        parameters: [id('Local service ID')], description: 'Returns declared policies and eligible local connections across owners, with safe display identity, bindingRevision and effective booleans. Administrators with full access only. No-store. Unavailable support returns 503.',
+      }) },
+      '/api/admin/connections/{id}/policies/{key}': { put: op('Admin', 'Set one declared connection policy', {
+        parameters: [id('Stable local connection ID'), { name: 'key', in: 'path', required: true, schema: { type: 'string' } }],
+        requestBody: json({ type: 'object', required: ['value', 'bindingRevision'], properties: { value: { type: 'boolean' }, bindingRevision: { type: 'string' } } }),
+        description: 'Full-access administrators only. Strict JSON boolean and current binding revision required. Returns canonical effective policies. Stale binding returns 409, missing local row/key 404, unavailable support 503. Re-read and confirm again after a binding conflict. No-store.',
+      }) },
       '/api/credentials': {
         get: op('Credentials', 'List reusable credentials owned by the full-access caller'),
         post: op('Credentials', 'Promote a connection credential without revealing its secret', { requestBody: json({ type: 'object', required: ['connection', 'name'], properties: { connection: { type: 'string' }, name: { type: 'string' } } }) }),
@@ -210,6 +218,9 @@ export function openapiDocument() {
       },
       '/api/tokens/{id}': { delete: op('Tokens', 'Revoke an API token', { parameters: [id('Token id')] }) },
       '/api/admin/plugins': { get: op('Admin', 'List plugins') },
+      '/api/admin/plugins/{id}/connection-policy-notice/acknowledge': { post: op('Admin', 'Acknowledge a connection policy upgrade notice', {
+        parameters: [id('Plugin id')], requestBody: json({ type: 'object', required: ['version'], properties: { version: { type: 'string' } } }), description: 'Full-access administrators only. Persists notice acknowledgment independently of connection grants; never enables or disables writes.',
+      }) },
       '/api/admin/plugins/community': { get: op('Admin', 'Fetch the live community plugin catalog', { description: 'Fetches all configured public GitHub catalogs on each request. Returns sources and warnings alongside plugins. Earlier lists take precedence for duplicate IDs; unavailable lists are reported while other lists remain usable.' }) },
       '/api/admin/plugins/community/sources': {
         get: op('Admin', 'List curated plugin catalogs', { description: 'Returns the main catalog followed by saved additional catalogs.' }),

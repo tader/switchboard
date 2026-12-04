@@ -160,7 +160,7 @@ export function Console() {
       if (!ctrl.signal.aborted) setResponse(r);
     } catch (e: any) {
       if (e.name !== 'AbortError') {
-        setCallError(e.message);
+        setCallError(e.code === 'WRITES_DISABLED' ? `${e.message} Contact your Switchboard administrator to enable writes for this connection.` : e.message);
         setResponse(null);
       }
     } finally {
@@ -845,6 +845,7 @@ function ResponseView({ response: r, error, sending }: { response: CallResult | 
           { value: 'request', label: 'Request' },
         ]}
       />
+      {r.status === 403 && (parsed?.value?.code === 'WRITES_DISABLED' || parsed?.value?.error?.code === 'WRITES_DISABLED') && <div className="px-3 pt-3 sm:px-4"><Alert tone="amber">Contact your Switchboard administrator to enable writes for this connection.</Alert></div>}
       <div className="scrollbar-thin min-h-0 flex-1 overflow-auto p-3 sm:p-4">
         {tab === 'request' ? (
           <SentRequest request={r.request} />

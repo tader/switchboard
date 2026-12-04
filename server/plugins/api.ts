@@ -4,6 +4,9 @@
 // plugin installed from any repository can use these types without depending on Switchboard.
 
 export interface PluginManifest {
+  /** Declare the release that replaces a legacy global write setting. Used for
+   * pre-update advice and a persisted admin notice; never confers a grant. */
+  connectionPolicyUpgrade?: { version: string; legacySetting: string; serviceId: string };
   id: string;
   name: string;
   version: string;
@@ -62,6 +65,14 @@ export interface PluginContext {
   capabilities?: { deviceQr?: boolean; deviceUpdates?: boolean; deviceBrowser?: boolean; browserProfiles?: boolean; freshLocalBrowserProfiles?: boolean; ownerBootstrapPreflight?: boolean; dedicatedWebSocketCommands?: boolean };
   /** Backend-only authentication browser access, scoped to this plugin’s connections. */
   browserProfiles?: { forConnection(connection: Connection): AuthenticationProfile };
+  /** Backend-only live reader scoped to this plugin's declared local services.
+   * Capture the ID and revision from the trusted auth-hook Connection, never client input.
+   * Recheck immediately before each mutation dispatch; false includes stale/unavailable. */
+  connectionPolicies?: {
+    /** Validate a captured ticket binding even for previews on disabled connections. */
+    isCurrent(serviceId: string, connectionId: string, bindingRevision: string): boolean;
+    isEnabled(serviceId: string, connectionId: string, bindingRevision: string, key: string): boolean;
+  };
   /** Core MCP OAuth discovery and encrypted connect-flow integration. */
   mcp: { oauth(): AuthMethod };
   /** Backend-only, bound to the acting user and consumer source selection. */
@@ -89,6 +100,8 @@ export interface AccountInfo {
 export type ConnectionKind = 'http' | 'mcp';
 
 export interface Connection {
+  /** Core-owned account/target binding. Absent on older cores and credential sources. */
+  bindingRevision?: string;
   /** Omitted by older plugins; defaults to HTTP. */
   kind?: ConnectionKind;
   id: string;
@@ -223,6 +236,11 @@ export interface AuthenticationProfile {
 }
 
 export interface AuthMethod {
+  /** Stable authoritative target identity for policy continuity across reconnects.
+   * Core also requires matching fresh provider account IDs and method IDs.
+   * Return undefined when continuity cannot be proven. Do not use display labels,
+   * session IDs, credential references, or unverified caller-provided identity. */
+  connectionPolicyTarget?(connection: Connection): string | undefined;
   /** Stop Connect at the owner-local bootstrap preflight, before invoking the method.
    * The named boolean Connect field must be explicitly acknowledged on this request. */
   ownerBootstrap?: { acknowledgementField: string };
@@ -279,6 +297,9 @@ export interface OutputPreviewRule {
 }
 
 export interface ServiceDefinition {
+  /** Opt-in administrator-only booleans. Missing/invalid values always mean false.
+   * These are independent of connect fields, plugin settings and shared credentials. */
+  connectionPolicies?: { key: string; label: string; description?: string }[];
   outputPreviews?: OutputPreviewRule[];
   /** Optional provider-independent contract, alongside existing APIs. */
   contracts?: ContractDefinition;
