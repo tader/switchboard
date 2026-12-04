@@ -89,13 +89,25 @@ function transaction<T>(fn: () => T): T {
 export function notifyCredential(id: string, interrupt = true, changed = true) {
   for (const row of all('SELECT id FROM connections WHERE credential_id = ?', id)) { credentialsChanged(row.id, changed); if (interrupt) connectionChanged(row.id); }
 }
-export function replaceCredential(row: any, credentials: any, config?: Record<string, any>, account?: Connection['account'], interrupt = false) {
+export function replaceCredential(row: any, credentials: any, config?: Record<string, any>, account?: Connection['account'], interrupt = false,
+  policyRebind?: { connectionId: string; previous?: any; account?: Connection['account'] }) {
   return policyTransaction(() => {
     const result = run("UPDATE credentials SET credentials_enc = ?, config_enc = ?, status = 'ok', status_message = NULL, version = version + 1, updated_at = ?, account_id = COALESCE(?, account_id), account_label = COALESCE(?, account_label), account_avatar = COALESCE(?, account_avatar) WHERE id = ? AND version = ?", encrypt(credentials), config ? encrypt(config) : row.config_enc, now(), account?.id ?? null, account?.label ?? null, account?.avatarUrl ?? null, row.id, row.version);
     if (!result.changes) throw new HttpError(409, 'The credential changed; reload before retrying');
-    // Interactive replacement does not establish each consumer's target continuity.
+    // The selected reconnect has fresh account evidence. Evaluate its final linked
+    // config/credentials after replacement; other consumers remain uncertain.
     // Routine refresh (interrupt=false) preserves the binding and grants.
-    if (interrupt) for (const linked of all('SELECT id FROM connections WHERE credential_id = ?', row.id)) invalidateConnectionPolicies(linked.id);
+    if (interrupt) {
+      const linkedRows = all('SELECT id FROM connections WHERE credential_id = ?', row.id);
+      if (policyRebind && !linkedRows.some(linked => linked.id === policyRebind.connectionId)) throw badRequest('The reconnect must be linked before replacing its credential');
+      for (const linked of linkedRows) {
+        if (policyRebind && linked.id === policyRebind.connectionId) {
+          const { conn, method } = loadConnection(row.user_id, linked.id, true);
+          run('UPDATE connections SET credential_binding_enc = ? WHERE id = ?', encrypt(binding(conn, method)), linked.id);
+          bindConnectionPolicies(linked.id, policyRebind.previous, { ...conn, account: policyRebind.account }, method);
+        } else invalidateConnectionPolicies(linked.id);
+      }
+    }
     if (interrupt) run("UPDATE connections SET status = 'ok', status_message = NULL WHERE credential_id = ?", row.id);
     notifyCredential(row.id, interrupt, !isDeepStrictEqual(decrypt(row.credentials_enc), credentials));
   });

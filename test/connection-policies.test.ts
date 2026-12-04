@@ -18,7 +18,7 @@ const core = await import('../server/connection-policies.ts');
 const flows = await import('../server/connections.ts');
 const { admin } = await import('../server/routes/admin.ts');
 const { api } = await import('../server/routes/connections.ts');
-const { replaceCredential, getCredential, promoteCredential, linkCredential } = await import('../server/credentials.ts');
+const { replaceCredential, getCredential, promoteCredential, linkCredential, independentCredential } = await import('../server/credentials.ts');
 const { HttpError } = await import('../server/http.ts');
 const { createPeer } = await import('../server/peers.ts');
 initKey(); initDb();
@@ -162,6 +162,69 @@ test('shared replacement revokes every linked row atomically; routine refresh pr
   assert.notEqual(row(a.id).binding_revision, revision);
   assert.equal(enabled(a.id), false); assert.equal(enabled(b.id), false);
   assert.equal(all('SELECT * FROM connection_policies WHERE connection_id IN (?,?)', a.id, b.id).length, 0);
+});
+
+test('shared reconnect preserves the selected final binding while atomically revoking uncertain consumers', async () => {
+  const a = await connect('reconnect-shared-a'), b = await connect('reconnect-shared-b');
+  const source = await promoteCredential(owner, a.id, 'Reconnect fixture');
+  await linkCredential(owner, b.id, source.id);
+  approve(a.id); approve(b.id);
+  const revision = row(a.id).binding_revision, otherRevision = row(b.id).binding_revision;
+  await connect('reconnect-shared-a', { connection: a.id });
+  assert.equal(row(a.id).binding_revision, revision);
+  assert.equal(enabled(a.id, revision), true);
+  assert.equal(enabled(b.id, otherRevision), false);
+  assert.notEqual(row(b.id).binding_revision, otherRevision);
+  approve(b.id);
+  const before = getCredential(owner.id, source.id), previousA = row(a.id), previousB = row(b.id);
+  database.db.exec("CREATE TRIGGER fixture_abort_shared_reconnect BEFORE DELETE ON connection_policies BEGIN SELECT RAISE(ABORT, 'fixture shared rollback'); END");
+  try { await assert.rejects(connect('reconnect-shared-a', { connection: a.id }), /fixture shared rollback/); }
+  finally { database.db.exec('DROP TRIGGER fixture_abort_shared_reconnect'); }
+  assert.equal(getCredential(owner.id, source.id).version, before.version);
+  assert.deepEqual(row(a.id), previousA); assert.deepEqual(row(b.id), previousB);
+  assert.equal(enabled(a.id, revision), true); assert.equal(enabled(b.id), true);
+  await connect('reconnect-shared-a', { connection: a.id, config: { target: 'https://changed.invalid' } });
+  assert.equal(enabled(a.id, revision), false); assert.equal(enabled(a.id), false);
+});
+
+test('provider reuse evaluates the retained final source credentials and inherited config', async () => {
+  const targets: { authority: string; credentialTarget: string }[] = [];
+  const consumer: AuthMethod = {
+    id: 'consumer', name: 'Synthetic consumer',
+    fields: [{ key: 'authority', label: 'Authority' }, { key: 'credentialTarget', label: 'Credential target' }],
+    credentialConsumer: { field: 'source', format: 'fixture-retained-v1' },
+    reusable: { kind: 'static', format: 'fixture-retained-v1', context: () => 'synthetic-retained', configKeys: ['authority'], validate: async () => ({ id: 'same-account', label: 'Synthetic' }) },
+    connect({ config }) { return { credentials: { target: config.credentialTarget }, account: { id: 'same-account', label: 'Synthetic' } }; },
+    authorize() {},
+    connectionPolicyTarget(conn) {
+      const target = { authority: conn.config.authority, credentialTarget: conn.credentials.target };
+      targets.push(target); return JSON.stringify(target);
+    },
+  };
+  plugins.services.set('fixture-retained', { pluginId: 'fixture-plugin', service: { id: 'fixture-retained', name: 'Retained fixture', connectionPolicies: [{ key: 'confirmedWrites', label: 'Confirmed writes' }], authMethods: [consumer] } });
+  const provider = await connect('provider-source', { service: 'fixture-retained', config: { authority: 'retained-authority', credentialTarget: 'retained-target' } });
+  const first = await connect('retained-source', { service: 'fixture-retained', independent: true, config: { authority: 'retained-authority', credentialTarget: 'retained-target' } });
+  approve(first.id);
+  const revision = row(first.id).binding_revision, sourceId = row(provider.id).credential_id;
+  const version = getCredential(owner.id, sourceId).version;
+  targets.length = 0;
+  await connect('retained-source', { connection: first.id, config: { authority: 'discarded-authority', credentialTarget: 'discarded-target' } });
+  const final = flows.loadConnection(owner.id, first.id, true).conn;
+  assert.equal(final.config.authority, 'retained-authority');
+  assert.equal(final.credentials.target, 'retained-target');
+  assert.deepEqual(targets, [{ authority: 'retained-authority', credentialTarget: 'retained-target' }]);
+  assert.equal(getCredential(owner.id, sourceId).version, version);
+  assert.equal(row(first.id).binding_revision, revision);
+  assert.equal(reader.isEnabled('fixture-retained', first.id, revision, 'confirmedWrites'), true);
+  // The actual source, rather than a matching but discarded sign-in result,
+  // must also reveal a changed final target at the next reconnect.
+  await independentCredential(owner, first.id);
+  replaceCredential(getCredential(owner.id, sourceId), { target: 'changed-final-target' });
+  targets.length = 0;
+  await connect('retained-source', { connection: first.id, config: { authority: 'retained-authority', credentialTarget: 'retained-target' } });
+  assert.deepEqual(targets, [{ authority: 'retained-authority', credentialTarget: 'changed-final-target' }]);
+  assert.notEqual(row(first.id).binding_revision, revision);
+  assert.equal(reader.isEnabled('fixture-retained', first.id, row(first.id).binding_revision, 'confirmedWrites'), false);
 });
 
 test('a failed reconnect rolls back binding rotation and grant removal with the account/target update', async () => {

@@ -716,14 +716,21 @@ function storeConnectionUnchecked(user: User, f: FlowInfo, result: Connected): C
       id, user.id, f.service.id, f.method.id, name, account?.id ?? null, account?.label ?? null, account?.avatarUrl ?? null, encrypt(cfg), encrypt(result.credentials), t, t, f.redirectUri ?? null, f.service.kind ?? 'http',
     );
   }
-  bindConnectionPolicies(id, original, {
-    id, name: '', serviceId: f.service.id, methodId: f.method.id,
-    config: cfg, credentials: result.credentials, account: result.account,
-  }, f.method);
   if (sharedSource) {
-    if (!request?.reuseOnly && !providerReuseOnly) replaceCredential(sharedSource, exportCredential(f.method, result.credentials), sharedSource.kind === 'oauth' ? cfg : undefined, sharedSource.kind === 'oauth' ? account : undefined, true);
-    run('UPDATE connections SET credential_id = ?, credentials_enc = NULL, credential_binding_enc = ?, config_enc = ? WHERE id = ?', sharedSource.id, encrypt(binding({ ...rowToConnection(one('SELECT * FROM connections WHERE id = ?', id)), config: cfg }, f.method)), encrypt(privateConfig(cfg, JSON.parse(sharedSource.config_keys))), id);
-  } else if (request?.independent) run('UPDATE connections SET credential_id = NULL, credential_binding_enc = NULL WHERE id = ?', id);
+    // Materialize the final consumer config before evaluating policy continuity.
+    // The source may retain config/credentials instead of using the sign-in result.
+    run('UPDATE connections SET credential_id = ?, credentials_enc = NULL, credential_binding_enc = NULL, config_enc = ? WHERE id = ?', sharedSource.id, encrypt(privateConfig(cfg, JSON.parse(sharedSource.config_keys))), id);
+    if (!request?.reuseOnly && !providerReuseOnly) {
+      replaceCredential(sharedSource, exportCredential(f.method, result.credentials), sharedSource.kind === 'oauth' ? cfg : undefined, sharedSource.kind === 'oauth' ? account : undefined, true, { connectionId: id, previous: original, account });
+    } else {
+      const final = rowToConnection(one('SELECT * FROM connections WHERE id = ?', id));
+      run('UPDATE connections SET credential_binding_enc = ? WHERE id = ?', encrypt(binding(final, f.method)), id);
+      bindConnectionPolicies(id, original, { ...final, account }, f.method);
+    }
+  } else {
+    if (request?.independent) run('UPDATE connections SET credential_id = NULL, credential_binding_enc = NULL WHERE id = ?', id);
+    bindConnectionPolicies(id, original, { ...rowToConnection(one('SELECT * FROM connections WHERE id = ?', id)), account }, f.method);
+  }
   if (f.method.browserProfile) commitBrowserProfile(f.flowId, id);
   const saved = one('SELECT * FROM connections WHERE id = ?', id);
   if (!isDeepStrictEqual(previousCredentials, rowToConnection(saved).credentials)) credentialsChanged(id);

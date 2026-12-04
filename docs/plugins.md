@@ -337,10 +337,13 @@ credential references and unverified config are insufficient evidence. Missing,
 changed or uncertain evidence rotates the revision and removes grants atomically
 with the rebind. Core stores the authoritative evidence separately from retained
 display account fields; a retained display ID cannot establish continuity later.
-Shared credential linking and interactive replacement also
-invalidate affected bindings because each consumer's continuity is uncertain;
-routine shared refresh preserves them. Deletion removes grants; recreation gets
-a new revision even if the ID is reused.
+Shared credential linking and interactive replacement invalidate consumers whose
+continuity is uncertain. An interactive reconnect preserves the selected row only
+when fresh account evidence and its final persisted credentials/config establish
+continuity; other linked consumers are invalidated atomically. Provider reuse
+evaluates the retained source, including inherited config, rather than discarded
+sign-in credentials. Routine shared refresh preserves bindings. Deletion removes
+grants; recreation gets a new revision even if the ID is reused.
 
 `GET /api/admin/services/:id/connection-policies` returns declarations and eligible
 local rows with safe display identity, `bindingRevision`, and effective `policies`.
