@@ -359,6 +359,24 @@ This additive contract does not migrate any plugin-wide setting into a grant.
 Plugin cutovers must retire their old runtime fallback separately and preserve
 their existing confirmation and execution safeguards.
 
+For a release that replaces a global write setting, declare
+`connectionPolicyUpgrade: { version: '2.0.0', legacySetting: 'oldWrites', serviceId: 'example-service' }`
+in the plugin manifest and retain the declaration in subsequent releases. The
+version identifies the cutover boundary. An update from an earlier version shows
+the connection re-approval advisory in the reviewed update plan, including
+remembered access and batch updates. Direct update shortcuts return a review-required
+plan rather than bypassing that advisory. Manual upgrades should include the same
+interruption in the plugin's release notes.
+
+After successful activation, core records whether the stored legacy setting was
+strictly boolean true. Only that value produces a persisted “writes paused” admin
+notice linking to connection management. Acknowledging the notice only dismisses
+it. Missing, disabled or malformed legacy values create no paused-writes claim.
+Repeated loads preserve acknowledgment, grants and revocations. This metadata
+does not retire the legacy executor, disable its global flag, drain in-flight
+work, or enforce rollback safety; those remain the plugin cutover's responsibility.
+Use the declaration only when the release implements those semantics.
+
 ## Local authentication browser profiles
 
 Browser profiles are optional and separate from reusable API credentials. Opt in

@@ -20,7 +20,7 @@ const { admin } = await import('../server/routes/admin.ts');
 const { api } = await import('../server/routes/connections.ts');
 const { replaceCredential, getCredential, promoteCredential, linkCredential, independentCredential } = await import('../server/credentials.ts');
 const { HttpError } = await import('../server/http.ts');
-const { createPeer } = await import('../server/peers.ts');
+const { createPeer, validatePeerCatalog } = await import('../server/peers.ts');
 initKey(); initDb();
 after(async () => { database.db.close(); await fs.rm(dir, { recursive: true, force: true }); });
 const owner = createUser('policy-admin', 'admin'), member = createUser('policy-member', 'user');
@@ -249,6 +249,9 @@ test('deletion/recreation cannot inherit a grant or accept the old revision, eve
 });
 
 test('imported peer handles and unavailable support cannot authorize local dispatch', async () => {
+  const catalog = validatePeerCatalog({ instanceId: 'synthetic-owner', connections: [{ id: 'synthetic-row', name: 'Shared', serviceId: 'fixture-policy', serviceName: 'Fixture', kind: 'http', status: 'ok', route: ['synthetic-owner'], connectionPolicyLabels: [{ key: 'confirmedWrites', label: 'Confirmed business writes' }, { key: 'bad/key', label: 'Dropped' }], connectionPolicies: { confirmedWrites: true } }] });
+  assert.deepEqual(catalog.connections[0].connectionPolicyLabels, [{ key: 'confirmedWrites', label: 'Confirmed business writes' }]);
+  assert.equal('connectionPolicies' in catalog.connections[0], false);
   const a = await connect('peer-placeholder'); approve(a.id);
   const { peer } = createPeer('Synthetic peer', owner.id);
   run('UPDATE connections SET peer_id = ?, remote_connection_id = ? WHERE id = ?', peer.id, 'synthetic-remote', a.id);
@@ -285,7 +288,7 @@ test('additive migration starts legacy rows disabled; repeated startup preserves
   // Rehearse the preceding schema on this isolated synthetic database.
   const version = one('PRAGMA user_version').user_version;
   run('INSERT INTO plugins(id,settings_enc) VALUES(?,?)', 'fixture-plugin', encrypt({ legacyWrites: true }));
-  database.db.exec(`DROP TRIGGER connection_binding_revision; DROP TABLE connection_policies; ALTER TABLE connections DROP COLUMN binding_revision; ALTER TABLE connections DROP COLUMN policy_identity_enc; PRAGMA user_version = ${version - 1}`);
+  database.db.exec(`DROP TABLE connection_policy_notices; DROP TRIGGER connection_binding_revision; DROP TABLE connection_policies; ALTER TABLE connections DROP COLUMN binding_revision; ALTER TABLE connections DROP COLUMN policy_identity_enc; PRAGMA user_version = ${version - 2}`);
   database.db.close(); initDb();
   const rows = all('SELECT * FROM connections');
   for (const item of rows) { assert.ok(item.binding_revision); assert.equal(enabled(item.id), false); }
@@ -294,4 +297,34 @@ test('additive migration starts legacy rows disabled; repeated startup preserves
   database.db.close(); initDb();
   assert.equal(enabled(a.id), true); assert.equal(enabled(b.id), false);
   assert.equal(row(a.id).binding_revision, a.binding_revision);
+});
+
+test('upgrade notices persist across reloads, strictly inspect legacy true and acknowledge independently of grants', async () => {
+  const notices = await import('../server/connection-policy-upgrades.ts');
+  const manifest = { id: 'fixture-plugin', name: 'Fixture', version: '2.0.0', connectionPolicyUpgrade: { version: '2.0.0', legacySetting: 'legacyWrites', serviceId: 'fixture-policy' } };
+  assert.equal(notices.connectionPolicyAdvisory('2.0.0', manifest), undefined);
+  assert.equal(notices.connectionPolicyAdvisory(null, manifest), undefined);
+  assert.match(notices.connectionPolicyAdvisory('1.0.0', manifest)!, /administrator must enable writes/);
+  const existing = all('SELECT * FROM connection_policies');
+  notices.captureConnectionPolicyNotice(manifest);
+  assert.deepEqual(notices.connectionPolicyNotice(manifest), { version: '2.0.0', serviceId: 'fixture-policy' });
+  database.db.close(); initDb();
+  notices.captureConnectionPolicyNotice(manifest);
+  assert.ok(notices.connectionPolicyNotice(manifest));
+  plugins.plugins.set(manifest.id, { id: manifest.id, manifest } as any);
+  const acknowledge = (token: string, version: string) => app.request('/admin/plugins/fixture-plugin/connection-policy-notice/acknowledge', { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ version }) });
+  const restricted = createToken(owner.id, 'notice-restricted', [all('SELECT id FROM connections')[0].id]).secret;
+  assert.equal((await acknowledge(ordinary, '2.0.0')).status, 403);
+  assert.equal((await acknowledge(restricted, '2.0.0')).status, 403);
+  assert.equal((await acknowledge(full, 'old-version')).status, 404);
+  assert.ok(notices.connectionPolicyNotice(manifest));
+  assert.equal((await acknowledge(full, '2.0.0')).status, 200);
+  notices.captureConnectionPolicyNotice(manifest);
+  assert.equal(notices.connectionPolicyNotice(manifest), null);
+  assert.deepEqual(all('SELECT * FROM connection_policies'), existing);
+  for (const [index, value] of [false, 'true', null, 1, {}].entries()) {
+    const m = { ...manifest, id: `fixture-notice-${index}` };
+    run('INSERT INTO plugins(id,settings_enc) VALUES(?,?)', m.id, encrypt({ legacyWrites: value }));
+    notices.captureConnectionPolicyNotice(m); assert.equal(notices.connectionPolicyNotice(m), null);
+  }
 });

@@ -16,6 +16,7 @@ import type { User } from './users.ts';
 import { getPeer, parseRemoteServiceId, peerConnection, syncPeerConnections } from './peers.ts';
 
 export interface ConnectionView {
+  connectionPolicyLabels?: { key: string; label: string }[];
   bindingRevision?: string;
   connectionPolicies?: Record<string, boolean>;
   browserProfile?: ReturnType<typeof browserProfileView>;
@@ -90,7 +91,7 @@ export function toView(r: any): ConnectionView {
     try { peer = getPeer(r.peer_id); remote = peerConnection(r.user_id, r.peer_id, r.remote_connection_id); } catch {}
     const unavailable = !peer?.online || !remote || remote.status !== 'ok';
     return { kind: r.kind ?? 'http', readOnly: true, canRemove: !remote, id: conn.id, name: conn.name, serviceId: conn.serviceId,
-      icon: remote?.icon, serviceName: remote?.serviceName ?? conn.serviceId.split('/').at(-1)!.split('-').map(part => part.charAt(0).toUpperCase() + part.slice(1)).join(' '), methodId: 'shared', methodName: 'Shared connection', account: null, config: {},
+      icon: remote?.icon, connectionPolicyLabels: remote?.connectionPolicyLabels, serviceName: remote?.serviceName ?? conn.serviceId.split('/').at(-1)!.split('-').map(part => part.charAt(0).toUpperCase() + part.slice(1)).join(' '), methodId: 'shared', methodName: 'Shared connection', account: null, config: {},
       status: unavailable ? 'unavailable' : 'ok', statusMessage: !remote ? 'This connection is no longer shared with you' : !peer?.online ? `${peer.name} is offline` : remote.status !== 'ok' ? 'The connection is unavailable on its peer' : null,
       baseUrl: null, hasOpenapi: !!remote?.hasOpenapi, hasWebSocket: !!remote?.hasWebSocket, canIssueToken: false, redirectUri: null,
       createdAt: r.created_at, updatedAt: r.updated_at, lastUsedAt: r.last_used_at,
@@ -106,6 +107,7 @@ export function toView(r: any): ConnectionView {
   return {
     bindingRevision: r.binding_revision,
     connectionPolicies: effectiveConnectionPolicies(r),
+    connectionPolicyLabels: service?.connectionPolicies?.map(({ key, label }) => ({ key, label })),
     browserProfile: r.browser_profile_id ? browserProfileView(r.user_id, r.browser_profile_id) : undefined,
     credential: r.credential_id ? (() => { const source = getCredential(r.user_id, r.credential_id); return { id: source.id, name: source.name, kind: source.kind, version: source.version }; })() : null,
     reusable: !!method?.reusable && (method.reusable.kind !== 'oauth' || (service?.kind !== 'mcp' && !service?.websocket)),
@@ -320,6 +322,7 @@ export function withLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
 // --- connect flows ---
 
 export interface ServiceView {
+  connectionPolicies?: ServiceDefinition['connectionPolicies'];
   kind: 'http' | 'mcp';
   id: string;
   name: string;
@@ -340,6 +343,7 @@ export function listServices(userId?: string): ServiceView[] {
       description: s.description,
       icon: s.icon,
       docsUrl: s.docsUrl,
+      connectionPolicies: s.connectionPolicies,
       pluginId,
       methods: s.authMethods.filter((m) => !m.hidden).map((m) => ({ id: m.id, name: m.name, description: m.description, fields: m.fields ?? [], unavailable: m.unavailable, redirect: !!m.callback, browserProfile: !!m.browserProfile && !m.browserProfile.freshLocal, reusable: !!m.reusable && (m.reusable.kind !== 'oauth' || (s.kind !== 'mcp' && !s.websocket)) })),
     }))

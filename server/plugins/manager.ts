@@ -1,5 +1,6 @@
 import { browserProfileOwner, pluginBrowserProfiles, registerServiceProfiles, stopBrowserProfiles } from '../browser-profiles.ts';
 import { pluginConnectionPolicies } from '../connection-policies.ts';
+import { captureConnectionPolicyNotice } from '../connection-policy-upgrades.ts';
 import { validateDefinition } from '../contracts/model.ts';
 import fs from 'node:fs';
 import { obtainCredentials } from '../credential-providers.ts';
@@ -283,6 +284,7 @@ class PluginManager {
       p.instance = instance;
       p.services = services;
       p.status = 'active';
+      captureConnectionPolicyNotice(p.manifest);
       p.loadedAt = now();
       this.log(p, 'info', `loaded ${p.manifest.version}${services.length ? ` (${services.map((s) => s.id).join(', ')})` : ''}`);
     } catch (e: any) {
@@ -525,6 +527,10 @@ export function validateManifest(m: PluginManifest) {
   if (!ID.test(m.id ?? '')) throw new Error('"id" must be lowercase letters, digits and dashes');
   if (!m.name) throw new Error('"name" is required');
   if (!m.version) throw new Error('"version" is required');
+  if (m.connectionPolicyUpgrade) {
+    const u = m.connectionPolicyUpgrade;
+    if (!valid(u.version) || typeof u.legacySetting !== 'string' || !u.legacySetting.trim() || typeof u.serviceId !== 'string' || !u.serviceId.trim()) throw new Error('Invalid connection policy upgrade declaration');
+  }
   if (m.dependencies !== undefined && (!Array.isArray(m.dependencies) || m.dependencies.some((id) => typeof id !== 'string' || !ID.test(id)) || new Set(m.dependencies).size !== m.dependencies.length)) throw new Error('"dependencies" must be an array of unique plugin ids');
   if (m.dependencyVersions !== undefined) {
     if (!m.dependencyVersions || typeof m.dependencyVersions !== 'object' || Array.isArray(m.dependencyVersions)) throw new Error('"dependencyVersions" must be an object');

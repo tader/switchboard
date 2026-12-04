@@ -218,6 +218,9 @@ export function openapiDocument() {
       },
       '/api/tokens/{id}': { delete: op('Tokens', 'Revoke an API token', { parameters: [id('Token id')] }) },
       '/api/admin/plugins': { get: op('Admin', 'List plugins') },
+      '/api/admin/plugins/{id}/connection-policy-notice/acknowledge': { post: op('Admin', 'Acknowledge a connection policy upgrade notice', {
+        parameters: [id('Plugin id')], requestBody: json({ type: 'object', required: ['version'], properties: { version: { type: 'string' } } }), description: 'Full-access administrators only. Persists notice acknowledgment independently of connection grants; never enables or disables writes.',
+      }) },
       '/api/admin/plugins/community': { get: op('Admin', 'Fetch the live community plugin catalog', { description: 'Fetches all configured public GitHub catalogs on each request. Returns sources and warnings alongside plugins. Earlier lists take precedence for duplicate IDs; unavailable lists are reported while other lists remain usable.' }) },
       '/api/admin/plugins/community/sources': {
         get: op('Admin', 'List curated plugin catalogs', { description: 'Returns the main catalog followed by saved additional catalogs.' }),

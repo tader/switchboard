@@ -4,6 +4,9 @@
 // plugin installed from any repository can use these types without depending on Switchboard.
 
 export interface PluginManifest {
+  /** Declare the release that replaces a legacy global write setting. Used for
+   * pre-update advice and a persisted admin notice; never confers a grant. */
+  connectionPolicyUpgrade?: { version: string; legacySetting: string; serviceId: string };
   id: string;
   name: string;
   version: string;

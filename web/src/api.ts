@@ -70,6 +70,7 @@ export interface AuthMethod {
 }
 
 export interface Service {
+  connectionPolicies?: ConnectionPolicy[];
   kind: 'http' | 'mcp';
   id: string;
   name: string;
@@ -93,6 +94,9 @@ export interface Credential {
 export interface BrowserProfile { id: string; name: string | null; connections: {id:string;name:string;serviceId:string}[] }
 
 export interface Connection {
+  connectionPolicyLabels?: ConnectionPolicy[];
+  bindingRevision?: string;
+  connectionPolicies?: Record<string, boolean>;
   browserProfile?: BrowserProfile;
   credentialProvider?: boolean;
   credential?: { id: string; name: string; kind: string; version: number } | null;
@@ -250,6 +254,7 @@ export interface ApiToken {
 }
 
 export interface PluginInfo {
+  connectionPolicyNotice?: { version: string; serviceId: string } | null;
   id: string;
   name: string;
   version: string;
@@ -264,7 +269,7 @@ export interface PluginInfo {
   status: 'active' | 'error' | 'disabled' | 'blocked';
   error?: string;
   hasSettings: boolean;
-  services: { id: string; name: string; methods: { id: string; name: string; unavailable?: string }[] }[];
+  services: { id: string; name: string; connectionPolicies?: ConnectionPolicy[]; methods: { id: string; name: string; unavailable?: string }[] }[];
   icon?: string;
   loadedAt?: number;
   logs?: { at: number; level: string; message: string }[];
@@ -326,5 +331,9 @@ export interface PluginPlan {
   expiresAt: number;
   requiresReview: boolean;
   affectedDependents: string[];
-  changes: { id: string; name: string; fromVersion: string | null; version: string; action: 'install' | 'update'; dependency: boolean; source: NonNullable<PluginInfo['source']> }[];
+  changes: { id: string; name: string; fromVersion: string | null; version: string; action: 'install' | 'update'; dependency: boolean; source: NonNullable<PluginInfo['source']>; connectionPolicyAdvisory?: string }[];
 }
+
+export interface ConnectionPolicy { key: string; label: string; description?: string }
+export interface ConnectionPolicyRow { id: string; name: string; owner: string; account: string | null; bindingRevision: string; policies: Record<string, boolean> }
+export interface ConnectionPolicyList { serviceId: string; policies: ConnectionPolicy[]; connections: ConnectionPolicyRow[] }

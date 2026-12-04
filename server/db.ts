@@ -361,6 +361,11 @@ const migrations: string[] = [
      value TEXT NOT NULL,
      PRIMARY KEY(connection_id, key)
    );`,
+  `CREATE TABLE connection_policy_notices (
+     plugin_id TEXT NOT NULL, version TEXT NOT NULL, service_id TEXT NOT NULL,
+     legacy_enabled INTEGER NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY(plugin_id, version)
+   );`,
 ];
 
 export function initDb() {
