@@ -70,6 +70,7 @@ contracts.onError((error, c) => {
     {
       error: {
         code: failure.code,
+        ...(failure.size ? { size: failure.size } : {}),
         ...(failure.retryAfterMs ? { retryAfterMs: failure.retryAfterMs } : {}),
       },
     },
