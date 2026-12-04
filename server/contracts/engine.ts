@@ -1,4 +1,4 @@
-import { Ajv } from "ajv";
+import { ContractValidators } from "./validation.ts";
 import { db } from "../db.ts";
 import { getConnectionRow, loadConnection } from "../connections.ts";
 import { execute } from "../proxy.ts";
@@ -24,18 +24,13 @@ const common = {
   ...filesystemOperations,
 };
 const known = new Set<string>(Object.values(CONTRACT_OPERATIONS).flat());
-const ajv = new Ajv({ strict: false, allErrors: true }),
-  validators = new WeakMap<object, ReturnType<typeof ajv.compile>>();
+const validators = new ContractValidators();
 function validate(
   schema: Record<string, unknown>,
   value: unknown,
   output = false,
 ) {
-  let f = validators.get(schema);
-  if (!f) {
-    f = ajv.compile(schema);
-    validators.set(schema, f);
-  }
+  const f = validators.get(schema);
   if (!f(value))
     throw new HttpError(
       output ? 502 : 400,
