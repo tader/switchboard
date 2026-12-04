@@ -4,6 +4,7 @@ import { contracts } from '../contracts/routes.ts';
 import { validateWebSocketValue } from '../websocket-schema.ts';
 import { executeWebSocket } from '../websocket.ts';
 import { websocketAccess } from '../websocket-access.ts';
+import { getConnInfo } from '@hono/node-server/conninfo';
 import { Hono, type Context } from 'hono';
 import { type Env, assertConnectionAccess, identify, requireFullAccess, requireUser } from '../auth.ts';
 import { config } from '../config.ts';
@@ -138,14 +139,30 @@ api.all('/connections/:ref/plugin/*', async c => {
   return c.json(result.result);
 });
 
+function isLoopbackBrowserRequest(c: Context<Env>): boolean {
+  try {
+    const address = getConnInfo(c).remote.address?.replace(/^::ffff:/, '');
+    const host = new URL(c.req.url).hostname;
+    return (address === '127.0.0.1' || address === '::1') &&
+      (host === 'localhost' || host === '127.0.0.1' || host === '[::1]');
+  } catch { return false; }
+}
+
 api.post('/connections', requireFullAccess, async (c) => {
   const body = await c.req.json();
-  return c.json(await startConnect(c.get('user'), body));
+  const result = await startConnect(c.get('user'), body, {
+    localBrowserRequest: isLoopbackBrowserRequest(c),
+    consoleSession: Boolean(c.get('sessionToken')),
+  });
+  if ('stage' in result) return c.json(result, result.stage === 'denied' ? 403 : 503);
+  return c.json(result);
 });
 
 api.post('/connections/:ref/reconnect', requireFullAccess, async (c) => {
   const body = await c.req.json().catch(() => ({}));
-  return c.json(await startConnect(c.get('user'), { ...body, connection: c.req.param('ref') }));
+  const result = await startConnect(c.get('user'), { ...body, connection: c.req.param('ref') });
+  if ('stage' in result) return c.json(result, result.stage === 'denied' ? 403 : 503);
+  return c.json(result);
 });
 
 api.patch('/connections/:ref', requireFullAccess, async (c) => {

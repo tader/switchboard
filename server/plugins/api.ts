@@ -59,7 +59,7 @@ export interface PluginContext {
   /** True when this instance has a peer connection configured. */
   peer: boolean;
   /** Optional for compatibility with older Switchboard instances. */
-  capabilities?: { deviceQr?: boolean; deviceUpdates?: boolean; deviceBrowser?: boolean; browserProfiles?: boolean; dedicatedWebSocketCommands?: boolean };
+  capabilities?: { deviceQr?: boolean; deviceUpdates?: boolean; deviceBrowser?: boolean; browserProfiles?: boolean; freshLocalBrowserProfiles?: boolean; ownerBootstrapPreflight?: boolean; dedicatedWebSocketCommands?: boolean };
   /** Backend-only authentication browser access, scoped to this plugin’s connections. */
   browserProfiles?: { forConnection(connection: Connection): AuthenticationProfile };
   /** Core MCP OAuth discovery and encrypted connect-flow integration. */
@@ -223,8 +223,11 @@ export interface AuthenticationProfile {
 }
 
 export interface AuthMethod {
-  /** Opt in only for host-local browser authentication. Paths are relative to plugin dataDir. */
-  browserProfile?: { legacyPath?(connection: Connection): string | undefined; browserPath?: string; browserFamily?: 'chrome' | 'edge' };
+  /** Stop Connect at the owner-local bootstrap preflight, before invoking the method.
+   * The named boolean Connect field must be explicitly acknowledged on this request. */
+  ownerBootstrap?: { acknowledgementField: string };
+  /** Opt in for a browser on the host. freshLocal requires local Connect with a new profile. */
+  browserProfile?: { freshLocal?: boolean; legacyPath?(connection: Connection): string | undefined; browserPath?: string; browserFamily?: 'chrome' | 'edge' };
   /** Release pending plugin resources when a connect flow is cancelled or expires. */
   cancel?(pending: any): void | Promise<void>;
   /** Sharing API access never implies sharing credentials. Providers require an explicit peer credential grant. */

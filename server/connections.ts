@@ -1,4 +1,4 @@
-import { assertOriginActive, originKey } from './request-origin.ts';
+import { assertOriginActive, originKey, requestOrigin } from './request-origin.ts';
 import { authenticationFailed, authenticationRecovered } from './attention.ts';
 import { browserProfileView, browserFlowDeadline, registerBrowserProfile, reserveBrowserProfile, flowBrowserProfile, commitBrowserProfile, releaseBrowserFlow, collectBrowserProfile } from './browser-profiles.ts';
 import { isDeepStrictEqual } from 'node:util';
@@ -335,7 +335,7 @@ export function listServices(userId?: string): ServiceView[] {
       icon: s.icon,
       docsUrl: s.docsUrl,
       pluginId,
-      methods: s.authMethods.filter((m) => !m.hidden).map((m) => ({ id: m.id, name: m.name, description: m.description, fields: m.fields ?? [], unavailable: m.unavailable, redirect: !!m.callback, browserProfile: !!m.browserProfile, reusable: !!m.reusable && (m.reusable.kind !== 'oauth' || (s.kind !== 'mcp' && !s.websocket)) })),
+      methods: s.authMethods.filter((m) => !m.hidden).map((m) => ({ id: m.id, name: m.name, description: m.description, fields: m.fields ?? [], unavailable: m.unavailable, redirect: !!m.callback, browserProfile: !!m.browserProfile && !m.browserProfile.freshLocal, reusable: !!m.reusable && (m.reusable.kind !== 'oauth' || (s.kind !== 'mcp' && !s.websocket)) })),
     }))
   return local.sort((a, b) => a.name.localeCompare(b.name));
 }
@@ -372,9 +372,9 @@ function validateConfig(method: AuthMethod, input: Record<string, any>, previous
 export async function startConnect(
   user: User,
   input: { service: string; method?: string; config?: Record<string, any>; name?: string; connection?: string; redirectUri?: string; credentialId?: string; independent?: boolean; browserProfileId?: string; browserProfileName?: string },
-): Promise<FlowResult> {
+  entry: { localBrowserRequest?: boolean; consoleSession?: boolean } = {},
+): Promise<FlowResult | { status?: never; stage: 'handoff_unavailable' | 'denied' }> {
   const existingRow = input.connection ? getConnectionRow(user.id, input.connection) : undefined;
-  if (existingRow) connectionChanged(existingRow.id);
   const remoteParsed = existingRow?.peer_id
     ? parseRemoteServiceId(existingRow.service_id)
     : parseRemoteServiceId(existingRow?.service_id ?? input.service ?? '');
@@ -387,7 +387,26 @@ export async function startConnect(
   const methodId = input.method ?? existing?.methodId ?? service.authMethods.find((m) => !m.hidden && !m.unavailable)?.id;
   const method = methodId ? findMethod(service, methodId) : undefined;
   if (!method) throw badRequest(`Unknown sign-in method "${methodId}"`);
+  if (method.ownerBootstrap) {
+    // Preflight ships without a provider. Stop before reserving a profile or calling plugin code.
+    const { acknowledgementField } = method.ownerBootstrap;
+    const acknowledged = method.fields?.some(field => field.key === acknowledgementField && field.type === 'boolean') &&
+      Object.hasOwn(input.config ?? {}, acknowledgementField) && input.config?.[acknowledgementField] === true;
+    const fresh = method.browserProfile?.freshLocal && !existingRow &&
+      input.browserProfileId === undefined && input.browserProfileName === undefined && input.credentialId === undefined;
+    if (!entry.consoleSession || !entry.localBrowserRequest || requestOrigin.getStore() || !fresh || !acknowledged) {
+      return { stage: 'denied' };
+    }
+    return { stage: 'handoff_unavailable' };
+  }
+  if (existingRow) connectionChanged(existingRow.id);
   if (method.unavailable) throw badRequest(method.unavailable);
+  if (method.browserProfile?.freshLocal) {
+    if (!entry.localBrowserRequest || requestOrigin.getStore()) throw new HttpError(403, 'Use Switchboard on this device to start browser sign-in');
+    if (existing || input.browserProfileId || input.browserProfileName !== undefined || input.credentialId) {
+      throw badRequest('This sign-in requires a fresh browser profile');
+    }
+  }
   if (input.browserProfileId && !method.browserProfile) throw badRequest('This sign-in method does not support browser profiles');
   if (existingRow && method.browserProfile) { registerBrowserProfile(existingRow, method, plugins.services.get(service.id)!.pluginId); existing!.browserProfileId = existingRow.browser_profile_id; }
   const sameMethod = existing && existing.methodId === method.id;
