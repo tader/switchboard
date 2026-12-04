@@ -132,6 +132,51 @@ test("provider constraints, malformed output, independent response envelope and 
   const r = await f.driver.call("filesystem.entries.list", { rootId: "rw", path: [] }); assert.equal(r.status, 503); assert.equal(JSON.stringify(r.data).includes("sensitive"), false);
 });
 
+test("range responses must fill the requested range unless they reach EOF", async () => {
+  const f = fixture("range-responses"), op = f.provider.definition.operations["filesystem.content.get"];
+  const request = { rootId: "rw", path: ["seed.txt"], offset: "0", length: 10 };
+  const response = (offset: string, text: string, eof: boolean) => ({
+    offset, data: Buffer.from(text).toString("base64"), byteCount: Buffer.byteLength(text), size: "20", eof,
+  });
+  for (const [offset, text, eof] of [["0", "0123456789", false], ["18", "89", true], ["20", "", true]] as const) {
+    op.invoke = async () => response(offset, text, eof);
+    assert.equal((await f.driver.call("filesystem.content.get", { ...request, offset })).status, 200);
+  }
+  for (const text of ["0", ""]) {
+    op.invoke = async () => response("0", text, false);
+    const r = await f.driver.call("filesystem.content.get", request);
+    assert.equal(r.status, 502);
+    assert.deepEqual(r.data, { error: { code: "contract_failed" } });
+  }
+});
+
+test("directory responses contain only literal UTF-8 immediate children of the requested path", async () => {
+  const f = fixture("directory-responses"), op = f.provider.definition.operations["filesystem.entries.list"];
+  const request = { rootId: "rw", path: ["parent"] };
+  const item = (path: string[], name = path.at(-1)!) => ({ path, name, kind: "file", size: "1", modifiedAt: null });
+  const list = (entry: ReturnType<typeof item>) => ({ items: [entry], coverage: { complete: true } });
+  for (const name of [".% café.md", "astral-\u{1f4c4}.md"]) {
+    op.invoke = async () => list(item(["parent", name]));
+    assert.equal((await f.driver.call("filesystem.entries.list", request)).status, 200);
+  }
+  for (const entry of [
+    item(["parent", "nested", "grandchild"]),
+    item(["elsewhere", "child"]),
+    item(["parent"]),
+    item(["parent", "\ud800"]),
+    item(["parent", "child"], "\udfff"),
+    item(["parent", "child"], "different"),
+    item(["parent", ".."]),
+  ]) {
+    op.invoke = async () => list(entry);
+    const r = await f.driver.call("filesystem.entries.list", request);
+    assert.equal(r.status, 502);
+    assert.deepEqual(r.data, { error: { code: "contract_failed" } });
+  }
+  op.invoke = async () => list(item(["nested", "grandchild"]));
+  assert.equal((await f.driver.call("filesystem.entries.list", { ...request, path: [] })).status, 502);
+});
+
 test("lost chunk reply resolves via offset status, with concurrent duplicates serialized", async () => {
   const f = fixture("lost-reply"), bytes = Buffer.from("one chunk"), upload = { rootId: "rw", transferId: "lost" };
   await f.driver.call("filesystem.uploads.begin", { ...upload, path: ["target"], disposition: "create", size: String(bytes.length), sha256: digest(bytes) }, "begin");

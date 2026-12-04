@@ -45,11 +45,25 @@ export function filesystemEnvelope(value: unknown, output = false) {
 /** Semantic checks beyond draft-07. Run on both sides of every peer hop. */
 export function filesystemValue(operation: string, value: any, output = false, args?: any) {
   const invalid = () => { throw new HttpError(output ? 502 : 400, output ? "invalid_contract_response" : "invalid_contract_arguments"); };
-  for (const path of [value?.path, value?.source, value?.destination]) {
-    if (!Array.isArray(path)) continue;
-    for (const name of path) for (const character of name) {
+  const literalUtf8 = (name: string) => {
+    for (const character of name) {
       const point = character.codePointAt(0)!;
       if (point >= 0xd800 && point <= 0xdfff) invalid();
+    }
+  };
+  const literalPath = (path: string[]) => {
+    for (const name of path) literalUtf8(name);
+  };
+  for (const path of [value?.path, value?.source, value?.destination]) {
+    if (Array.isArray(path)) literalPath(path);
+  }
+  if (output && operation === "filesystem.entries.list") {
+    for (const item of value.items) {
+      literalPath(item.path);
+      literalUtf8(item.name);
+      if (item.path.length !== args.path.length + 1 ||
+          !args.path.every((name: string, index: number) => item.path[index] === name) ||
+          item.name !== item.path.at(-1)) invalid();
     }
   }
   if (typeof value?.data === "string") {
@@ -59,7 +73,10 @@ export function filesystemValue(operation: string, value: any, output = false, a
       const end = BigInt(value.offset) + BigInt(bytes.length), size = BigInt(value.size);
       if (value.byteCount !== bytes.length || end > size || value.eof !== (end === size)) invalid();
       if (args?.offset !== undefined && value.offset !== args.offset) invalid();
-      if (args?.length !== undefined && bytes.length > args.length) invalid();
+      if (args?.length !== undefined) {
+        const remaining = size - BigInt(value.offset), requested = BigInt(args.length);
+        if (BigInt(bytes.length) !== (requested < remaining ? requested : remaining)) invalid();
+      }
       if (args?.version !== undefined && args.version !== value.version) invalid();
       if (args?.offset === undefined && (value.offset !== "0" || !value.eof)) invalid();
     }
