@@ -351,7 +351,7 @@ export interface WebSocketCapability {
 
 /** HTTP requests remain bound to the current connection and its permission boundary. */
 export interface ContractRequest { method: string; url: string; pathParams?: Record<string,string>; query?: [string,string][]; headers?: [string,string][]; body?: Uint8Array|string|null }
-export type Category = 'calendar' | 'email' | 'messaging';
+export type Category = 'calendar' | 'email' | 'messaging' | 'filesystem';
 export type Coverage = { complete: boolean; reason?: string };
 export interface Page<T> { items: T[]; nextCursor?: string; coverage: Coverage }
 export interface Resource { id: string; version?: string }
@@ -400,12 +400,21 @@ export interface Message extends Resource {
 export interface WriteReceipt { status: 'accepted' | 'rejected' | 'uncertain'; resourceId?: string; version?: string; code?: string }
 export interface ContractContext {
   connection: Connection; signal: AbortSignal;
+  /** Guaranteed for filesystem invocations. Opaque connection/caller scope, stable across peer reconnects. */
+  callerScope?: string;
+  /** Guaranteed for filesystem invocations. Call immediately before a visible effect and after awaits.
+   * Providers must also recheck current root policy, binding generation and entry restrictions. */
+  checkAccess?(): Promise<void>;
   /** Core write intent key; absent for reads. Reuse when calling a nested durable write ledger. */
   idempotencyKey?:string;
   /** Bound to this connection; uses Switchboard's normal authorization/host checks. */
   request(input: ContractRequest): Promise<Response>;
 }
+export interface FilesystemAuthorizationContext { connection: Connection; signal: AbortSignal; callerScope: string }
 export interface ContractOperation {
+  /** Required for filesystem: live root/entry/transfer policy check before dispatch AND receipt replay.
+   * Must be free of effects. Core also invokes it from context.checkAccess(). */
+  authorize?(input: Record<string, unknown>, context: FilesystemAuthorizationContext): void | Promise<void>;
   category: Category; readOnly: boolean;
   inputSchema: Record<string, unknown>; outputSchema: Record<string, unknown>;
   /** Additional constraints for this binding, intersected with canonical/static schemas. */
@@ -433,3 +442,21 @@ export interface ChangeEvent {
   resourceType: string; resourceId?: string; collectionId?: string; version?: string;
   occurredAt?: string;
 }
+
+/** A provider may throw this only for a known failure with no effect. Use stable filesystem codes.
+ * Do not include host paths or provider messages. Unknown outcomes must omit definitive. */
+export interface FilesystemRejection { code: string; definitive: true; retryAfterMs?: number; size?: string }
+export interface FilesystemContext extends ContractContext { callerScope: string; checkAccess(): Promise<void> }
+export type FilesystemPath = string[];
+export interface FilesystemEntry { path: FilesystemPath; name: string; kind: 'file' | 'directory'; modifiedAt: string | null; size?: string; version?: string; id?: string }
+export interface FilesystemRoot {
+  rootId: string; name: string; mode: 'read-only' | 'read-write'; operations: string[];
+  capabilities: {
+    nameComparison: 'sensitive' | 'insensitive' | 'provider'; directories: 'real' | 'virtual';
+    persistentEmptyDirectories: boolean; emptyOnlyDelete: boolean; renameKinds: ('file' | 'directory')[];
+    atomicRename: boolean; atomicReplace: boolean; versionPinnedReads: boolean;
+    uploadDispositions: ('create' | 'replace')[]; resumeLifetimeMs: number; restartSurvival: boolean;
+  };
+  limits: { inlineBytes: number; chunkBytes: number; maxObjectBytes: string };
+}
+export interface FilesystemUpload { transferId: string; state: 'staging' | 'committed' | 'aborted'; nextOffset: string; chunkBytes: number; expiresAt: string }

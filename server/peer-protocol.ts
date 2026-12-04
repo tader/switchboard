@@ -28,6 +28,10 @@ export function forwardingRoute(timeoutMs: number): PeerRoute {
   return { path, deadline: Math.min(previous?.deadline ?? Infinity, Date.now() + Math.min(Math.max(timeoutMs, 1), 120_000)) };
 }
 
+export const FILESYSTEM_PEER_FEATURE = 'contracts.filesystem.v1';
+export function filesystemPeerRequest(payload: any): boolean {
+  return typeof (payload?.input?.operation ?? payload?.operation) === 'string' && (payload?.input?.operation ?? payload?.operation).startsWith('filesystem.');
+}
 export const CONTRACT_PEER_FEATURE = 'contracts.v1';
 export const HTTP_TRANSPORT_FEATURE = 'http.transport-policy.v1';
 export function peerFeatures(value: unknown): string[] {
