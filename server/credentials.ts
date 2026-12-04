@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { bindConnectionPolicies, invalidateConnectionPolicies, policyTransaction } from './connection-policies.ts';
 import { all, db, now, one, run } from './db.ts';
 import { decrypt, encrypt, randomId } from './crypto.ts';
 import { connectionChanged, credentialsChanged } from './connection-events.ts';
@@ -89,10 +90,15 @@ export function notifyCredential(id: string, interrupt = true, changed = true) {
   for (const row of all('SELECT id FROM connections WHERE credential_id = ?', id)) { credentialsChanged(row.id, changed); if (interrupt) connectionChanged(row.id); }
 }
 export function replaceCredential(row: any, credentials: any, config?: Record<string, any>, account?: Connection['account'], interrupt = false) {
-  const result = run("UPDATE credentials SET credentials_enc = ?, config_enc = ?, status = 'ok', status_message = NULL, version = version + 1, updated_at = ?, account_id = COALESCE(?, account_id), account_label = COALESCE(?, account_label), account_avatar = COALESCE(?, account_avatar) WHERE id = ? AND version = ?", encrypt(credentials), config ? encrypt(config) : row.config_enc, now(), account?.id ?? null, account?.label ?? null, account?.avatarUrl ?? null, row.id, row.version);
-  if (!result.changes) throw new HttpError(409, 'The credential changed; reload before retrying');
-  if (interrupt) run("UPDATE connections SET status = 'ok', status_message = NULL WHERE credential_id = ?", row.id);
-  notifyCredential(row.id, interrupt, !isDeepStrictEqual(decrypt(row.credentials_enc), credentials));
+  return policyTransaction(() => {
+    const result = run("UPDATE credentials SET credentials_enc = ?, config_enc = ?, status = 'ok', status_message = NULL, version = version + 1, updated_at = ?, account_id = COALESCE(?, account_id), account_label = COALESCE(?, account_label), account_avatar = COALESCE(?, account_avatar) WHERE id = ? AND version = ?", encrypt(credentials), config ? encrypt(config) : row.config_enc, now(), account?.id ?? null, account?.label ?? null, account?.avatarUrl ?? null, row.id, row.version);
+    if (!result.changes) throw new HttpError(409, 'The credential changed; reload before retrying');
+    // Interactive replacement does not establish each consumer's target continuity.
+    // Routine refresh (interrupt=false) preserves the binding and grants.
+    if (interrupt) for (const linked of all('SELECT id FROM connections WHERE credential_id = ?', row.id)) invalidateConnectionPolicies(linked.id);
+    if (interrupt) run("UPDATE connections SET status = 'ok', status_message = NULL WHERE credential_id = ?", row.id);
+    notifyCredential(row.id, interrupt, !isDeepStrictEqual(decrypt(row.credentials_enc), credentials));
+  });
 }
 export async function promoteCredential(user: User, ref: string, name: string) {
   if (typeof ref !== 'string' || !ref.trim()) throw badRequest('A source connection is required');
@@ -110,8 +116,10 @@ export async function promoteCredential(user: User, ref: string, name: string) {
       if (fresh.credentials !== undefined) { saveCredentials(row.id, fresh.credentials); conn.credentials = fresh.credentials; Object.assign(row, getConnectionRow(user.id, row.id)); }
     }
     if (!covers(method, conn.credentials, conn.config)) throw badRequest('Reconnect first to establish the granted OAuth permissions');
+    let verifiedAccount: Connection['account'];
     try {
       const account = await reuse.validate!(conn);
+      verifiedAccount = account;
       if (reuse.kind === 'oauth' && (!account?.id || (conn.account?.id && conn.account.id !== account.id))) throw new Error('Account mismatch');
       conn.account = account ?? conn.account;
     } catch { throw badRequest('The current credential could not be validated'); }
@@ -119,6 +127,7 @@ export async function promoteCredential(user: User, ref: string, name: string) {
     if (current.credential_id || current.credentials_enc !== row.credentials_enc || current.config_enc !== row.config_enc) throw new HttpError(409, 'The connection changed during validation; reload');
     const id = randomId('cred');
     transaction(() => {
+      bindConnectionPolicies(row.id, current, { ...conn, account: verifiedAccount }, method);
       run('INSERT INTO credentials(id, user_id, name, service_id, method_id, format, kind, context_enc, config_keys, config_enc, credentials_enc, account_id, account_label, account_avatar, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', id, user.id, label, conn.serviceId, conn.methodId, reuse.format, reuse.kind, encrypt(reuse.context(conn.config)), JSON.stringify(reuse.configKeys ?? []), encrypt(conn.config), encrypt(exportCredential(method, conn.credentials)), conn.account?.id ?? null, conn.account?.label ?? null, conn.account?.avatarUrl ?? null, now(), now());
       run('UPDATE connections SET credential_id = ?, credential_binding_enc = ?, credentials_enc = NULL, config_enc = ?, account_id = COALESCE(?, account_id), account_label = COALESCE(?, account_label), account_avatar = COALESCE(?, account_avatar) WHERE id = ?', id, encrypt(binding(conn, method)), encrypt(privateConfig(conn.config, reuse.configKeys ?? [])), conn.account?.id ?? null, conn.account?.label ?? null, conn.account?.avatarUrl ?? null, row.id);
     });
@@ -146,7 +155,10 @@ export async function linkCredential(user: User, ref: string, id: string) {
     if (current.version !== source.version || current.status !== 'ok') throw new HttpError(409, 'The credential changed during validation; reload');
     if (source.kind === 'oauth' && source.account_id && account?.id && source.account_id !== account.id) throw badRequest('The provider account does not match the shared credential');
     getConnectionRow(user.id, ref);
-    run("UPDATE connections SET credential_id = ?, credential_binding_enc = ?, credentials_enc = NULL, status = 'ok', status_message = NULL, account_id = COALESCE(?, account_id), account_label = COALESCE(?, account_label), account_avatar = COALESCE(?, account_avatar), config_enc = ?, updated_at = ? WHERE id = ?", id, encrypt(binding(candidate, method)), account?.id ?? null, account?.label ?? null, account?.avatarUrl ?? null, encrypt(privateConfig(conn.config, JSON.parse(source.config_keys))), now(), row.id);
+    policyTransaction(() => {
+      invalidateConnectionPolicies(row.id);
+      run("UPDATE connections SET credential_id = ?, credential_binding_enc = ?, credentials_enc = NULL, status = 'ok', status_message = NULL, account_id = COALESCE(?, account_id), account_label = COALESCE(?, account_label), account_avatar = COALESCE(?, account_avatar), config_enc = ?, updated_at = ? WHERE id = ?", id, encrypt(binding(candidate, method)), account?.id ?? null, account?.label ?? null, account?.avatarUrl ?? null, encrypt(privateConfig(conn.config, JSON.parse(source.config_keys))), now(), row.id);
+    });
     connectionChanged(row.id); credentialsChanged(row.id);
     return credentialView(getCredential(user.id, id));
   }));

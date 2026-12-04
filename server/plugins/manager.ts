@@ -1,4 +1,5 @@
 import { browserProfileOwner, pluginBrowserProfiles, registerServiceProfiles, stopBrowserProfiles } from '../browser-profiles.ts';
+import { pluginConnectionPolicies } from '../connection-policies.ts';
 import { validateDefinition } from '../contracts/model.ts';
 import fs from 'node:fs';
 import { obtainCredentials } from '../credential-providers.ts';
@@ -331,6 +332,7 @@ class PluginManager {
       peer: hasConfiguredPeers(),
       capabilities: { deviceQr: true, deviceUpdates: true, deviceBrowser: true, browserProfiles: true, freshLocalBrowserProfiles: true, ownerBootstrapPreflight: true, dedicatedWebSocketCommands: true },
       browserProfiles: pluginBrowserProfiles(p.id),
+      connectionPolicies: pluginConnectionPolicies(p.id),
       mcp: { oauth: mcpOAuth },
       credentials: { obtain: obtainCredentials },
     };
@@ -539,6 +541,14 @@ function validateFields(fields: Field[], where: string) {
 }
 
 function validateService(s: ServiceDefinition) {
+  if (s.connectionPolicies !== undefined) {
+    if (!Array.isArray(s.connectionPolicies)) throw new Error('Connection policies must be an array');
+    const keys = new Set<string>();
+    for (const policy of s.connectionPolicies) {
+      if (!policy || typeof policy.key !== 'string' || !/^[a-zA-Z][a-zA-Z0-9._-]{0,99}$/.test(policy.key) || keys.has(policy.key) || typeof policy.label !== 'string' || !policy.label.trim()) throw new Error('Invalid connection policy declaration');
+      keys.add(policy.key);
+    }
+  }
   if (s.websocket) {
     if (s.kind === 'mcp') throw new Error('WebSocket operations belong to HTTP services');
     validateWebSocketCapability(s.websocket);

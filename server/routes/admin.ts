@@ -1,4 +1,5 @@
 import { outputRetentionSettings, setOutputRetention } from '../activity-output.ts';
+import { adminConnectionPolicies, setConnectionPolicy } from '../connection-policies.ts';
 import { Hono, type Context } from 'hono';
 import { type Env, requireAdmin, requireUser } from '../auth.ts';
 import { badRequest } from '../http.ts';
@@ -13,6 +14,17 @@ import { createPeerLink, hasConfiguredPeers } from '../peer-settings.ts';
 
 export const admin = new Hono<Env>();
 admin.use('*', requireUser, requireAdmin);
+
+admin.get('/services/:id/connection-policies', c => {
+  c.header('cache-control', 'no-store');
+  return c.json(adminConnectionPolicies(c.req.param('id')));
+});
+admin.put('/connections/:id/policies/:key', async c => {
+  c.header('cache-control', 'no-store');
+  const body = await c.req.json();
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw badRequest('Expected a JSON object');
+  return c.json(setConnectionPolicy(c.req.param('id'), c.req.param('key'), body.value, body.bindingRevision));
+});
 
 admin.get('/activity-retention', c => { c.header('cache-control', 'no-store'); return c.json(outputRetentionSettings()); });
 admin.put('/activity-retention', async c => {

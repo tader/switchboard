@@ -298,6 +298,64 @@ read-only change collection alongside existing APIs. The core surface is disable
 by default and provisional; see the [design and delivery checklist](design/shared-contracts.md)
 for its HTTP endpoints, activity/authentication rules and remaining adapter/peer work.
 
+## Administrator-managed connection policies
+
+Declare opt-in booleans with `ServiceDefinition.connectionPolicies`, for example
+`[{ key: 'confirmedWrites', label: 'Confirmed writes' }]`. All local connections
+start disabled. Only an administrator with full access can change a declared
+policy. Connect config, plugin settings, shared credentials and peer handles do
+not confer grants. Values must be JSON booleans; missing or malformed storage
+denies access.
+
+The trusted `Connection` passed to an auth hook contains `id` and
+`bindingRevision`. Capture both in authenticated executor tickets and prepared
+actions. The backend-only `ctx.connectionPolicies` reader is scoped to the
+declaring plugin and local service:
+
+```ts
+const current = ctx.connectionPolicies?.isCurrent(serviceId, connectionId, bindingRevision) === true;
+const allowed = ctx.connectionPolicies?.isEnabled(serviceId, connectionId, bindingRevision, 'confirmedWrites') === true;
+```
+
+`isCurrent` validates a captured binding independently of the grant, so previews
+can remain available on disabled connections. `isEnabled` also requires the
+current explicit grant. Both fail closed for stale, missing, imported or
+unavailable bindings. Obtain identity from the trusted hook, never request
+headers, action arguments or a provider account ID. On older cores, absence of
+the reader or revision must deny gated mutations. Do not cache an allow result:
+check before revalidation and immediately before every downstream mutation
+release, including follow-up steps and retries. The final successful read is
+the dispatch authorization point; avoid unrelated awaited work after it. Caller
+permissions, confirmation, replay protection and provider checks still apply.
+
+Renaming and routine credential refresh preserve the revision and grants. To
+establish continuity across an interactive reconnect, an auth method can return
+an authoritative stable target string from `connectionPolicyTarget(connection)`.
+Core compares this for the old and new connections and requires matching method
+IDs and a freshly returned matching provider account ID. Labels, session IDs,
+credential references and unverified config are insufficient evidence. Missing,
+changed or uncertain evidence rotates the revision and removes grants atomically
+with the rebind. Core stores the authoritative evidence separately from retained
+display account fields; a retained display ID cannot establish continuity later.
+Shared credential linking and interactive replacement also
+invalidate affected bindings because each consumer's continuity is uncertain;
+routine shared refresh preserves them. Deletion removes grants; recreation gets
+a new revision even if the ID is reused.
+
+`GET /api/admin/services/:id/connection-policies` returns declarations and eligible
+local rows with safe display identity, `bindingRevision`, and effective `policies`.
+`PUT /api/admin/connections/:id/policies/:key` accepts
+`{ value: boolean, bindingRevision: string }` and returns canonical effective
+policies. A stale revision returns 409, a missing local row/key 404, and unavailable
+policy support 503. Reload and require a fresh selection/confirmation after a
+binding conflict. Normal connection reads include `connectionPolicies` within
+their existing owner/token visibility. Imported peer handles omit local status;
+execution on a peer must use the owning instance's trusted local binding.
+
+This additive contract does not migrate any plugin-wide setting into a grant.
+Plugin cutovers must retire their old runtime fallback separately and preserve
+their existing confirmation and execution safeguards.
+
 ## Local authentication browser profiles
 
 Browser profiles are optional and separate from reusable API credentials. Opt in
