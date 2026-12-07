@@ -135,3 +135,22 @@ test("inactive heartbeats never start or prolong polling", () => {
     db.close();
   }
 });
+
+
+test("receipt reservation rolls back with its admission and replay never reserves again", () => {
+  const { db, store } = fixture();
+  db.exec("CREATE TABLE admissions(key TEXT PRIMARY KEY)");
+  try {
+    assert.throws(() => store.intent("c", "key", {}, undefined, () => {
+      db.prepare("INSERT INTO admissions VALUES(?)").run("key");
+      throw Error("interrupted reservation");
+    }), /interrupted reservation/);
+    assert.equal(db.prepare("SELECT * FROM contract_receipts").get(), undefined);
+    assert.equal(db.prepare("SELECT * FROM admissions").get(), undefined);
+    store.intent("c", "key", {}, undefined, () => db.prepare("INSERT INTO admissions VALUES(?)").run("key"));
+    assert.equal(db.prepare("SELECT key FROM admissions").get()?.key, "key");
+    assert.deepEqual(store.intent("c", "key", {}, undefined, () => assert.fail("duplicate admission")), {
+      kind: "existing", outcome: { status: "uncertain" }, proven: false,
+    });
+  } finally { db.close(); }
+});

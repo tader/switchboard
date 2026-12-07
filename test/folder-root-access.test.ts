@@ -62,6 +62,7 @@ test('direct owner grants fence revocation against native publication and old re
     assert.equal(admission.root_id, rootId);
     assert.equal(admission.provider_id, 'fixture-owner');
     assert.ok(admission.incarnation && admission.binding_enc && admission.receipt_key);
+    assert.ok(database.one('SELECT 1 FROM contract_receipts WHERE connection = ? AND key = ?', id, admission.receipt_key));
     const result = await invoke({ ...args, rootId: 'rw' }, {
       ...ctx, async checkAccess() { await beforeFinalCheck?.(); await ctx.checkAccess?.(); await afterFinalCheck?.(); },
     });
@@ -286,6 +287,41 @@ test('direct owner grants fence revocation against native publication and old re
   const effectsBeforeReplay = native.counters.effects;
   assert.deepEqual(await publish('uncertain-native-reply'), uncertain);
   assert.equal(native.counters.effects, effectsBeforeReplay);
+  // Same-key retry while still connected settles rejection but retains cleanup.
+  const interrupted = database.one('SELECT id FROM folder_publication_admissions WHERE connection_id = ? ORDER BY rowid DESC LIMIT 1', id).id;
+  database.run('UPDATE folder_publication_admissions SET dispatch_authorized = 0, provider_generation = ? WHERE id = ?', 'retired', interrupted);
+  let recoveryResult: 'not-dispatched' | 'fenced' = 'not-dispatched';
+  const recovery = t.mock.method(plugins, 'recoverFolderPublication', async () => recoveryResult);
+  const rejected = await publish('uncertain-native-reply');
+  assert.equal(rejected.status, 503);
+  assert.equal(native.counters.effects, effectsBeforeReplay, 'retry never invokes create again');
+  assert.ok(database.one('SELECT 1 FROM folder_publication_admissions WHERE id = ?', interrupted));
+  assert.deepEqual(await publish('uncertain-native-reply'), rejected);
+  assert.ok(database.one('SELECT 1 FROM folder_publication_admissions WHERE id = ?', interrupted), 'cleanup remains pending after definitive rejection');
+  recoveryResult = 'fenced';
+  assert.deepEqual(await publish('uncertain-native-reply'), rejected);
+  assert.equal(database.one('SELECT 1 FROM folder_publication_admissions WHERE id = ?', interrupted), undefined);
+  assert.equal(database.one('SELECT state FROM folder_publication_settlements WHERE id = ?', interrupted).state, 'fenced');
+  recovery.mock.restore();
+
+  await publish('phase-race');
+  const racing = database.one('SELECT id FROM folder_publication_admissions WHERE connection_id = ? ORDER BY rowid DESC LIMIT 1', id).id;
+  database.run('UPDATE folder_publication_admissions SET dispatch_authorized = 0, provider_generation = ? WHERE id = ?', 'retired', racing);
+  const raced = t.mock.method(plugins, 'recoverFolderPublication', async () => {
+    database.run('UPDATE folder_publication_admissions SET dispatch_authorized = 1 WHERE id = ?', racing);
+    return 'fenced' as const;
+  });
+  assert.deepEqual(await publish('phase-race'), uncertain);
+  assert.equal(database.one('SELECT dispatch_authorized FROM folder_publication_admissions WHERE id = ?', racing).dispatch_authorized, 1);
+  raced.mock.restore();
+
+  const receiptCount = database.one('SELECT COUNT(*) n FROM contract_receipts').n;
+  database.db.exec("CREATE TRIGGER fail_admission BEFORE INSERT ON folder_publication_admissions BEGIN SELECT RAISE(ABORT, 'reservation interrupted'); END");
+  assert.equal((await publish('atomic-reservation')).status, 500);
+  assert.equal(database.one('SELECT COUNT(*) n FROM contract_receipts').n, receiptCount, 'failed admission leaves no used key');
+  database.db.exec('DROP TRIGGER fail_admission');
+  outcomeOverride = undefined;
+  assert.equal((await publish('atomic-reservation')).status, 200);
   outcomeOverride = 'invalid';
   assert.deepEqual(await publish('malformed-after-effect'), { status: 202, data: { status: 'uncertain' } });
   const { data: { accessChange } } = await grant('read-only');

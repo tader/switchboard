@@ -523,7 +523,8 @@ class PluginManager {
       if (result === 'fenced') return result;
       // The retired generation could not have reached native publication
       // unless core first persisted the successful final dispatch check.
-      if (neverDispatched) return 'fenced';
+      // This settles rejection only: unresolved native cleanup is still owed.
+      if (neverDispatched) return 'not-dispatched';
     } catch { /* Missing or unverifiable evidence leaves the admission pending. */ }
     finally { release?.(); }
   }

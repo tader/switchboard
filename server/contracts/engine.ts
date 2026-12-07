@@ -1,4 +1,4 @@
-import { beginFolderPublication, folderPeerGrantRevision, managedFolder, proveFolderAccess } from '../folder-root-access.ts';
+import { beginFolderPublication, recoverFolderReceipt, folderPeerGrantRevision, managedFolder, proveFolderAccess } from '../folder-root-access.ts';
 import { plugins } from "../plugins/manager.ts";
 import { isDeepStrictEqual } from "node:util";
 import { negotiatePeer, selectOperation, type BindingPin } from "./negotiation.ts";
@@ -298,6 +298,11 @@ async function callContractOnBinding(
   if (filesystem) await checkAccess();
   prepared.check();
   const store = new ContractStore(db);
+  let publication: ReturnType<typeof beginFolderPublication> | undefined;
+  const reservePublication = () => {
+    const live = proveFolderAccess(access, row.id, args.rootId, true);
+    publication = beginFolderPublication(row.id, live, access.principal, input.operation, durable ? key : undefined);
+  };
   if (!readOnly) {
     if (auth.state(row.id).status === "auth_required")
       throw new HttpError(409, "authentication_required");
@@ -305,12 +310,17 @@ async function callContractOnBinding(
       throw badRequest("Idempotency key required");
     if (filesystem && durable && (!input.idempotencyKey || input.idempotencyKey.length > 128))
       throw new HttpError(400, "invalid_idempotency_key");
-    const prior = durable ? store.intent(row.id, key, {
+    const intent = () => store.intent(row.id, key, {
       operation: input.operation,
       arguments: args,
     }, pin.bindingRevision ? sha256(JSON.stringify([
       pin.contract, pin.route, pin.bindingRevision, row.peer_id, row.remote_connection_id, descriptor.policy,
-    ])) : undefined) : null;
+    ])) : undefined, prepared.local && prepared.folderProof ? reservePublication : undefined);
+    let prior = durable ? intent() : null;
+    if (prior?.kind === "existing" && prepared.local && prepared.folderProof && prior.proven) {
+      await recoverFolderReceipt(row.id, key, prepared.check);
+      prior = intent();
+    }
     if (prior?.kind === "existing") {
       prepared.check();
       // Legacy describe and authorize do not attest current mutation authentication.
@@ -347,7 +357,7 @@ async function callContractOnBinding(
   }
   let completed = false;
   let publicationAuthorized = false;
-  let finishPublication: (() => unknown) | undefined;
+  let finishPublication: (() => unknown) | undefined = publication?.finish;
   const recordOutcome = (outcome: unknown) => {
     if (!finishPublication) {
       if (durable) store.receipt(row.id, key, outcome);
@@ -411,11 +421,9 @@ async function callContractOnBinding(
       prepared.check();
       const upload = input.operation.startsWith("filesystem.uploads.");
       if (upload) plugins.retainUploadBinding(row.service_id);
-      let publication: ReturnType<typeof beginFolderPublication> | undefined;
-      if (prepared.folderProof && !readOnly) {
-        const live = proveFolderAccess(access, row.id, args.rootId, true);
-        publication = beginFolderPublication(row.id, live, access.principal, input.operation, durable ? key : undefined);
-        finishPublication = publication.finish;
+      if (prepared.folderProof && !readOnly && !publication) {
+        reservePublication();
+        finishPublication = publication!.finish;
       }
       try {
         result = await handler.invoke(args, {

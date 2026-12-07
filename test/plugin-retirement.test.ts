@@ -45,7 +45,9 @@ test('native plugin reload requires definitive retirement of its previous genera
   await mkdir(pluginDir, { recursive: true });
   await writeFile(path.join(pluginDir, 'plugin.json'), JSON.stringify({ id, name: 'Native fixture', version: '1.0.0', retirementMustSucceed: true }));
   let recoveries = 0;
+  let cleanupAvailable = false;
   const recovery = (request: { publicationId: string; currentBinding: unknown }) => {
+    if (request.publicationId === 'cleanup-obligation') return cleanupAvailable ? 'fenced' : 'unresolved';
     if (request.publicationId.startsWith('blocked-')) return 'unresolved';
     assert.deepEqual(request.currentBinding, { identity: 'original-folder' });
     recoveries++;
@@ -98,6 +100,33 @@ test('native plugin reload requires definitive retirement of its previous genera
   assert.equal(database.one("SELECT state FROM folder_publication_settlements WHERE id = 'later-admission'").state, 'completed');
   assert.deepEqual(await confirmPage(), { state: 'pending' });
   assert.equal(recoveries, 2);
+
+  assert.equal(await plugins.recoverFolderPublication(id, publishingGeneration, {
+    publicationId: 'blocked-cleanup', currentBinding: { identity: 'original-folder' },
+  }, true), 'not-dispatched', 'unresolved cleanup is not a native fence');
+  assert.equal(await plugins.recoverFolderPublication(id, publishingGeneration, {
+    publicationId: 'blocked-authorized', currentBinding: { identity: 'original-folder' },
+  }, false), undefined, 'authorized publication still requires native evidence');
+
+  const { recoverFolderReceipt } = await import('../server/folder-root-access.ts');
+  const { ContractStore } = await import('../server/contracts/store.ts');
+  new ContractStore(database.db).intent('active-folder', 'cleanup-key', {});
+  database.run(`INSERT INTO folder_publication_admissions
+    (id,connection_id,revision,provider_id,provider_generation,binding_enc,dispatch_authorized,receipt_key)
+    VALUES('cleanup-obligation','active-folder','revision',?,?,?,0,'cleanup-key')`,
+    id, publishingGeneration, encrypt({ identity: 'original-folder' }));
+  const recoverCleanup = () => recoverFolderReceipt('active-folder', 'cleanup-key', () => {});
+  await recoverCleanup();
+  assert.ok(database.one("SELECT 1 FROM folder_publication_admissions WHERE id = 'cleanup-obligation'"));
+  assert.equal(JSON.parse(database.one("SELECT result FROM contract_receipts WHERE key = 'cleanup-key'").result).code, 'source_unavailable');
+  database.db.close();
+  database.initDb();
+  await recoverCleanup();
+  assert.ok(database.one("SELECT 1 FROM folder_publication_admissions WHERE id = 'cleanup-obligation'"));
+  cleanupAvailable = true;
+  await recoverCleanup();
+  assert.equal(database.one("SELECT 1 FROM folder_publication_admissions WHERE id = 'cleanup-obligation'"), undefined);
+  assert.equal(database.one("SELECT state FROM folder_publication_settlements WHERE id = 'cleanup-obligation'").state, 'fenced');
 
   const unconfirmedGeneration = plugins.folderGeneration(id)!;
   await writeFile(path.join(pluginDir, 'index.js'), source(false));

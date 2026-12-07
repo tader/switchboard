@@ -147,49 +147,69 @@ export function beginFolderPublication(connectionId: string, proof: ReturnType<t
   };
 }
 
+type Admission = {
+  id: string; provider_id: string; provider_generation: string; binding_enc: string;
+  dispatch_authorized: number | null; connection_id: string; receipt_key: string | null;
+};
+
+/** An authorized retry may settle its original admission without disconnecting. */
+export async function recoverFolderReceipt(connectionId: string, key: string, assertLive: () => void) {
+  const pending = all<Admission>(`SELECT * FROM folder_publication_admissions
+    WHERE connection_id = ? AND receipt_key = ? AND provider_generation IS NOT NULL AND binding_enc IS NOT NULL`, connectionId, key);
+  for (const admission of pending) await recoverAdmission(admission, assertLive);
+}
+
+async function recoverAdmission(admission: Admission, assertLive: () => void) {
+  assertLive();
+  let currentBinding: unknown;
+  try { currentBinding = decrypt(admission.binding_enc); }
+  catch { return; }
+  const evidence = await plugins.recoverFolderPublication(admission.provider_id, admission.provider_generation, {
+    publicationId: admission.id, currentBinding,
+  }, admission.dispatch_authorized === 0);
+  assertLive();
+  if (!evidence) return;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    // Recovery awaits native work. Never settle a phase that changed meanwhile.
+    const current = one(`SELECT 1 FROM folder_publication_admissions
+      WHERE id = ? AND provider_generation = ? AND dispatch_authorized IS ?`,
+      admission.id, admission.provider_generation, admission.dispatch_authorized);
+    if (current) {
+      if (evidence !== 'not-dispatched') {
+        run('DELETE FROM folder_publication_admissions WHERE id = ? AND provider_generation = ? AND dispatch_authorized IS ?',
+          admission.id, admission.provider_generation, admission.dispatch_authorized);
+        run('INSERT INTO folder_publication_settlements(id,state,settled_at) VALUES(?,?,?)', admission.id, evidence, now());
+      }
+      // Keep unresolved cleanup durable in the original admission. Only a native
+      // fence or completion proves it can be removed, even after rejection.
+      if ((evidence === 'fenced' || evidence === 'not-dispatched') && admission.receipt_key) {
+        const rejection = filesystemRejection({ definitive: true, code: 'source_unavailable' });
+        run('UPDATE contract_receipts SET result = ? WHERE connection = ? AND key = ? AND result = ?',
+          JSON.stringify(rejection), admission.connection_id, admission.receipt_key, JSON.stringify({ status: 'uncertain' }));
+      }
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 export async function recoverFolderAccessChange(userId: string, changeId: string, affectedRevision: string, assertLive: () => void) {
   const change = one<{ affected_revision: string | null; direct_only: number; recovery_after: string | null }>(
     'SELECT affected_revision,direct_only,recovery_after FROM folder_access_changes WHERE id = ? AND user_id = ?', changeId, userId);
   if (!change) throw notFound('Access change not found');
   if (change.affected_revision !== affectedRevision) throw new HttpError(409, 'folder_settings_conflict');
   if (!change.direct_only) throw new HttpError(409, 'folder_confirmation_unavailable');
-  const pending = all<{ id: string; provider_id: string; provider_generation: string; binding_enc: string; dispatch_authorized: number | null; connection_id: string; receipt_key: string | null }>(
+  const pending = all<Admission>(
     `SELECT a.id, a.provider_id, a.provider_generation, a.binding_enc, a.dispatch_authorized, a.connection_id, a.receipt_key FROM folder_publication_admissions a
      JOIN folder_access_change_admissions link ON link.admission_id = a.id
      WHERE link.change_id = ? AND a.id > ? AND a.provider_generation IS NOT NULL AND a.binding_enc IS NOT NULL
      ORDER BY a.id LIMIT 32`, changeId, change.recovery_after ?? '');
   for (const admission of pending) {
-    assertLive();
-    let currentBinding: unknown;
-    try { currentBinding = decrypt(admission.binding_enc); }
-    catch {
-      run('UPDATE folder_access_changes SET recovery_after = ? WHERE id = ?', admission.id, changeId);
-      continue;
-    }
-    const evidence = await plugins.recoverFolderPublication(admission.provider_id, admission.provider_generation, {
-      publicationId: admission.id, currentBinding,
-    }, admission.dispatch_authorized === 0);
-    assertLive();
+    await recoverAdmission(admission, assertLive);
     run('UPDATE folder_access_changes SET recovery_after = ? WHERE id = ?', admission.id, changeId);
-    if (!evidence) continue;
-    // Keep the used key. A proven fence can replace its uncertain result.
-    // Completion may depend on provider-specific fields, so do not synthesize it.
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const removed = run('DELETE FROM folder_publication_admissions WHERE id = ? AND provider_generation = ?', admission.id, admission.provider_generation);
-      if (removed.changes) {
-        run('INSERT INTO folder_publication_settlements(id,state,settled_at) VALUES(?,?,?)', admission.id, evidence, now());
-        if (evidence === 'fenced' && admission.receipt_key) {
-          const rejection = filesystemRejection({ definitive: true, code: 'source_unavailable' });
-          run('UPDATE contract_receipts SET result = ? WHERE connection = ? AND key = ? AND result = ?',
-            JSON.stringify(rejection), admission.connection_id, admission.receipt_key, JSON.stringify({ status: 'uncertain' }));
-        }
-      }
-      db.exec('COMMIT');
-    } catch (error) {
-      db.exec('ROLLBACK');
-      throw error;
-    }
   }
   assertLive();
   if (pending.length < 32) run('UPDATE folder_access_changes SET recovery_after = NULL WHERE id = ?', changeId);
