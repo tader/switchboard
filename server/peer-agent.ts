@@ -1,7 +1,7 @@
 import { checkResponseTransport, streamingPolicy } from './public-transport.ts';
 import { contractAuthRevision } from './contracts/auth-revision.ts';
 import { config } from './config.ts';
-import { HTTP_TRANSPORT_FEATURE, CONTRACT_PEER_FEATURE, CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE, contractPeerOperation } from './peer-protocol.ts';
+import { HTTP_TRANSPORT_FEATURE, CONTRACT_PEER_FEATURE, CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE, OWNER_FOLDER_GRANTS_FEATURE, contractPeerOperation } from './peer-protocol.ts';
 import { provideCredentials } from './credential-providers.ts';
 import { one } from './db.ts';
 import { executeWebSocket } from './websocket.ts';
@@ -16,7 +16,7 @@ import { all } from './db.ts';
 import { executeMcp } from './provider-mcp.ts';
 import { sharedConnection } from './peer-settings.ts';
 import { peerConnection } from './peers.ts';
-import { instanceId, MAX_PEER_HOPS, PEER_OPERATIONS } from './peer-protocol.ts';
+import { instanceId, MAX_PEER_HOPS, PEER_OPERATIONS, peerRoute } from './peer-protocol.ts';
 import { HttpError } from './http.ts';
 
 const auditSources = new Set<AuditSource>(['proxy', 'call', 'saved-call', 'console', 'token', 'mcp', 'plugin']);
@@ -38,7 +38,7 @@ export function sharedCatalogue(peerId: string, targetInstance?: string) {
       hasContracts: config.sharedContracts && (row.peer_id ? peerConnection(row.user_id, row.peer_id, row.remote_connection_id).hasContracts : !!plugins.service(c.serviceId)?.contracts),
       hasOpenapi: c.hasOpenapi, hasWebSocket: c.hasWebSocket, status: c.status, route }];
   });
-  return { instanceId: instanceId(), connections, features: [HTTP_TRANSPORT_FEATURE, ...(config.sharedContracts ? [CONTRACT_PEER_FEATURE, CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE] : [])] };
+  return { instanceId: instanceId(), connections, features: [HTTP_TRANSPORT_FEATURE, ...(config.sharedContracts ? [CONTRACT_PEER_FEATURE, CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE, OWNER_FOLDER_GRANTS_FEATURE] : [])] };
 }
 function decodeInput(raw: any): CallInput {
   return { method: String(raw?.method ?? 'GET'), url: String(raw?.url ?? ''), pathParams: raw?.pathParams, query: raw?.query, headers: raw?.headers,
@@ -65,7 +65,10 @@ export async function handleSharedRequest(peerId: string, peerUserId: string, op
   }
   if (operation === 'contracts') {
     const { handleContractPeer } = await import('./contracts/peer.ts');
-    return handleContractPeer(peerWebsocketAccess(user, peerId, peerUserId, caller.tokenId!), row.id, payload, signal ?? new AbortController().signal, caller, features, contractOperation);
+    const access = peerWebsocketAccess(user, peerId, peerUserId, caller.tokenId!);
+    if (features.includes(OWNER_FOLDER_GRANTS_FEATURE) && features.includes(CONTRACT_BINDINGS_FEATURE) &&
+        peerRoute.getStore()?.path.length === 1) access.ownerFolderEdge = true;
+    return handleContractPeer(access, row.id, payload, signal ?? new AbortController().signal, caller, features, contractOperation);
   }
   if (operation === 'websocket') return executeWebSocket(peerWebsocketAccess(user, peerId, peerUserId, caller.tokenId!), row.id, payload.input, signal, caller);
   if (operation === 'mcp') return executeMcp(user, row.id, payload.input, signal, caller);

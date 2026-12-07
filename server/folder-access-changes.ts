@@ -61,6 +61,8 @@ export function beginFolderDisconnect(userId: string, connectionId: string, labe
     const change = one<AccessChangeRow>(`${select}
       AND connection_id = ? AND kind = 'disconnect' AND confirmed_at IS NULL ORDER BY created_at DESC LIMIT 1`,
       userId, connectionId);
+    if (change && directOnly)
+      run('UPDATE folder_access_changes SET direct_only = 1 WHERE id = ?', change.id);
     const result = change
       ? { ...change, state: 'pending' as const }
       : recordFolderAccessChange(userId, connectionId, label, 'disconnect', affectedRevision, directOnly);

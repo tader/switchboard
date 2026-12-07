@@ -451,6 +451,15 @@ const migrations: string[] = [
    ALTER TABLE folder_publication_admissions ADD COLUMN incarnation TEXT;
    ALTER TABLE folder_publication_admissions ADD COLUMN provider_id TEXT;
    ALTER TABLE folder_publication_admissions ADD COLUMN binding_enc TEXT;`,
+  `ALTER TABLE folder_connection_settings ADD COLUMN peer_write_history INTEGER;
+   UPDATE folder_connection_settings SET peer_write_history = 0 WHERE root_id IS NOT NULL AND provider_id IS NOT NULL;
+   CREATE TABLE folder_root_peer_grants (
+     connection_id TEXT NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
+     peer_id TEXT NOT NULL REFERENCES peers(id) ON DELETE CASCADE,
+     root_id TEXT NOT NULL,
+     read_incarnation TEXT NOT NULL,
+     PRIMARY KEY (connection_id, peer_id)
+   );`,
 ];
 
 export function initDb() {

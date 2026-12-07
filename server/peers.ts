@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { config } from './config.ts';
-import { HTTP_TRANSPORT_FEATURE, CONTRACT_PEER_FEATURE, CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE, contractPeerOperation, peerFeatures } from './peer-protocol.ts';
+import { HTTP_TRANSPORT_FEATURE, CONTRACT_PEER_FEATURE, CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE, OWNER_FOLDER_GRANTS_FEATURE, contractPeerOperation, peerFeatures } from './peer-protocol.ts';
 import { peerDisconnected } from './peer-events.ts';
 import { configuredPeerLinks, onPeersChanged, peersChanged, peerStatuses, peerToken, sharedConnection, validPeerName, validPeerUrl, type PeerStatus } from './peer-settings.ts';
 import type { Server } from 'node:http';
@@ -191,6 +191,7 @@ export function deletePeer(id: string) {
   run('UPDATE peers SET disabled = 1, removed = 1, name = ?, catalog_json = NULL WHERE id = ?', `removed-${id}`, id);
   // Preserve imported handles referenced by saved calls; this tombstone cannot reconnect.
   run('UPDATE peers SET token_hash = ? WHERE id = ?', sha256(randomToken(32)), id);
+  run('DELETE FROM folder_root_peer_grants WHERE peer_id = ?', id);
   run('DELETE FROM connection_peer_shares WHERE peer_id = ?', id);
   peersChanged();
 }
@@ -374,7 +375,7 @@ export function attachPeerWebSockets(server: Server) {
     if (!row) { socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n'); socket.destroy(); return; }
     wss.handleUpgrade(request, socket, head, ws => {
       registerSession(ws, row.id);
-      ws.send(JSON.stringify({ protocol: PROTOCOL, type: 'welcome', instanceId: instanceId(), peerId: row.id, heartbeatSeconds: 20, maxMessageBytes: MAX_MESSAGE, features: [HTTP_TRANSPORT_FEATURE, ...(config.sharedContracts ? [CONTRACT_PEER_FEATURE, CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE] : [])] }));
+      ws.send(JSON.stringify({ protocol: PROTOCOL, type: 'welcome', instanceId: instanceId(), peerId: row.id, heartbeatSeconds: 20, maxMessageBytes: MAX_MESSAGE, features: [HTTP_TRANSPORT_FEATURE, ...(config.sharedContracts ? [CONTRACT_PEER_FEATURE, CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE, OWNER_FOLDER_GRANTS_FEATURE] : [])] }));
     });
   });
   return () => { for (const id of [...sessions.keys()]) closeSession(id, 1001, 'Server stopping'); wss.close(); };

@@ -13,7 +13,7 @@ test('direct owner grants fence revocation against native publication and old re
   process.env.SWITCHBOARD_SHARED_CONTRACTS = '1';
   const database = await import('../server/db.ts');
   const { initKey, encrypt } = await import('../server/crypto.ts');
-  const { createUser, createSession, createToken, updateToken, deleteToken } = await import('../server/users.ts');
+  const { createUser, createSession, createToken, updateToken, deleteToken, retireOriginTokens } = await import('../server/users.ts');
   const { plugins } = await import('../server/plugins/manager.ts');
   const { api } = await import('../server/routes/connections.ts');
   const { HttpError } = await import('../server/http.ts');
@@ -75,8 +75,8 @@ test('direct owner grants fence revocation against native publication and old re
   const time = Date.now();
   database.run(`INSERT INTO connections(id,user_id,service_id,method_id,name,config_enc,credentials_enc,created_at,updated_at)
     VALUES(?,?,'fixture','fixture','folder',?,?,?,?)`, id, owner.id, encrypt({}), encrypt({}), time, time);
-  database.run(`INSERT INTO folder_connection_settings(connection_id,revision,allow_write,display_label,provider_id,root_id)
-    VALUES(?,'initial',1,'Project files','fixture-owner',?)`, id, rootId);
+  database.run(`INSERT INTO folder_connection_settings(connection_id,revision,allow_write,display_label,provider_id,root_id,peer_write_history)
+    VALUES(?,'initial',1,'Project files','fixture-owner',?,0)`, id, rootId);
 
   const grant = (mode: string | null) => call(`/connections/${id}/folder-token-grants/${token.token.id}`, 'PUT', { mode });
   const rootsPath = `/connections/${id}/contracts/v1/call`;
@@ -90,6 +90,39 @@ test('direct owner grants fence revocation against native publication and old re
   assert.deepEqual(ownerRoots.data.items.map((r: any) => r.name), ['Project files']);
   assert.throws(() => proveFolderAccess({ user: owner, peerId: 'relay', principal: 'peer', check() {} }, id, rootId, false),
     /contract_peer_upgrade_required/);
+  const { createPeer } = await import('../server/peers.ts');
+  const { setConnectionShares } = await import('../server/peer-settings.ts');
+  const { handleSharedRequest } = await import('../server/peer-agent.ts');
+  const { CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE, OWNER_FOLDER_GRANTS_FEATURE, instanceId, peerRoute } =
+    await import('../server/peer-protocol.ts');
+  const peer = createPeer('Folder recipient', owner.id).peer;
+  const peerIds = [peer.id];
+  setConnectionShares(owner.id, id, { peerIds });
+  const peerFeatures = [CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE, OWNER_FOLDER_GRANTS_FEATURE];
+  const fromPeer = (input: Record<string, unknown>, features = peerFeatures, route = ['recipient']) =>
+    peerRoute.run({ path: route, deadline: Date.now() + 5000 }, () =>
+      handleSharedRequest(peer.id, 'recipient-user', 'contracts', { connection: id, ...input }, undefined, features));
+  const discovery = { action: 'describe', operation: 'filesystem.roots.list' };
+  const approvePeer = (mode: string | null) => call(`/connections/${id}/folder-peer-grants/${peer.id}`, 'PUT', { mode });
+  await assert.rejects(fromPeer(discovery), /operation_not_available/);
+  assert.equal((await approvePeer('read-only')).status, 200);
+  await assert.rejects(fromPeer(discovery, peerFeatures.slice(0, 2)), /contract_peer_upgrade_required/);
+  await assert.rejects(fromPeer(discovery, peerFeatures, ['downstream', 'recipient']), /contract_peer_upgrade_required/);
+  await assert.rejects(fromPeer({ ...discovery, operation: 'filesystem.files.create' }), /read_only/);
+  const ownerDescription = await fromPeer(discovery);
+  assert.equal(ownerDescription.ownerFolderGrant, true);
+  const discovered = ownerDescription.operations[0];
+  const accessBinding = { route: [instanceId()], contract: discovered.contract, bindingRevision: discovered.bindingRevision, legacyOnly: false };
+  const remoteList = { action: 'call', callerScope: 'a'.repeat(64), binding: accessBinding,
+    input: { operation: 'filesystem.roots.list', arguments: {}, contract: discovered.contract } };
+  const remoteResult = await fromPeer(remoteList);
+  assert.deepEqual(remoteResult.result.items.map((row: any) => [row.name, row.mode]), [['Project files', 'read-only']]);
+  setConnectionShares(owner.id, id, { peerIds: [] });
+  setConnectionShares(owner.id, id, { peerIds });
+  await assert.rejects(fromPeer(remoteList), /operation_not_available/);
+  assert.equal((await approvePeer('read-only')).status, 200);
+  await assert.rejects(fromPeer(remoteList), /contract_mismatch/);
+
   assert.equal((await grant('read-only')).status, 200);
   assert.equal((await listRoots(bearer)).data.items[0].mode, 'read-only');
   assert.equal((await publish('revoke-wins')).status, 403);
@@ -176,11 +209,39 @@ test('direct owner grants fence revocation against native publication and old re
   outcomeOverride = 'invalid';
   assert.deepEqual(await publish('malformed-after-effect'), { status: 202, data: { status: 'uncertain' } });
   const { data: { accessChange } } = await grant('read-only');
-  database.db.close();
-  database.initDb();
   assert.deepEqual((await call(`/connection-folder-access-changes/${accessChange.id}/confirm`, 'POST',
     { affectedRevision: accessChange.affectedRevision })).data, { state: 'pending' });
 
+  const { requestOrigin } = await import('../server/request-origin.ts');
+  const publicOrigin = { url: 'https://owner.example', generation: 'retiring', mode: 'stable' as const,
+    signal: new AbortController().signal };
+  const originKey = `${publicOrigin.url}#${publicOrigin.generation}`;
+  const originToken = createToken(owner.id, 'Retiring origin', null, null, { originKey });
+  assert.equal((await call(`/connections/${id}/folder-token-grants/${originToken.token.id}`, 'PUT', { mode: 'read-write' })).status, 200);
+  const originBearer = { authorization: 'Bearer ' + originToken.secret };
+  const otherOrigin = { ...publicOrigin, generation: 'other' };
+  const otherOriginToken = createToken(owner.id, 'Other origin', null, null, { originKey: `${otherOrigin.url}#${otherOrigin.generation}` });
+  assert.equal((await call(`/connections/${id}/folder-token-grants/${otherOriginToken.token.id}`, 'PUT', { mode: 'read-only' })).status, 200);
+  outcomeOverride = undefined;
+  let finishOrigin!: () => void;
+  let enteredOrigin!: () => void;
+  const originHold = new Promise<void>(resolve => { finishOrigin = resolve; });
+  const originReady = new Promise<void>(resolve => { enteredOrigin = resolve; });
+  afterFinalCheck = async () => { enteredOrigin(); await originHold; };
+  const originPublication = requestOrigin.run(publicOrigin, () => publish('origin-publication', originBearer));
+  await Promise.race([originReady, originPublication.then(result => assert.fail(JSON.stringify(result)))]);
+  try {
+    retireOriginTokens(originKey);
+    assert.equal((await requestOrigin.run(publicOrigin, () => publish('origin-denied', originBearer))).status, 401);
+    const originChange = database.one("SELECT id, affected_revision FROM folder_access_changes WHERE kind='reduce' ORDER BY rowid DESC LIMIT 1");
+    const confirmOrigin = () => call(`/connection-folder-access-changes/${originChange.id}/confirm`, 'POST',
+      { affectedRevision: originChange.affected_revision });
+    assert.deepEqual((await confirmOrigin()).data, { state: 'pending' });
+    finishOrigin();
+    await originPublication;
+    assert.equal((await requestOrigin.run(otherOrigin, () => listRoots({ authorization: 'Bearer ' + otherOriginToken.secret }))).status, 200);
+    assert.deepEqual((await confirmOrigin()).data, { state: 'confirmed' });
+  } finally { finishOrigin(); }
   assert.equal((await grant('read-write')).status, 200);
   deleteToken(owner.id, token.token.id);
   const tokenDeletion = database.one("SELECT id, affected_revision FROM folder_access_changes WHERE kind='reduce' ORDER BY rowid DESC LIMIT 1");
@@ -196,8 +257,10 @@ test('direct owner grants fence revocation against native publication and old re
   database.run('DELETE FROM folder_access_change_admissions WHERE change_id = ?', disconnect.id);
   database.db.close();
   database.initDb();
+  assert.deepEqual((await confirm({ id: accessChange.id, affected_revision: accessChange.affectedRevision })).data, { state: 'pending' });
   assert.deepEqual((await confirm(disconnect)).data, { state: 'pending' });
-  method.beforeDelete = undefined;
+  database.run('UPDATE folder_access_changes SET direct_only = 0 WHERE id = ?', disconnect.id);
+  plugins.services.delete('fixture');
   assert.equal((await call(`/connections/${id}`, 'DELETE')).data.accessChange.id, disconnect.id);
   assert.ok(database.one('SELECT 1 FROM folder_access_change_admissions WHERE change_id = ?', disconnect.id));
   assert.ok(database.one('SELECT binding_enc FROM folder_publication_admissions WHERE connection_id = ?', id).binding_enc);

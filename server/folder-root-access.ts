@@ -63,14 +63,38 @@ export function approveFolderToken(userId: string, connectionId: string, tokenId
   }
 }
 
+/** Approve the authenticated, directly connected peer for this root. */
+export function approveFolderPeer(userId: string, connectionId: string, peerId: string, mode: unknown) {
+  const folder = activeFolder(connectionId, userId);
+  if (mode !== 'read-only' && mode !== null) throw badRequest('Invalid folder peer grant');
+  if (mode === null) {
+    run('DELETE FROM folder_root_peer_grants WHERE connection_id = ? AND peer_id = ?', connectionId, peerId);
+  } else {
+    if (!one(`SELECT 1 FROM connection_peer_shares s JOIN peers p ON p.id = s.peer_id
+      WHERE s.connection_id = ? AND s.peer_id = ? AND p.disabled = 0 AND p.removed = 0`, connectionId, peerId))
+      throw notFound('Peer share not found');
+    run(`INSERT INTO folder_root_peer_grants(connection_id,peer_id,root_id,read_incarnation)
+      VALUES(?,?,?,?) ON CONFLICT(connection_id,peer_id) DO NOTHING`,
+      connectionId, peerId, folder.rootId, randomToken());
+  }
+  return { mode };
+}
+
 export function proveFolderAccess(access: WebSocketAccess, connectionId: string, root: unknown, write: boolean, listing = false) {
   access.check(connectionId);
-  if (access.peerId) throw new HttpError(501, 'contract_peer_upgrade_required');
+  if (access.peerId && !access.ownerFolderEdge) throw new HttpError(501, 'contract_peer_upgrade_required');
   const folder = activeFolder(connectionId, access.user.id);
   if (!listing && root !== folder.rootId) throw new HttpError(403, 'operation_not_available');
   let writable = !!folder.allow_write;
   let incarnation = write ? folder.owner_write_incarnation ?? folder.rootId : 'owner';
-  if (access.principal.startsWith('token:')) {
+  if (access.peerId) {
+    const grant = one<{ read_incarnation: string }>(
+      'SELECT read_incarnation FROM folder_root_peer_grants WHERE connection_id = ? AND peer_id = ? AND root_id = ?',
+      connectionId, access.peerId, folder.rootId);
+    if (!grant) throw new HttpError(403, 'operation_not_available');
+    writable = false;
+    incarnation = grant.read_incarnation;
+  } else if (access.principal.startsWith('token:')) {
     const grant = one<{ read_incarnation: string; write_incarnation: string | null }>(
       'SELECT read_incarnation,write_incarnation FROM folder_root_token_grants WHERE connection_id = ? AND root_id = ? AND token_id = ?',
       connectionId, folder.rootId, access.principal.slice(6),

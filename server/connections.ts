@@ -263,7 +263,7 @@ export async function deleteConnection(userId: string, ref: string, assertLive?:
     run('UPDATE saved_calls SET connection_id = NULL WHERE connection_id = ?', row.id);
     return;
   }
-  const settings = one<{ display_label: string | null; revision: string }>('SELECT display_label, revision FROM folder_connection_settings WHERE connection_id = ?', row.id);
+  const settings = one<{ display_label: string | null; revision: string; peer_write_history: number | null }>('SELECT display_label, revision, peer_write_history FROM folder_connection_settings WHERE connection_id = ?', row.id);
   if (!settings) {
     await cleanConnection(userId, row);
     removeConnection(row.id);
@@ -273,7 +273,7 @@ export async function deleteConnection(userId: string, ref: string, assertLive?:
   return reserveFolderDisconnect(row.id, async () => {
     assertLive?.();
     const accessChange = beginFolderDisconnect(userId, row.id, settings.display_label ?? row.name, settings.revision,
-      connectionService(row)?.authMethods.some(method => method.id === row.method_id && method.folderDataPlane === true));
+      settings.peer_write_history === 0);
     retireConnectionFolderDrafts(row.id);
     await cleanConnection(userId, row, assertLive);
     assertLive?.();

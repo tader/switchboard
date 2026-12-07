@@ -44,6 +44,7 @@ export interface OperationView {
   bindingRevision?: string;
 }
 export interface ContractView {
+  ownerFolderGrant?: true;
   version: 1;
   changes: { native: boolean; reconciliation: boolean };
   filesystem?: { version: 1; revision: number };
@@ -132,6 +133,7 @@ async function prepareBinding(
   const filesystemRevision = filesystem?.contract.selector.revision;
   const view: ContractView = {
     version: 1,
+    ...(folderProof && access.peerId ? { ownerFolderGrant: true as const } : {}),
     ...(filesystemRevision !== undefined ? { filesystem: { version: 1 as const, revision: filesystemRevision } } : {}),
     changes: {
       native: reads && typeof definition.watch === "function",

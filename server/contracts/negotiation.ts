@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { sha256 } from "../crypto.ts";
 import { HttpError } from "../http.ts";
 import { pinContractPeer, requestPeer } from "../peers.ts";
-import { CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE } from "../peer-protocol.ts";
+import { CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE, OWNER_FOLDER_GRANTS_FEATURE } from "../peer-protocol.ts";
 import type { Caller } from "../audit.ts";
 import type { WebSocketAccess } from "../websocket-access.ts";
 import type { ContractView, OperationView } from "./engine.ts";
@@ -53,7 +53,7 @@ function operationProof(op: OperationView, upgraded: boolean): boolean {
 }
 
 export async function negotiatePeer(
-  access: Pick<WebSocketAccess, "user" | "check">, row: any, signal: AbortSignal, caller?: Caller,
+  access: Pick<WebSocketAccess, "user" | "check"> & Partial<Pick<WebSocketAccess, "principal" | "peerId">>, row: any, signal: AbortSignal, caller?: Caller,
   operation?: string, selector?: ContractSelector,
 ) {
   const peer = pinContractPeer(access.user.id, row.peer_id, row.remote_connection_id);
@@ -86,6 +86,13 @@ export async function negotiatePeer(
     return view;
   };
   const view = await description(upgraded ? operation : undefined, selector);
+  if (view.ownerFolderGrant === true) {
+    if (!upgraded || !peer.features.includes(OWNER_FOLDER_GRANTS_FEATURE) || route.length !== 1)
+      throw new HttpError(501, "contract_peer_upgrade_required");
+    // A receiving peer needs a separate local ceiling before granting its tokens access.
+    if (access.peerId || !access.principal?.startsWith("session:"))
+      throw new HttpError(403, "operation_not_available");
+  }
   const fsEvidence = (proof: ContractView) => proof.filesystem?.version === 1 && proof.filesystem.revision === 1;
   const legacyProof = async (name: string) => {
     try {

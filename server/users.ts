@@ -316,6 +316,20 @@ export function deleteToken(userId: string, id: string) {
   accessChanged();
 }
 
+export function retireOriginTokens(origin: string) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const token of all<{ id: string; user_id: string }>('SELECT id,user_id FROM api_tokens WHERE origin_key = ?', origin)) {
+      retireTokenFolderGrants(token.user_id, token.id, []);
+    }
+    run('DELETE FROM api_tokens WHERE origin_key = ?', origin);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 export function tokenUser(secret: string): { user: User; token: ApiToken } | undefined {
   const r = one('SELECT * FROM api_tokens WHERE token_hash = ?', sha256(secret));
   if (!r || (r.expires_at && r.expires_at < now())) return;

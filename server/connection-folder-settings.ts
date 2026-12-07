@@ -63,7 +63,7 @@ function providerFor(serviceId: string, methodId: string) {
 }
 
 function saved(actor: Actor, id: string) {
-  const row = one(`SELECT c.*, f.revision, f.allow_write, f.display_label, f.provider_id, f.root_id, f.owner_write_incarnation FROM connections c
+  const row = one(`SELECT c.*, f.revision, f.allow_write, f.display_label, f.provider_id, f.root_id, f.owner_write_incarnation, f.peer_write_history FROM connections c
     JOIN folder_connection_settings f ON f.connection_id = c.id
     WHERE c.id = ? AND c.user_id = ? AND c.peer_id IS NULL`, id, actor.userId);
   if (!row) throw notFound('Connection not found');
@@ -350,11 +350,14 @@ export async function saveFolderSettings(actor: Actor, target: Omit<Target, 'rev
         run('UPDATE folder_connection_settings SET revision = ?, allow_write = ?, display_label = ?, root_id = ?, owner_write_incarnation = ? WHERE connection_id = ?',
           revision, +write, label, selection ? randomToken() : row.root_id,
           row.allow_write && !write ? randomToken() : row.owner_write_incarnation, connectionId);
-        if (selection) run('DELETE FROM folder_root_token_grants WHERE connection_id = ?', connectionId);
+        if (selection) {
+          run('DELETE FROM folder_root_token_grants WHERE connection_id = ?', connectionId);
+          run('DELETE FROM folder_root_peer_grants WHERE connection_id = ?', connectionId);
+        }
         else if (row.allow_write && !write) run('UPDATE folder_root_token_grants SET write_incarnation = NULL WHERE connection_id = ?', connectionId);
         if (selection || (row.allow_write && !write)) {
           accessChange = recordFolderAccessChange(actor.userId, connectionId, label, selection ? 'replace' : 'reduce', row.revision,
-            plugins.service(draft.serviceId)?.authMethods.some(method => method.id === draft.methodId && method.folderDataPlane === true));
+            row.peer_write_history === 0);
         }
       } else {
         connectionId = randomId('c');
@@ -363,7 +366,7 @@ export async function saveFolderSettings(actor: Actor, target: Omit<Target, 'rev
         run(`INSERT INTO connections(id,user_id,service_id,method_id,name,config_enc,credentials_enc,created_at,updated_at,kind)
           VALUES(?,?,?,?,?,?,?,?,?,?)`, connectionId, actor.userId, draft.serviceId, draft.methodId, name,
           encrypt({}), encrypt(prepared!.binding), stamp, stamp, plugins.service(draft.serviceId)?.kind ?? 'http');
-        run('INSERT INTO folder_connection_settings(connection_id,revision,allow_write,display_label,provider_id,root_id) VALUES(?,?,?,?,?,?)',
+        run('INSERT INTO folder_connection_settings(connection_id,revision,allow_write,display_label,provider_id,root_id,peer_write_history) VALUES(?,?,?,?,?,?,0)',
           connectionId, revision, +write, displayLabel ?? name, draft.providerId, randomToken());
       }
       result = resultFor(actor, connectionId, revision, accessChange);

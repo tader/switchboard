@@ -12,6 +12,7 @@ export interface WebSocketAccess {
   user: User;
   principal: string;
   peerId?: string;
+  ownerFolderEdge?: true;
   check(connectionId: string): void;
 }
 export function websocketAccess(c: Context<Env>): WebSocketAccess {
