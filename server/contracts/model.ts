@@ -19,10 +19,18 @@ export type {
   ContractOperation,
   ContractDefinition,
   ChangeEvent,
+  FilesystemAuthorizationContext,
+  FilesystemContext,
+  FilesystemRejection,
+  FilesystemPath,
+  FilesystemEntry,
+  FilesystemRoot,
+  FilesystemUpload,
 } from "../plugins/api.ts";
 import type { Category } from "../plugins/api.ts";
-export const CATEGORIES: Category[] = ["calendar", "email", "messaging"];
+export const CATEGORIES: Category[] = ["calendar", "email", "messaging", "filesystem"];
 export const CONTRACT_OPERATIONS = {
+  filesystem: ["filesystem.roots.list", "filesystem.entries.list", "filesystem.entries.get", "filesystem.content.get", "filesystem.files.create", "filesystem.files.replace", "filesystem.files.append", "filesystem.files.writeAt", "filesystem.files.delete", "filesystem.directories.create", "filesystem.directories.delete", "filesystem.entries.rename", "filesystem.uploads.begin", "filesystem.uploads.get", "filesystem.uploads.commit", "filesystem.uploads.abort", "filesystem.uploads.chunk"],
   calendar: [
     "calendar.calendars.list",
     "calendar.events.list",
@@ -81,6 +89,7 @@ export function validateDefinition(
       !(CONTRACT_OPERATIONS[op.category] as readonly string[]).includes(name) ||
       typeof op.readOnly !== "boolean" ||
       typeof op.invoke !== "function" ||
+      (op.category === "filesystem" && typeof op.authorize !== "function") ||
       !op.inputSchema ||
       !op.outputSchema ||
       (op.inputConstraints !== undefined &&

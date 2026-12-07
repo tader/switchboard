@@ -1,7 +1,7 @@
 import { checkResponseTransport, streamingPolicy } from './public-transport.ts';
 import { contractAuthRevision } from './contracts/auth-revision.ts';
 import { config } from './config.ts';
-import { HTTP_TRANSPORT_FEATURE, CONTRACT_PEER_FEATURE } from './peer-protocol.ts';
+import { HTTP_TRANSPORT_FEATURE, CONTRACT_PEER_FEATURE, FILESYSTEM_PEER_FEATURE } from './peer-protocol.ts';
 import { provideCredentials } from './credential-providers.ts';
 import { one } from './db.ts';
 import { executeWebSocket } from './websocket.ts';
@@ -38,7 +38,7 @@ export function sharedCatalogue(peerId: string, targetInstance?: string) {
       hasContracts: config.sharedContracts && (row.peer_id ? peerConnection(row.user_id, row.peer_id, row.remote_connection_id).hasContracts : !!plugins.service(c.serviceId)?.contracts),
       hasOpenapi: c.hasOpenapi, hasWebSocket: c.hasWebSocket, status: c.status, route }];
   });
-  return { instanceId: instanceId(), connections, features: [HTTP_TRANSPORT_FEATURE, ...(config.sharedContracts ? [CONTRACT_PEER_FEATURE] : [])] };
+  return { instanceId: instanceId(), connections, features: [HTTP_TRANSPORT_FEATURE, ...(config.sharedContracts ? [CONTRACT_PEER_FEATURE, FILESYSTEM_PEER_FEATURE] : [])] };
 }
 function decodeInput(raw: any): CallInput {
   return { method: String(raw?.method ?? 'GET'), url: String(raw?.url ?? ''), pathParams: raw?.pathParams, query: raw?.query, headers: raw?.headers,

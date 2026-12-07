@@ -10,7 +10,7 @@ import { onConnectionChange } from "../connection-events.ts";
 import { onAccessChange } from "../access-events.ts";
 import { onPeersChanged } from "../peer-settings.ts";
 import { ContractStore, ACTIVITY_LEASE, IDLE_GRACE } from "./store.ts";
-import { callContract, contractFailure, describeContract } from "./engine.ts";
+import { authorizeFilesystem, callContract, contractFailure, describeContract } from "./engine.ts";
 import { bindActivity, collectors, pushSources } from "./service.ts";
 function owned(access: WebSocketAccess, id: unknown, connection: string) {
   if (typeof id !== "string") throw badRequest("Subscription required");
@@ -41,6 +41,9 @@ export async function handleContractPeer(
   access.check(connection);
   try {
     switch (payload.action) {
+      case "authorize":
+        await authorizeFilesystem(access, connection, payload.operation, payload.arguments, signal, payload.callerScope);
+        return { authorized: true };
       case "describe":
         return describeContract(
           access,
@@ -60,6 +63,7 @@ export async function handleContractPeer(
             signal,
             caller,
             collectors(),
+            payload.callerScope,
           );
           status = r.status;
           return r;
@@ -178,6 +182,8 @@ export async function handleContractPeer(
     const f = contractFailure(error);
     throw Object.assign(new HttpError(f.status, f.code), {
       code: f.code,
+      ...((error as any)?.definitive === true ? { definitive: true } : {}),
+      ...(f.size ? { size: f.size } : {}),
       ...(f.retryAfterMs ? { retryAfterMs: f.retryAfterMs } : {}),
     });
   }
