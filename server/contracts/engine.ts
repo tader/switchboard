@@ -48,13 +48,8 @@ async function withContractBinding<T>(
   fn: (check: () => void) => Promise<T>,
 ): Promise<T> {
   if (row.peer_id) return fn(() => {});
-  const release = plugins.admitServiceContract(row.service_id);
+  const { check, release } = plugins.captureServiceContract(row.service_id);
   try {
-    const original = plugins.service(row.service_id);
-    const check = () => {
-      if (!original || plugins.service(row.service_id) !== original)
-        throw new HttpError(403, "contract_binding_unavailable");
-    };
     check();
     const result = await fn(check);
     check();
@@ -320,7 +315,13 @@ async function callContractOnBinding(
           connection: conn,
           signal,
           idempotencyKey: durable ? key : undefined,
-          ...(filesystem ? { callerScope: scope, checkAccess } : {}),
+          ...(filesystem ? { callerScope: scope } : {}),
+          checkAccess: async () => {
+            if (filesystem) await checkAccess();
+            if (signal.aborted) throw new HttpError(499, "request_cancelled");
+            access.check(row.id);
+            checkBinding();
+          },
           request: async (request) => {
             checkBinding();
             access.check(row.id);

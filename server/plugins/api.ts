@@ -447,8 +447,8 @@ export interface ContractContext {
   connection: Connection; signal: AbortSignal;
   /** Guaranteed for filesystem invocations. Opaque connection/caller scope, stable across peer reconnects. */
   callerScope?: string;
-  /** Guaranteed for filesystem invocations. Call immediately before a visible effect and after awaits.
-   * Providers must also recheck current root policy, binding generation and entry restrictions. */
+  /** Supplied by core for contract invocations. Call immediately before a native effect and after awaits.
+   * Filesystem providers must also recheck current root policy, binding generation and entry restrictions. */
   checkAccess?(): Promise<void>;
   /** Core write intent key; absent for reads. Reuse when calling a nested durable write ledger. */
   idempotencyKey?:string;

@@ -536,3 +536,11 @@ Provider lifecycle actions can return `contract_binding_busy` while a call
 owns the binding. For providers that cannot enumerate resumable uploads, the
 host keeps the binding through 30 minutes of inactivity after the most recent
 upload operation. Retry the lifecycle action after the binding becomes idle.
+
+Contract handlers can call `await context.checkAccess?.()` immediately before
+a native effect, including after any wait. The check covers the current
+binding, package authority, and request access. Requests sent through
+`context.request()` receive the live check automatically. Local event producers
+hold the provider binding through publication, and a rejected batch leaves its
+checkpoint unchanged. Administrators can remove quarantined packages one at a
+time while the corresponding keys remain revoked.

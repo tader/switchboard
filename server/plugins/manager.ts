@@ -15,7 +15,7 @@ import { callbackUrl, config } from '../config.ts';
 import { hasConfiguredPeers } from '../peer-settings.ts';
 import { decrypt, encrypt } from '../crypto.ts';
 import { all, now, one, run } from '../db.ts';
-import { badRequest, notFound } from '../http.ts';
+import { HttpError, badRequest, notFound } from '../http.ts';
 import type { Field, Logger, PluginContext, PluginInstance, PluginManifest, ServiceDefinition } from './api.ts';
 
 import { activeContractPackages, activeGeneration, commitContracts, contractInventory, contractTrustFilename, currentLocks, previousLocks, recoverContracts, replaceLock, requireContractDependencies, validateRequirements } from './contract-packages.ts';
@@ -251,7 +251,7 @@ class PluginManager {
     }
 
     try {
-      requireContractDependencies(p.manifest, activeContractPackages());
+      this.checkContractAuthority(p.id);
     } catch (error) {
       return this.block(p, (error as Error).message);
     }
@@ -407,9 +407,17 @@ class PluginManager {
     });
   }
 
-  admitServiceContract(serviceId: string) {
+  captureServiceContract(serviceId: string, cancel?: () => void) {
     const owner = this.fencedServices.get(serviceId) ?? this.services.get(serviceId)?.pluginId;
-    return owner ? admitContract(owner) : () => {};
+    const release = owner ? admitContract(owner, cancel) : () => {};
+    const service = this.service(serviceId);
+    return {
+      release,
+      check: () => {
+        if (!service || this.service(serviceId) !== service)
+          throw new HttpError(403, 'contract_binding_unavailable');
+      },
+    };
   }
 
   retainUploadBinding(serviceId: string) {
@@ -428,7 +436,7 @@ class PluginManager {
     if (!pkg) throw notFound(`Contract package "${id}" not found`);
     const locks = action === 'rollback' ? previousLocks(id) : replaceLock(currentLocks(),
       action === 'remove' ? undefined : { ...pkg.lock, enabled: action === 'enable' }, id);
-    commitContracts(activeGeneration().generation, locks, this.plugins.values());
+    commitContracts(activeGeneration().generation, locks, this.plugins.values(), action === 'remove' && !!pkg.error);
   }
 
   private packageRecord(pkg: ReturnType<typeof contractInventory>[number]): PluginRecord {
@@ -478,12 +486,23 @@ class PluginManager {
   service(id: string) {
     const owner = this.services.get(id);
     if (!owner) return;
-    const manifest = this.plugins.get(owner.pluginId)?.manifest;
-    if (manifest?.contractDependencies?.length) {
-      try { requireContractDependencies(manifest, activeContractPackages()); }
-      catch { return; }
-    }
+    try { this.checkContractAuthority(owner.pluginId); }
+    catch { return; }
     return owner.service;
+  }
+
+  private checkContractAuthority(id: string) {
+    const seen = new Set<string>();
+    const visit = (target: string) => {
+      if (seen.has(target)) return;
+      seen.add(target);
+      const manifest = this.plugins.get(target)?.manifest;
+      if (!manifest) return;
+      if (manifest.contractDependencies?.length)
+        requireContractDependencies(manifest, activeContractPackages());
+      for (const dependency of manifest.dependencies ?? []) visit(dependency);
+    };
+    visit(id);
   }
 
   /** Settings for the admin UI: secrets are never returned, only whether they are set. */

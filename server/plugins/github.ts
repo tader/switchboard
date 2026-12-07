@@ -290,7 +290,9 @@ async function buildPlanNow(installations: { input: RepoRef; expectedId?: string
     if (selected.size && [...selected.values()].every(c => c.manifest.kind === 'contract')) {
       const inventory = new Map(plugins.list().map(p => [p.id, p]));
       let attempts = 0;
+      let furthest = selected;
       const solve = async (choices: Map<string, Candidate>): Promise<Map<string, Candidate> | undefined> => {
+        if (choices.size > furthest.size) furthest = choices;
         const edges = new Map<string, ContractRequirement[]>();
         for (const manifest of [
           ...[...inventory.values()].filter(p => p.enabled && !choices.has(p.id)).map(p => p.manifest),
@@ -305,13 +307,16 @@ async function buildPlanNow(installations: { input: RepoRef; expectedId?: string
         }
         let missing: ContractRequirement[] | undefined;
         for (const [id, requirements] of edges) {
-          const chosen = choices.get(id);
-          if (chosen && !chosen.explicit) {
-            const selector = (chosen.manifest as PluginManifest & { contract: ContractSelector }).contract;
-            if (requirements.some(edge => selector.id !== edge.id || selector.major !== edge.major ||
-                !edge.digests.includes(selector.digest) || !satisfies(chosen.manifest.version, edge.range))) return;
+          const installed = inventory.get(id);
+          const manifest = choices.get(id)?.manifest ?? installed?.manifest;
+          if (!manifest) {
+            missing ??= requirements;
+            continue;
           }
-          if (!chosen && !inventory.has(id)) missing ??= requirements;
+          const selector = (manifest as PluginManifest & { contract?: ContractSelector }).contract;
+          if (installed?.enabled === false || manifest.kind !== 'contract' || !selector ||
+              requirements.some(edge => selector.id !== edge.id || selector.major !== edge.major ||
+                !edge.digests.includes(selector.digest) || !satisfies(manifest.version, edge.range))) return;
         }
         if (!missing) return choices;
         const sources = approvedContractSources(missing).sort((a, b) => rcompare(a.version, b.version));
@@ -331,7 +336,7 @@ async function buildPlanNow(installations: { input: RepoRef; expectedId?: string
         }
       };
       const solution = await solve(selected);
-      if (solution) for (const choice of solution.values()) add(choice);
+      for (const choice of (solution ?? furthest).values()) add(choice);
       // The final authoritative preflight reports the failing edge when no
       // complete solution satisfies the selected and installed pins.
     }

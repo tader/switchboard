@@ -12,7 +12,7 @@ process.env.SWITCHBOARD_DATA_DIR = root;
 process.env.SWITCHBOARD_SHARED_CONTRACTS = '1';
 process.env.SWITCHBOARD_WATCH_PLUGINS = 'false';
 
-const { initDb, run } = await import('../server/db.ts');
+const { initDb, one, run } = await import('../server/db.ts');
 const { initKey, encrypt } = await import('../server/crypto.ts');
 const { canonical } = await import('../server/contracts/store.ts');
 const { contractDescriptor, resolveContract } = await import('../server/contracts/registry.ts');
@@ -36,6 +36,8 @@ async function fixture(sequence: number, options: {
   operation?: object; descriptor?: object; alter?: boolean; executable?: boolean;
   builtin?: NonNullable<ReturnType<typeof contractDescriptor>>;
   replaceWithExecutable?: boolean;
+  publisher?: string;
+  signingKey?: typeof key.privateKey;
 } = {}) {
   const id = options.id ?? 'example-notes';
   const major = 1;
@@ -52,7 +54,7 @@ async function fixture(sequence: number, options: {
   }) : JSON.stringify({ id, major, revision, operations, changeEvents: false, ...options.descriptor });
   const digest = sha(descriptor);
   const selector = { id: builtin?.selector.id ?? id, major, revision, digest };
-  const publisher = builtin ? 'switchboard' : 'example';
+  const publisher = options.publisher ?? (builtin ? 'switchboard' : 'example');
   const manifest = JSON.stringify({
     kind: 'contract', format: 1, id, name: id, version, publisher,
     contract: selector, descriptor: 'descriptor.json', requiresFeatures: ['shared-contracts-v1'], ...options.manifest,
@@ -61,7 +63,7 @@ async function fixture(sequence: number, options: {
     publisher, packageId: id, version, repo, commit, path: '',
     manifestDigest: sha(manifest), descriptorDigest: digest,
   };
-  releases.push({ release, signature: sign(null, Buffer.from(canonical(release)), key.privateKey).toString('base64') });
+  releases.push({ release, signature: sign(null, Buffer.from(canonical(release)), options.signingKey ?? key.privateKey).toString('base64') });
   const folder = path.join(root, commit);
   fs.mkdirSync(folder);
   fs.writeFileSync(path.join(folder, 'plugin.json'), options.replaceWithExecutable
@@ -258,6 +260,47 @@ test('late transitive ranges reconsider automatic releases but preserve explicit
   for (const item of [root, branch, lower]) await uninstall(item.id);
 });
 
+test('automatic helpers backtrack against installed and explicit package pins', async () => {
+  const leaf = await fixture(34, { id: 'example-pinned-leaf', version: '1.0.0' });
+  const requirement = { packageId: leaf.id, id: leaf.id, major: 1, range: '^1.0.0', digests: [leaf.selector.digest] };
+  const helper = await fixture(35, { id: 'example-pick-helper', version: '1.0.0', manifest: { contractDependencies: [requirement] } });
+  await fixture(36, { id: helper.id, version: '1.1.0', manifest: { contractDependencies: [{ ...requirement, range: '^2.0.0' }] } });
+  const consumer = await fixture(37, { id: 'example-pick-root', manifest: { contractDependencies: [{
+    ...requirement, packageId: helper.id, id: helper.id, digests: [helper.selector.digest],
+  }] } });
+  const explicit = await previewInstalls([
+    { ...consumer.request, expectedId: consumer.id }, { ...leaf.request, expectedId: leaf.id },
+  ]);
+  assert.equal(explicit.changes.find(change => change.id === helper.id)?.version, '1.0.0');
+  await install(leaf.request);
+  const installed = await previewInstall(consumer.request);
+  assert.equal(installed.changes.find(change => change.id === helper.id)?.version, '1.0.0');
+  await applyPlan(installed.planId);
+  for (const item of [consumer, helper, leaf]) await uninstall(item.id);
+});
+
+test('quarantined packages can be removed individually while their shared key remains revoked', async () => {
+  const revokedKey = generateKeyPairSync('ed25519');
+  const owner = { id: 'retired', prefixes: ['retired'], key: revokedKey.publicKey.export({ type: 'spki', format: 'pem' }) };
+  publishers.push(owner);
+  const options = { publisher: owner.id, signingKey: revokedKey.privateKey };
+  const first = await fixture(38, { id: 'retired-first', ...options });
+  const second = await fixture(39, { id: 'retired-second', ...options });
+  await install(first.request);
+  await install(second.request);
+  publishers.splice(publishers.indexOf(owner), 1);
+  saveTrust();
+  assert.equal(plugins.get(first.id).status, 'error');
+  assert.equal(plugins.get(second.id).status, 'error');
+  await uninstall(first.id);
+  assert.equal(plugins.get(second.id).status, 'error');
+  assert.equal(resolveContract(second.selector), undefined);
+  await uninstall(second.id);
+  assert.throws(() => plugins.get(first.id), /not found/);
+  assert.throws(() => plugins.get(second.id), /not found/);
+  saveTrust();
+});
+
 test('trust coordinates prevent an altered contract archive from reaching executable setup', async () => {
   const item = await fixture(27, { id: 'example-kind', replaceWithExecutable: true });
   await assert.rejects(install(item.request), { code: 'contract_package_invalid' });
@@ -304,6 +347,10 @@ test('apply rechecks repository access at the exact commit and bounds schema com
   for (let i = 0; i < 13; i++) nested = { type: 'object', properties: { sub: nested } };
   const excessive = await fixture(29, { id: 'example-deep', operation: { inputSchema: nested } });
   await assert.rejects(install(excessive.request), { code: 'contract_descriptor_invalid' });
+  const tuple = await fixture(40, { id: 'example-tuple', operation: { inputSchema: {
+    type: 'array', items: [{ $ref: '#/definitions/value' }], definitions: { value: { type: 'string' } },
+  } } });
+  await assert.rejects(install(tuple.request), /Tuple schemas/);
   assert.deepEqual(activeGeneration(), before);
 
   await install(ordinary.request);
@@ -352,39 +399,74 @@ function gate() {
   return { promise, resolve };
 }
 
-test('a live write fences provider disposal and trust revocation stops a pending effect or replay', async () => {
+test('provider admission fences writes, collectors and watchers against lifecycle changes and revocation', { timeout: 10_000 }, async () => {
   const { callContract } = await import('../server/contracts/engine.ts');
-  const { createUser } = await import('../server/users.ts');
+  const { createUser, createToken } = await import('../server/users.ts');
+  const { bindActivity, collectors, pushSources } = await import('../server/contracts/service.ts');
+  const { ContractStore } = await import('../server/contracts/store.ts');
+  const { db } = await import('../server/db.ts');
   const user = createUser('admission-fixture', 'admin');
   const dependency = await fixture(31, { id: 'example-lease' });
   const independent = await fixture(32, { id: 'example-independent' });
   await install(dependency.request);
   await install(independent.request);
   const provider = 'example-live';
-  const hooks = { writes: 0, disposed: 0, before: async () => {}, invoke: async () => {} };
+  const hooks = { writes: 0, disposed: 0, before: async () => {}, invoke: async () => {},
+    collect: async () => {}, watch: async () => {}, watchDone: () => {} };
   const globals = globalThis as typeof globalThis & { switchboardAdmissionFixture?: typeof hooks };
   globals.switchboardAdmissionFixture = hooks;
   const commit = 'f'.repeat(40);
   const dir = path.join(root, commit);
   fs.mkdirSync(dir);
-  fs.writeFileSync(path.join(dir, 'plugin.json'), JSON.stringify({
-    id: provider, name: provider, version: '1.0.0', contractDependencies: [{
+  const helperId = 'example-live-helper';
+  const helperCommit = 'c'.repeat(40);
+  const helperDir = path.join(root, helperCommit);
+  fs.mkdirSync(helperDir);
+  fs.writeFileSync(path.join(helperDir, 'plugin.json'), JSON.stringify({
+    id: helperId, name: helperId, version: '1.0.0', contractDependencies: [{
       packageId: dependency.id, id: dependency.id, major: 1, range: '^1.0', digests: [dependency.selector.digest],
     }],
   }));
+  fs.writeFileSync(path.join(helperDir, 'index.ts'), 'export default () => ({});');
+  const helperArchive = helperDir + '.tgz';
+  await tar.c({ cwd: root, gzip: true, file: helperArchive }, [helperCommit]);
+  archives.set(helperCommit, fs.readFileSync(helperArchive));
+  await install({ repo, ref: helperCommit, channel: 'branch' });
+
+  fs.writeFileSync(path.join(dir, 'plugin.json'), JSON.stringify({
+    id: provider, name: provider, version: '1.0.0', dependencies: [helperId],
+  }));
   fs.writeFileSync(path.join(dir, 'index.ts'), `
     const hooks = globalThis.switchboardAdmissionFixture;
+    const batch = { checkpoint: 'next', events: [{
+      sourceId: 'event', event: { category: 'messaging', type: 'invalidated', resourceType: 'messages' },
+    }] };
     export default () => ({
       dispose: () => { hooks.disposed++; },
       services: [{ id: '${provider}', name: 'Admission fixture', baseUrl: 'https://fixture.invalid',
         authMethods: [{ id: 'fixture', connect() {}, authorize() {} }],
         contracts: {
           version: 1,
-          async available() { await hooks.before(); return ['messaging.messages.send']; },
-          operations: { 'messaging.messages.send': {
-            category: 'messaging', readOnly: false, inputSchema: {}, outputSchema: {},
-            async invoke() { await hooks.invoke(); hooks.writes++; return { status: 'accepted', resourceId: 'message' }; },
-          } },
+          async available() { await hooks.before(); return ['messaging.messages.send', 'messaging.messages.list']; },
+          async collect() { await hooks.collect(); return batch; },
+          async watch(_input, context) {
+            try {
+              await hooks.watch(context.signal);
+              await context.publish(batch);
+            } finally { hooks.watchDone(); }
+          },
+          operations: {
+            'messaging.messages.list': { category: 'messaging', readOnly: true, inputSchema: {}, outputSchema: {}, async invoke() { return {}; } },
+            'messaging.messages.send': {
+              category: 'messaging', readOnly: false, inputSchema: {}, outputSchema: {},
+              async invoke(_input, context) {
+                await hooks.invoke();
+                await context.checkAccess();
+                hooks.writes++;
+                return { status: 'accepted', resourceId: 'message' };
+              },
+            },
+          },
         },
       }],
     });
@@ -423,26 +505,69 @@ test('a live write fences provider disposal and trust revocation stops a pending
   assert.equal((await call('first')).result.status, 'accepted');
   assert.equal(hooks.writes, 1);
 
+  const subscription = new ContractStore(db).create(user.id, [provider]);
+  const { token } = createToken(user.id, 'admission-test', [provider]);
+  bindActivity(user.id, subscription.id, `token:${token.id}`);
+  run('UPDATE contract_subscriptions SET poll_until=? WHERE id=?', Date.now() + 60_000, subscription.id);
+
+  const watching = gate();
+  const finishWatch = gate();
+  const watcherEnded = gate();
+  let watchSignal: AbortSignal | undefined;
+  hooks.watch = async (signal?: AbortSignal) => {
+    watchSignal = signal;
+    watching.resolve();
+    await finishWatch.promise;
+  };
+  hooks.watchDone = watcherEnded.resolve;
+  await pushSources().tick();
+  await watching.promise;
+  await assert.rejects(plugins.reload([helperId]), busy);
+  assert.equal(watchSignal?.aborted, true);
+  finishWatch.resolve();
+  await watcherEnded.promise;
+  await pushSources().stop();
+
+  const revokeWatch = gate();
+  const watchCanPublish = gate();
+  const watchEndedAfterRevoke = gate();
+  hooks.watch = async () => { revokeWatch.resolve(); await watchCanPublish.promise; };
+  hooks.watchDone = watchEndedAfterRevoke.resolve;
+  pushSources().start();
+  await pushSources().tick();
+  await revokeWatch.promise;
+  const awaitingCollect = gate();
   const awaitingAuthority = gate();
   const resume = gate();
-  let checks = 0;
-  hooks.before = async () => {
-    if (++checks === 2) { awaitingAuthority.resolve(); await resume.promise; }
-  };
+  hooks.collect = async () => { awaitingCollect.resolve(); await resume.promise; };
+  hooks.invoke = async () => { awaitingAuthority.resolve(); await resume.promise; };
+  const refresh = collectors().refresh(provider, true);
+  await Promise.race([awaitingCollect.promise, refresh]);
   const revoked = call('blocked');
   await Promise.race([awaitingAuthority.promise, revoked]);
+  assert.equal(plugins.get(provider).manifest.contractDependencies, undefined);
   saveTrust(releases.filter(entry => (entry.release as { packageId: string }).packageId !== dependency.id));
+  assert.equal(plugins.service(provider), undefined);
+  watchCanPublish.resolve();
+  await watchEndedAfterRevoke.promise;
+  await pushSources().stop();
+  await assert.rejects(plugins.reload([helperId]), busy);
   resume.resolve();
   await assert.rejects(revoked, /contract_binding_unavailable/);
+  assert.notEqual((await refresh).status, 'completed');
+  assert.equal(one('SELECT 1 FROM contract_events WHERE connection=?', provider), undefined);
+  assert.equal(one('SELECT 1 FROM contract_checkpoints WHERE connection=?', provider), undefined);
+  assert.equal(one('SELECT 1 FROM contract_push_checkpoints WHERE connection=?', provider), undefined);
   await assert.rejects(call('first'), /contract_binding_unavailable/);
   assert.equal(resolveContract(dependency.selector), undefined);
   assert.ok(resolveContract(independent.selector));
   assert.equal(hooks.writes, 1);
 
   saveTrust();
-  hooks.before = async () => {};
   assert.equal((await call('first')).result.status, 'accepted');
+  assert.equal((await call('blocked')).result.status, 'uncertain');
   await uninstall(provider);
+  await uninstall(helperId);
   await uninstall(dependency.id);
   await uninstall(independent.id);
   delete globals.switchboardAdmissionFixture;

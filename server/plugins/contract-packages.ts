@@ -213,7 +213,10 @@ function boundedSchemas(schemas: Record<string, unknown>[]) {
         if (container === 'properties') visit(child, depth + 1, 'schema');
         else if (container === 'value') visit(child, depth + 1, 'value');
         else if (key === 'properties' || (key === 'definitions' && value === root)) visit(child, depth + 1, 'properties');
-        else if (key === 'items' || key === 'additionalProperties') visit(child, depth + 1, 'schema');
+        else if (key === 'items' || key === 'additionalProperties') {
+          if (Array.isArray(child)) return fail('contract_descriptor_invalid', 'Tuple schemas are outside the contract schema dialect');
+          visit(child, depth + 1, 'schema');
+        }
         else if (key === 'anyOf' || key === 'oneOf' || key === 'allOf') visit(child, depth + 1, 'alternatives');
         else if (key === '$schema' && child === 'http://json-schema.org/draft-07/schema#' && value === root) continue;
         else if (key === '$ref') {
@@ -455,14 +458,39 @@ export function recoverContracts() {
   publish(next, errors);
 }
 
-export function commitContracts(expected: number, locks: Lock[], dependants: Iterable<Dependant>) {
+export function commitContracts(expected: number, locks: Lock[], dependants: Iterable<Dependant>, removeQuarantined = false) {
   const verifiedStamp = authorityStamp();
   db.exec('BEGIN IMMEDIATE');
   let next: Map<string, VerifiedPackage>;
+  const errors = new Map<string, string>();
   try {
     if (activeGeneration().generation !== expected)
       return fail('plugin_plan_stale', 'Contract generation changed. Review a new preview.');
-    next = preflightContracts(locks, dependants);
+    if (removeQuarantined) {
+      // Only a pure removal of quarantined entries may retain existing
+      // quarantine. This path can never admit changed or unverified bytes.
+      const current = new Map(contractInventory().map(pkg => [pkg.manifest.id, pkg]));
+      const remaining = new Set(locks.map(lock => parseManifest(lock.manifestBytes).id));
+      if (current.size <= locks.length || remaining.size !== locks.length ||
+          locks.some(lock => {
+            const previous = current.get(parseManifest(lock.manifestBytes).id);
+            return !previous || canonical(previous.lock) !== canonical(lock);
+          }) || [...current.values()].some(pkg => !remaining.has(pkg.manifest.id) && !pkg.error))
+        return fail('contract_dependency_conflict', 'Quarantine cleanup may only remove quarantined packages');
+      const available = activeContractPackages();
+      const admittedDependants = [...dependants].filter(p => {
+        try {
+          if (p.enabled) requireContractDependencies(p.manifest, available);
+          return true;
+        } catch { return false; }
+      });
+      for (const pkg of current.values()) {
+        if (pkg.error && remaining.has(pkg.manifest.id)) errors.set(pkg.manifest.id, pkg.error);
+      }
+      next = preflightContracts(locks.filter(lock => !errors.has(parseManifest(lock.manifestBytes).id)), admittedDependants);
+    } else {
+      next = preflightContracts(locks, dependants);
+    }
     const bytes = JSON.stringify(locks);
     if (activeGeneration().packages !== bytes) {
       run('INSERT INTO contract_generations(packages) VALUES (?)', bytes);
@@ -478,7 +506,7 @@ export function commitContracts(expected: number, locks: Lock[], dependants: Ite
   // Contracts are data. The synchronous publication has no setup or await
   // window, and preflight refuses to invalidate any enabled provider's pin.
   trustStamp = verifiedStamp;
-  publish(next);
+  publish(next, errors);
 }
 
 export function previousLocks(id: string): Lock[] {
