@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.20.0](https://github.com/tader/switchboard/compare/v0.19.0...v0.20.0) (2026-12-07)
+
+
+### Features
+
+* **contracts:** add filesystem v1 and provider conformance ([80fbd2a](https://github.com/tader/switchboard/commit/80fbd2a10dcc4d8521649b3fab2d913382054115))
+* **contracts:** add filesystem v1 and reusable conformance checks ([a2f6185](https://github.com/tader/switchboard/commit/a2f6185116c3595c7dcb2914a0dc9f7e557085c7))
+
+
+### Bug Fixes
+
+* **contracts:** bound compiled schema retention across peer calls ([5c5cb3d](https://github.com/tader/switchboard/commit/5c5cb3ddb13ccf9a9853658ce97495ee2d904db2))
+* **contracts:** validate filesystem ranges and directory children ([2d77c10](https://github.com/tader/switchboard/commit/2d77c1057b9b11c4853b6311c3ea8a7032476a23))
+
 ## [0.19.0](https://github.com/tader/switchboard/compare/v0.18.1...v0.19.0) (2026-12-01)
 
 
