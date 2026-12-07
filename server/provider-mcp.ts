@@ -173,7 +173,10 @@ export async function executeMcp(user: User, ref: string, input: McpInput, signa
       });
     }
     const status = cancelled ? 499 : error instanceof InsufficientScopeError ? 403 : error instanceof HttpError ? error.status : [401, 403].includes(error.data?.status) ? error.data.status : 502;
-    const message = cancelled ? 'MCP operation cancelled or timed out; its outcome may be unknown' : error instanceof InsufficientScopeError ? 'Reconnect this MCP connection to grant additional scopes' : error instanceof HttpError ? error.message : `MCP operation failed: ${error.message ?? 'upstream error'}`;
+    const consentMessage = conn.serviceId === 'mcp' && conn.methodId === 'oauth' && !conn.account?.id
+      ? 'Open Connections and choose Reconnect for instructions to grant additional scopes.'
+      : 'Reconnect this MCP connection to grant additional scopes';
+    const message = cancelled ? 'MCP operation cancelled or timed out; its outcome may be unknown' : error instanceof InsufficientScopeError ? consentMessage : error instanceof HttpError ? error.message : `MCP operation failed: ${error.message ?? 'upstream error'}`;
     if (status === 401 || status === 403) markError(conn.id, message);
     audit(status, `MCP ${input.operation} failed${cancelled ? ' (cancelled or timed out)' : ''}`, cancelled ? 'cancelled' : status === 401 || status === 403 ? 'auth-error' : 'protocol-error');
     throw new HttpError(status, message);

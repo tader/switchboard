@@ -66,6 +66,7 @@ export interface AuthMethod {
   unavailable?: string;
   /** Signs in through a browser redirect, so the redirect URI can be overridden. */
   redirect: boolean;
+  deviceVerification?: boolean;
   browserProfile?: boolean;
 }
 
@@ -80,7 +81,7 @@ export interface Service {
   methods: AuthMethod[];
   /** Setup guides for this service. */
   guides: { id: string; title: string }[];
-  peer?: { id: string; name: string; online: boolean };
+  peer?: { id: string; name: string; online: boolean; consoleUrl?: string };
 }
 
 export interface Credential {
@@ -119,7 +120,7 @@ export interface Connection {
   createdAt: number;
   updatedAt: number;
   lastUsedAt: number | null;
-  peer: { id: string; name: string; connectionName?: string; online: boolean; lastSeenAt: number | null } | null;
+  peer: { id: string; name: string; connectionName?: string; consoleUrl?: string; online: boolean; lastSeenAt: number | null } | null;
 }
 
 export type DeviceAuthorization = {

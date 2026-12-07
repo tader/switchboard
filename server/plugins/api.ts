@@ -236,6 +236,8 @@ export interface AuthenticationProfile {
 }
 
 export interface AuthMethod {
+  /** Opt in to browser approval with a user-entered device code or PIN. */
+  deviceVerification?: boolean;
   /** Stop Connect at the owner-local bootstrap preflight, before invoking the method.
    * The named boolean Connect field must be explicitly acknowledged on this request. */
   ownerBootstrap?: { acknowledgementField: string };
