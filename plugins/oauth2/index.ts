@@ -202,6 +202,7 @@ export function authorizationCode(o: AuthorizationCodeOptions): AuthMethod {
 export function deviceCode(o: DeviceCodeOptions): AuthMethod {
   return {
     id: o.id ?? 'device',
+    deviceVerification: true,
     name: o.name ?? 'Sign in with a code',
     description: o.description,
     unavailable: o.unavailable,

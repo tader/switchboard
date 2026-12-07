@@ -14,7 +14,7 @@ import { getConnectionRow, listConnections } from "../connections.ts";
 import { websocketAccess } from "../websocket-access.ts";
 import { HttpError, badRequest } from "../http.ts";
 import { ContractStore } from "./store.ts";
-import { CATEGORIES } from "./model.ts";
+import { contractDescriptor, legacyOperation } from "./registry.ts";
 async function json(c: any) {
   try {
     return await c.req.json();
@@ -37,7 +37,7 @@ function owned(c: any, id: string) {
   for (const connection of s.connections) access.check(connection);
   return s;
 }
-export const contracts = new Hono<Env>();
+export const contracts = new Hono<Env & { Variables: { contractOperation?: string } }>();
 contracts.use("*", requireUser);
 contracts.use(
   "*",
@@ -66,10 +66,14 @@ contracts.onError((error, c) => {
   const failure = contractFailure(error);
   if (failure.retryAfterMs)
     c.header("Retry-After", String(Math.ceil(failure.retryAfterMs / 1000)));
+  const operation = c.get("contractOperation");
   return c.json(
     {
       error: {
         code: failure.code,
+        ...(failure.code === "contract_peer_upgrade_required" ? { action: "upgrade_peer" } : {}),
+        ...((failure.code === "contract_missing" || failure.code === "contract_mismatch") && operation
+          ? { requiredContract: legacyOperation(operation)?.contract.selector, action: "install_or_update_contract" } : {}),
         ...(failure.size ? { size: failure.size } : {}),
         ...(failure.retryAfterMs ? { retryAfterMs: failure.retryAfterMs } : {}),
       },
@@ -79,7 +83,7 @@ contracts.onError((error, c) => {
 });
 contracts.get("/contracts/v1/connections", async (c) => {
   const category = c.req.query("category");
-  if (category && !CATEGORIES.includes(category as any))
+  if (category && !contractDescriptor(category))
     throw badRequest("Invalid category");
   const out = [];
   for (const row of listConnections(
@@ -93,15 +97,15 @@ contracts.get("/contracts/v1/connections", async (c) => {
         c.req.raw.signal,
         callerFrom(c, "call"),
       );
-      const operations = view.operations
-        .filter((o) => !category || o.category === category)
-        .map((o) => o.name);
+      const bindings = view.operations.filter((o) => !category || o.category === category);
+      const operations = bindings.map((o) => o.name);
       if (operations.length)
         out.push({
           id: row.id,
           name: row.name,
           version: 1,
           operations,
+          bindings: bindings.map(({ name, contract, legacyOnly }) => ({ operation: name, contract, legacyOnly })),
           changes: view.changes,
         });
     } catch (e) {
@@ -110,21 +114,19 @@ contracts.get("/contracts/v1/connections", async (c) => {
   }
   return c.json({ connections: out });
 });
-contracts.get("/connections/:ref/contracts/v1", async (c) =>
-  c.json(
-    await describeContract(
-      websocketAccess(c),
-      c.req.param("ref"),
-      c.req.raw.signal,
-      callerFrom(c, "call"),
-    ),
-  ),
-);
+contracts.get("/connections/:ref/contracts/v1", async (c) => {
+  const view = await describeContract(
+    websocketAccess(c), c.req.param("ref"), c.req.raw.signal, callerFrom(c, "call"),
+  );
+  return c.json({ ...view, operations: view.operations.map(({ bindingRevision: _, ...operation }) => operation) });
+});
 contracts.post("/connections/:ref/contracts/v1/call", async (c) => {
+  const input = await json(c);
+  if (typeof input?.operation === "string") c.set("contractOperation", input.operation);
   const response = await callContract(
     websocketAccess(c),
     c.req.param("ref"),
-    await json(c),
+    input,
     c.req.raw.signal,
     callerFrom(c, "call"),
     collectors(),
@@ -264,7 +266,7 @@ contracts.post("/contracts/v1/subscriptions/:id/refresh", async (c) => {
   ).run(until, sub.id);
   try {
     const result = row.peer_id
-      ? await refreshPeerContract(row.id, row, c.get("user"), c.req.raw.signal)
+      ? await refreshPeerContract(row.id, row, websocketAccess(c), c.req.raw.signal)
       : await collectors().refresh(input.connectionId, true);
     if (result.status === "auth_required")
       collectors().pauseAuthentication(row.id);

@@ -26,6 +26,7 @@ const seen: { url: string; headers: http.IncomingHttpHeaders; body: string }[] =
 let tokenCounter = 0;
 let lastRedirectUri: string | null = null;
 let devicePolls = 0;
+let finishIdentity: (() => void) | undefined;
 
 /** Fake API + OAuth provider. */
 function startPeer() {
@@ -37,6 +38,10 @@ function startPeer() {
       res.writeHead(status, { 'content-type': 'application/json' });
       res.end(JSON.stringify(data));
     };
+    if (url.pathname === '/slow-identity') {
+      await new Promise<void>(resolve => { finishIdentity = resolve; });
+      return json(200, {});
+    }
     if (url.pathname === '/token') {
       const p = new URLSearchParams(body);
       const grant = p.get('grant_type');
@@ -341,6 +346,7 @@ test('OAuth with another redirect URI: paste the address to complete', async () 
 
   const services = (await req('GET', '/api/services')).data;
   const methods = services.find((s: any) => s.id === 'oauth2').methods;
+  assert.deepEqual(methods.filter((m: any) => m.deviceVerification).map((m: any) => m.id), ['device']);
   assert.deepEqual(methods.map((m: any) => [m.id, m.redirect]), [['oauth', true], ['device', false], ['client-credentials', false]]);
 
   const r = await start();
@@ -375,6 +381,67 @@ test('OAuth with another redirect URI: paste the address to complete', async () 
   const normal = await req('POST', '/api/connections', { service: 'oauth2', method: 'oauth', config });
   assert.equal(normal.data.manual, undefined);
   assert.equal(new URL(normal.data.url).searchParams.get('redirect_uri'), `${base}/oauth/callback`);
+});
+
+test('browser reconnect rejects a different account and preserves the existing connection', async () => {
+  const dir = path.join(dataDir, 'plugins', 'browser-identity');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'plugin.json'), JSON.stringify({ id: 'browser-identity', name: 'Browser identity', version: '1' }));
+  fs.writeFileSync(path.join(dir, 'index.ts'), `export default () => ({ services: [{
+    id: 'browser-identity', name: 'Browser identity', baseUrl: '${up}', authMethods: [{
+      id: 'oauth', name: 'OAuth', connect: ({ state }) => ({ redirect: '${up}/authorize?state=' + state, pending: {} }),
+      async callback({ params }) {
+        if (params.code === 'late') await fetch('${up}/slow-identity');
+        return { credentials: { token: params.code }, account: { id: params.code === 'legacy' ? undefined : params.code === 'late' ? 'original' : params.code, label: params.code } };
+      },
+      authorize(request, connection) { request.headers.set('authorization', 'Bearer ' + connection.credentials.token); },
+    }],
+  }] });`);
+  try {
+    await waitFor(async () => (await req('GET', '/api/services')).data.some((service: any) => service.id === 'browser-identity'));
+    const complete = async (flow: any, code: string) => {
+      const response = await req('GET', `/oauth/callback?state=${flow.data.flowId}&code=${code}`);
+      assert.equal(response.status, 302);
+      return new URL(response.headers.get('location')!).searchParams;
+    };
+    const first = await req('POST', '/api/connections', { service: 'browser-identity' });
+    const id = (await complete(first, 'original')).get('connected');
+    assert.ok(id);
+    const rejected = await complete(await req('POST', `/api/connections/${id}/reconnect`, {}), 'other');
+    assert.equal(rejected.get('error'), 'Choose original to reconnect.');
+    assert.equal(rejected.get('reconnect'), id);
+    const pending = await req('POST', `/api/connections/${id}/reconnect`, {});
+    const late = complete(pending, 'late');
+    try {
+      await waitFor(() => !!finishIdentity);
+      assert.equal((await req('DELETE', `/api/connect/${pending.data.flowId}`)).status, 200);
+    } finally {
+      finishIdentity?.();
+    }
+    assert.equal((await late).get('connected'), null);
+
+    const existing = await req('GET', `/api/connections/${id}`);
+    assert.equal(existing.data.account.id, 'original');
+    const used = await req('POST', '/api/call', { connection: id, url: '/me' });
+    assert.equal(JSON.parse(used.data.body).auth, 'Bearer original');
+    const retried = await complete(await req('POST', `/api/connections/${id}/reconnect`, {}), 'original');
+    assert.equal(retried.get('connected'), id);
+    assert.equal(retried.get('reconnected'), '1');
+    const legacyFlow = await req('POST', '/api/connections', { service: 'browser-identity' });
+    const legacyId = (await complete(legacyFlow, 'legacy')).get('connected');
+    assert.ok(legacyId);
+    const rejectedLegacy = await req('POST', `/api/connections/${legacyId}/reconnect`, {});
+    assert.equal(rejectedLegacy.status, 400);
+    assert.match(rejectedLegacy.data.error, /verify the original provider account.*Use Connect/);
+    const legacy = await req('GET', `/api/connections/${legacyId}`);
+    assert.deepEqual(legacy.data.account, { label: 'legacy' });
+    const legacyCall = await req('POST', '/api/call', { connection: legacyId, url: '/me' });
+    assert.equal(JSON.parse(legacyCall.data.body).auth, 'Bearer legacy');
+    await req('DELETE', `/api/connections/${legacyId}`);
+    await req('DELETE', `/api/connections/${id}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('OAuth device flow', async () => {

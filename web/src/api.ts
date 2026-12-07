@@ -66,10 +66,12 @@ export interface AuthMethod {
   unavailable?: string;
   /** Signs in through a browser redirect, so the redirect URI can be overridden. */
   redirect: boolean;
+  deviceVerification?: boolean;
   browserProfile?: boolean;
 }
 
 export interface Service {
+  connectionPolicies?: ConnectionPolicy[];
   kind: 'http' | 'mcp';
   id: string;
   name: string;
@@ -80,7 +82,7 @@ export interface Service {
   methods: AuthMethod[];
   /** Setup guides for this service. */
   guides: { id: string; title: string }[];
-  peer?: { id: string; name: string; online: boolean };
+  peer?: { id: string; name: string; online: boolean; consoleUrl?: string };
 }
 
 export interface Credential {
@@ -93,6 +95,9 @@ export interface Credential {
 export interface BrowserProfile { id: string; name: string | null; connections: {id:string;name:string;serviceId:string}[] }
 
 export interface Connection {
+  connectionPolicyLabels?: ConnectionPolicy[];
+  bindingRevision?: string;
+  connectionPolicies?: Record<string, boolean>;
   browserProfile?: BrowserProfile;
   credentialProvider?: boolean;
   credential?: { id: string; name: string; kind: string; version: number } | null;
@@ -119,7 +124,7 @@ export interface Connection {
   createdAt: number;
   updatedAt: number;
   lastUsedAt: number | null;
-  peer: { id: string; name: string; connectionName?: string; online: boolean; lastSeenAt: number | null } | null;
+  peer: { id: string; name: string; connectionName?: string; consoleUrl?: string; online: boolean; lastSeenAt: number | null } | null;
 }
 
 export type DeviceAuthorization = {
@@ -250,6 +255,7 @@ export interface ApiToken {
 }
 
 export interface PluginInfo {
+  connectionPolicyNotice?: { version: string; serviceId: string } | null;
   id: string;
   name: string;
   version: string;
@@ -264,7 +270,7 @@ export interface PluginInfo {
   status: 'active' | 'error' | 'disabled' | 'blocked';
   error?: string;
   hasSettings: boolean;
-  services: { id: string; name: string; methods: { id: string; name: string; unavailable?: string }[] }[];
+  services: { id: string; name: string; connectionPolicies?: ConnectionPolicy[]; methods: { id: string; name: string; unavailable?: string }[] }[];
   icon?: string;
   loadedAt?: number;
   logs?: { at: number; level: string; message: string }[];
@@ -326,5 +332,9 @@ export interface PluginPlan {
   expiresAt: number;
   requiresReview: boolean;
   affectedDependents: string[];
-  changes: { id: string; name: string; fromVersion: string | null; version: string; action: 'install' | 'update'; dependency: boolean; source: NonNullable<PluginInfo['source']> }[];
+  changes: { id: string; name: string; fromVersion: string | null; version: string; action: 'install' | 'update'; dependency: boolean; source: NonNullable<PluginInfo['source']>; connectionPolicyAdvisory?: string }[];
 }
+
+export interface ConnectionPolicy { key: string; label: string; description?: string }
+export interface ConnectionPolicyRow { id: string; name: string; owner: string; account: string | null; bindingRevision: string; policies: Record<string, boolean> }
+export interface ConnectionPolicyList { serviceId: string; policies: ConnectionPolicy[]; connections: ConnectionPolicyRow[] }

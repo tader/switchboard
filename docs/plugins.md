@@ -298,6 +298,85 @@ read-only change collection alongside existing APIs. The core surface is disable
 by default and provisional; see the [design and delivery checklist](design/shared-contracts.md)
 for its HTTP endpoints, activity/authentication rules and remaining adapter/peer work.
 
+## Administrator-managed connection policies
+
+Declare opt-in booleans with `ServiceDefinition.connectionPolicies`, for example
+`[{ key: 'confirmedWrites', label: 'Confirmed writes' }]`. All local connections
+start disabled. Only an administrator with full access can change a declared
+policy. Connect config, plugin settings, shared credentials and peer handles do
+not confer grants. Values must be JSON booleans; missing or malformed storage
+denies access.
+
+The trusted `Connection` passed to an auth hook contains `id` and
+`bindingRevision`. Capture both in authenticated executor tickets and prepared
+actions. The backend-only `ctx.connectionPolicies` reader is scoped to the
+declaring plugin and local service:
+
+```ts
+const current = ctx.connectionPolicies?.isCurrent(serviceId, connectionId, bindingRevision) === true;
+const allowed = ctx.connectionPolicies?.isEnabled(serviceId, connectionId, bindingRevision, 'confirmedWrites') === true;
+```
+
+`isCurrent` validates a captured binding independently of the grant, so previews
+can remain available on disabled connections. `isEnabled` also requires the
+current explicit grant. Both fail closed for stale, missing, imported or
+unavailable bindings. Obtain identity from the trusted hook, never request
+headers, action arguments or a provider account ID. On older cores, absence of
+the reader or revision must deny gated mutations. Do not cache an allow result:
+check before revalidation and immediately before every downstream mutation
+release, including follow-up steps and retries. The final successful read is
+the dispatch authorization point; avoid unrelated awaited work after it. Caller
+permissions, confirmation, replay protection and provider checks still apply.
+
+Renaming and routine credential refresh preserve the revision and grants. To
+establish continuity across an interactive reconnect, an auth method can return
+an authoritative stable target string from `connectionPolicyTarget(connection)`.
+Core compares this for the old and new connections and requires matching method
+IDs and a freshly returned matching provider account ID. Labels, session IDs,
+credential references and unverified config are insufficient evidence. Missing,
+changed or uncertain evidence rotates the revision and removes grants atomically
+with the rebind. Core stores the authoritative evidence separately from retained
+display account fields; a retained display ID cannot establish continuity later.
+Shared credential linking and interactive replacement invalidate consumers whose
+continuity is uncertain. An interactive reconnect preserves the selected row only
+when fresh account evidence and its final persisted credentials/config establish
+continuity; other linked consumers are invalidated atomically. Provider reuse
+evaluates the retained source, including inherited config, rather than discarded
+sign-in credentials. Routine shared refresh preserves bindings. Deletion removes
+grants; recreation gets a new revision even if the ID is reused.
+
+`GET /api/admin/services/:id/connection-policies` returns declarations and eligible
+local rows with safe display identity, `bindingRevision`, and effective `policies`.
+`PUT /api/admin/connections/:id/policies/:key` accepts
+`{ value: boolean, bindingRevision: string }` and returns canonical effective
+policies. A stale revision returns 409, a missing local row/key 404, and unavailable
+policy support 503. Reload and require a fresh selection/confirmation after a
+binding conflict. Normal connection reads include `connectionPolicies` within
+their existing owner/token visibility. Imported peer handles omit local status;
+execution on a peer must use the owning instance's trusted local binding.
+
+This additive contract does not migrate any plugin-wide setting into a grant.
+Plugin cutovers must retire their old runtime fallback separately and preserve
+their existing confirmation and execution safeguards.
+
+For a release that replaces a global write setting, declare
+`connectionPolicyUpgrade: { version: '2.0.0', legacySetting: 'oldWrites', serviceId: 'example-service' }`
+in the plugin manifest and retain the declaration in subsequent releases. The
+version identifies the cutover boundary. An update from an earlier version shows
+the connection re-approval advisory in the reviewed update plan, including
+remembered access and batch updates. Direct update shortcuts return a review-required
+plan rather than bypassing that advisory. Manual upgrades should include the same
+interruption in the plugin's release notes.
+
+After successful activation, core records whether the stored legacy setting was
+strictly boolean true. Only that value produces a persisted “writes paused” admin
+notice linking to connection management. Acknowledging the notice only dismisses
+it. Missing, disabled or malformed legacy values create no paused-writes claim.
+Repeated loads preserve acknowledgment, grants and revocations. This metadata
+does not retire the legacy executor, disable its global flag, drain in-flight
+work, or enforce rollback safety; those remain the plugin cutover's responsibility.
+Use the declaration only when the release implements those semantics.
+
 ## Local authentication browser profiles
 
 Browser profiles are optional and separate from reusable API credentials. Opt in
@@ -405,3 +484,64 @@ sign-in.
 A service may declare optional `outputPreviews` rules. Each rule matches an exact `origin`, `path`, `method: 'GET'` and allowed `authMethods` IDs. Core accepts only final HTTP 200 JSON objects from audited local data calls, without query parameters. Declare `fields: { public_identifier: { maxBytes: 128 } }` for individually reviewed string fields. Unknown and nested fields are dropped; missing, empty, whitespace/control-containing, credential-echoing or oversized selected values cause omission. Do not declare secrets or private profile fields.
 
 Core bounds decoded input and serialized output at 16 KiB, captures only on clean stream completion and excludes sign-in, token exchanges, peer calls and native transports. Existing plugins omit this declaration and remain uncaptured. Document exact coverage and exclusions in the owning plugin, and use synthetic fixtures for sensitive fields, limits, errors and auth methods.
+
+## Signed contract packages
+
+With shared contracts enabled, the server can install a signed descriptor without
+loading an executable plugin. Use the existing install preview and apply endpoints
+or the direct repository installer. A contract folder contains only `plugin.json`
+and a UTF-8 descriptor JSON file. Its manifest declares:
+
+- `kind: "contract"` and `format: 1`.
+- The package's `id`, `name`, semantic `version` and `publisher`.
+- A `contract` object with `id`, `major`, `revision` and the SHA-256 `digest` of
+  the exact descriptor bytes.
+- The descriptor filename and `requiresFeatures: ["shared-contracts-v1"]`.
+
+The descriptor uses the manifest's `id` (contract ID), `major` and `revision`,
+a `changeEvents` boolean, and an `operations` array. Each operation has a name
+prefixed with the contract ID and a dot, the contract ID as its `category`,
+an `inputSchema` and `outputSchema`, a `policy` and an `effect`.
+New packages use `standard-v1` with `read` or `durable`. Schemas are inline
+and use a bounded subset of JSON Schema Draft 7. References may point to
+nonrecursive definitions in the same schema. Schema nesting, expanded references,
+and alternatives count toward the compilation budget.
+
+The instance operator provisions `contract-trust.json` in the data directory.
+`publishers` contains records with `id`, `key` (an Ed25519 public key in
+SPKI PEM format), and `prefixes`. A prefix matches the exact contract ID
+or the prefix followed by a hyphen. The reserved built-in namespaces require
+the `switchboard` publisher and the existing built-in major requires identical
+descriptor bytes.
+
+The same trust file's `releases` array contains `{ release, signature }`
+records. Sign the release object as UTF-8 JSON with object keys sorted
+lexicographically, no added whitespace, and no trailing newline. Encode
+the Ed25519 signature as base64. The signed fields are `publisher`,
+`packageId`, `version`, `repo` (owner/name), `commit` (full Git SHA),
+`path` (the package folder or the empty string at the root), `manifestDigest`
+and `descriptorDigest`. The two digests are lowercase SHA-256 hex strings.
+Provision the record after publishing the immutable source commit.
+
+To require an exact compatible definition, a provider or contract package
+declares `contractDependencies` entries with `packageId`, contract `id`,
+`major`, semantic version `range` and acceptable descriptor `digests`.
+Install contract packages before executable dependants. The host checks
+enabled dependants before disabling, uninstalling or rolling back a package.
+An instance administrator can restore the previous package release with
+`POST /api/admin/plugins/{id}/rollback`. Rollback rechecks trust and dependency
+locks.
+
+Provider lifecycle actions can return `contract_binding_busy` while a call
+owns the binding. For providers that cannot enumerate resumable uploads, the
+host keeps the binding through 30 minutes of inactivity after the most recent
+upload operation. Retry the lifecycle action after the binding becomes idle.
+
+Contract handlers can call `await context.checkAccess?.()` immediately before
+a native effect, including after any wait. The check covers the current
+binding, package authority, and request access. Requests sent through
+`context.request()` receive the live check after authorization and before each
+outbound attempt, including retries. Local event producers
+hold the provider binding through publication, and a rejected batch leaves its
+checkpoint unchanged. Administrators can remove quarantined packages one at a
+time while the corresponding keys remain revoked.

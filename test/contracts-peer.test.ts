@@ -8,6 +8,7 @@ import net from "node:net";
 import { spawn, type ChildProcess } from "node:child_process";
 import type { AddressInfo } from "node:net";
 import { DatabaseSync } from "node:sqlite";
+import { contractDescriptor } from "../server/contracts/registry.ts";
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "contract-peers-")),
   children: ChildProcess[] = [];
 let key = "fixture-secret",
@@ -78,8 +79,8 @@ const upstream = http.createServer(async (req, res) => {
   res.writeHead(404).end("{}");
 });
 upstream.listen(0, "127.0.0.1");
-function emit(id: string) {
-  events.push({ seq: ++seq, id });
+function emit(id: string, category = "messaging") {
+  events.push({ seq: ++seq, id, category });
   for (const fn of [...waiting]) fn();
 }
 after(async () => {
@@ -339,6 +340,23 @@ test("shared contracts and durable changes traverse multiple protocol-3 peers wi
     2,
     "an ambiguous provider dispatch must never resend across peers",
   );
+  const mail = {
+    operation: "email.messages.send", idempotencyKey: "mail-replay",
+    arguments: { to: [{ address: "fixture@example.com" }], subject: "Fixture", text: "private body" },
+  };
+  const exactMail = { ...mail, contract: contractDescriptor("email")!.selector };
+  const rejected = await gateway.request("POST", root + "/call", {
+    ...exactMail, arguments: { ...mail.arguments, html: "<p>Not allowed</p>" },
+  });
+  assert.equal(rejected.status, 400);
+  const mailResult = await gateway.request("POST", root + "/call", mail);
+  assert.deepEqual(mailResult, { status: 200, data: { status: "accepted", resourceId: "sent-3" } });
+  assert.deepEqual(await gateway.request("POST", root + "/call", exactMail), mailResult);
+  const mailConflict = await gateway.request("POST", root + "/call", {
+    ...exactMail, arguments: { ...mail.arguments, subject: "Changed subject" },
+  });
+  assert.equal(mailConflict.data.error.code, "idempotency_conflict");
+  assert.equal(sent.length, 3);
   const sub = (
     await gateway.request("POST", "/api/contracts/v1/subscriptions", {
       connections: [local.id],
@@ -369,7 +387,13 @@ test("shared contracts and durable changes traverse multiple protocol-3 peers wi
   );
   const page = await change(gateway, sub.id, sub.cursor);
   assert.equal(page.connectionId, local.id);
-  assert.equal(page.category, "messaging");
+  emit("new-mail", "email");
+  await until(
+    () => sql(gateway, (db) => db.prepare(
+      "SELECT 1 FROM contract_events WHERE json_extract(event,'$.resourceId')='new-mail' AND json_extract(event,'$.category')='email'",
+    ).get()),
+    "eligible email events traverse both relays",
+  );
   const stored = sql(
     gateway,
     (db) =>
@@ -381,6 +405,7 @@ test("shared contracts and durable changes traverse multiple protocol-3 peers wi
   );
   const replay = await change(gateway, sub.id, stored.seq - 1);
   assert.equal(replay.resourceId, "new-message");
+  assert.equal(replay.category, "messaging");
   for (const instance of [middle, gateway])
     for (const suffix of ["", "-wal"]) {
       const file = path.join(instance.dir, "switchboard.db" + suffix);
@@ -456,7 +481,7 @@ test("shared contracts and durable changes traverse multiple protocol-3 peers wi
         ).n === 1,
     );
   }, "replay after reconnect");
-  assert.equal(sent.length, 2);
+  assert.equal(sent.length, 3);
   const beforeResync = sql(
     gateway,
     (db) =>
@@ -523,6 +548,10 @@ test("shared contracts and durable changes traverse multiple protocol-3 peers wi
     async () => (await gateway.request("GET", root)).status === 403,
     "sharing revocation",
   );
+  const revokedMail = await gateway.request("POST", root + "/call", exactMail);
+  assert.equal(revokedMail.status, 403);
+  assert.equal(revokedMail.data.resourceId, undefined);
+  assert.equal(sent.length, 3);
   await until(() => waiting.size === 0, "owner receiver stopped");
   await origin.request("PUT", `/api/connections/${originId}/shares`, {
     peerIds: [first.outgoing],

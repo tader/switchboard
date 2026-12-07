@@ -3,7 +3,21 @@
 // Plugins only need `import type` from this file, which is erased at runtime, so a
 // plugin installed from any repository can use these types without depending on Switchboard.
 
+export interface ContractRequirement {
+  packageId: string;
+  id: string;
+  major: number;
+  range: string;
+  digests: string[];
+}
+
 export interface PluginManifest {
+  kind?: 'contract';
+  /** Data-only contract requirements, separate from executable dependencies. */
+  contractDependencies?: ContractRequirement[];
+  /** Declare the release that replaces a legacy global write setting. Used for
+   * pre-update advice and a persisted admin notice; never confers a grant. */
+  connectionPolicyUpgrade?: { version: string; legacySetting: string; serviceId: string };
   id: string;
   name: string;
   version: string;
@@ -62,6 +76,14 @@ export interface PluginContext {
   capabilities?: { deviceQr?: boolean; deviceUpdates?: boolean; deviceBrowser?: boolean; browserProfiles?: boolean; freshLocalBrowserProfiles?: boolean; ownerBootstrapPreflight?: boolean; dedicatedWebSocketCommands?: boolean };
   /** Backend-only authentication browser access, scoped to this plugin’s connections. */
   browserProfiles?: { forConnection(connection: Connection): AuthenticationProfile };
+  /** Backend-only live reader scoped to this plugin's declared local services.
+   * Capture the ID and revision from the trusted auth-hook Connection, never client input.
+   * Recheck immediately before each mutation dispatch; false includes stale/unavailable. */
+  connectionPolicies?: {
+    /** Validate a captured ticket binding even for previews on disabled connections. */
+    isCurrent(serviceId: string, connectionId: string, bindingRevision: string): boolean;
+    isEnabled(serviceId: string, connectionId: string, bindingRevision: string, key: string): boolean;
+  };
   /** Core MCP OAuth discovery and encrypted connect-flow integration. */
   mcp: { oauth(): AuthMethod };
   /** Backend-only, bound to the acting user and consumer source selection. */
@@ -89,6 +111,8 @@ export interface AccountInfo {
 export type ConnectionKind = 'http' | 'mcp';
 
 export interface Connection {
+  /** Core-owned account/target binding. Absent on older cores and credential sources. */
+  bindingRevision?: string;
   /** Omitted by older plugins; defaults to HTTP. */
   kind?: ConnectionKind;
   id: string;
@@ -205,8 +229,21 @@ export interface CredentialProvider {
   format: string;
   provide(conn: Connection, opts: { forceAuthentication: boolean; signal?: AbortSignal; persistCredentials(credentials: any): void | Promise<void> }): Promise<Omit<CredentialBundle, 'format'> & { credentials?: any }>;
 }
+/** Allowlisted lifecycle metadata; contains no browser output or request/profile data. */
+export interface AuthenticationBrowserDiagnostics {
+  exitCode: number | null;
+  signal: string | null;
+  ready: boolean;
+  /** A programmatic close/owner stop preceded the first failure, not inferred user intent. */
+  expectedShutdown: boolean;
+}
+export interface AuthenticationBrowserFailure extends Error {
+  browserFailure?: Readonly<AuthenticationBrowserDiagnostics>;
+}
 /** Private pipe control, available only for the duration of run(). No TCP endpoint. */
 export interface AuthenticationBrowser {
+  /** Optional on older runtimes; resolves with the first terminal failure. */
+  failure?: Promise<AuthenticationBrowserFailure>;
   call(method: string, params?: any, sessionId?: string, timeout?: number): Promise<any>;
   subscribe(listener: (event: any) => void): () => void;
   page(url: string, browserContextId?: string): Promise<AuthenticationPage>;
@@ -223,6 +260,14 @@ export interface AuthenticationProfile {
 }
 
 export interface AuthMethod {
+  /** Stable authoritative target identity for policy continuity across reconnects.
+   * Core also requires matching fresh provider account IDs and method IDs.
+   * Return undefined when continuity cannot be proven. Do not use display labels,
+   * session IDs, credential references, or unverified caller-provided identity. */
+  connectionPolicyTarget?(connection: Connection): string | undefined;
+
+  /** Opt in to browser approval with a user-entered device code or PIN. */
+  deviceVerification?: boolean;
   /** Stop Connect at the owner-local bootstrap preflight, before invoking the method.
    * The named boolean Connect field must be explicitly acknowledged on this request. */
   ownerBootstrap?: { acknowledgementField: string };
@@ -279,6 +324,9 @@ export interface OutputPreviewRule {
 }
 
 export interface ServiceDefinition {
+  /** Opt-in administrator-only booleans. Missing/invalid values always mean false.
+   * These are independent of connect fields, plugin settings and shared credentials. */
+  connectionPolicies?: { key: string; label: string; description?: string }[];
   outputPreviews?: OutputPreviewRule[];
   /** Optional provider-independent contract, alongside existing APIs. */
   contracts?: ContractDefinition;
@@ -402,8 +450,8 @@ export interface ContractContext {
   connection: Connection; signal: AbortSignal;
   /** Guaranteed for filesystem invocations. Opaque connection/caller scope, stable across peer reconnects. */
   callerScope?: string;
-  /** Guaranteed for filesystem invocations. Call immediately before a visible effect and after awaits.
-   * Providers must also recheck current root policy, binding generation and entry restrictions. */
+  /** Supplied by core for contract invocations. Call immediately before a native effect and after awaits.
+   * Filesystem providers must also recheck current root policy, binding generation and entry restrictions. */
   checkAccess?(): Promise<void>;
   /** Core write intent key; absent for reads. Reuse when calling a nested durable write ledger. */
   idempotencyKey?:string;

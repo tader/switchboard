@@ -1,7 +1,7 @@
 import { checkResponseTransport, streamingPolicy } from './public-transport.ts';
 import { contractAuthRevision } from './contracts/auth-revision.ts';
 import { config } from './config.ts';
-import { HTTP_TRANSPORT_FEATURE, CONTRACT_PEER_FEATURE, FILESYSTEM_PEER_FEATURE } from './peer-protocol.ts';
+import { HTTP_TRANSPORT_FEATURE, CONTRACT_PEER_FEATURE, CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE, contractPeerOperation } from './peer-protocol.ts';
 import { provideCredentials } from './credential-providers.ts';
 import { one } from './db.ts';
 import { executeWebSocket } from './websocket.ts';
@@ -31,13 +31,14 @@ export function sharedCatalogue(peerId: string, targetInstance?: string) {
     }
     if (route.length > MAX_PEER_HOPS || new Set(route).size !== route.length || (targetInstance && route.includes(targetInstance))) return [];
     return [{ id: row.id, name: c.name, serviceId: c.serviceId, serviceName: c.serviceName, kind: c.kind,
+      connectionPolicyLabels: c.connectionPolicyLabels,
       icon: row.peer_id ? peerConnection(row.user_id, row.peer_id, row.remote_connection_id).icon : plugins.service(c.serviceId)?.icon,
       credentialProvider: !row.peer_id && one('SELECT 1 FROM connection_credential_shares WHERE connection_id = ? AND peer_id = ?', row.id, peerId) ? (() => { const method = loadConnection(row.user_id, row.id, true).method; return method.credentialProvider ? { format: method.credentialProvider.format } : undefined; })() : undefined,
       contractAuthRevision: config.sharedContracts ? (row.peer_id ? peerConnection(row.user_id, row.peer_id, row.remote_connection_id).contractAuthRevision : plugins.service(c.serviceId)?.contracts ? contractAuthRevision(row.id) : undefined) : undefined,
       hasContracts: config.sharedContracts && (row.peer_id ? peerConnection(row.user_id, row.peer_id, row.remote_connection_id).hasContracts : !!plugins.service(c.serviceId)?.contracts),
       hasOpenapi: c.hasOpenapi, hasWebSocket: c.hasWebSocket, status: c.status, route }];
   });
-  return { instanceId: instanceId(), connections, features: [HTTP_TRANSPORT_FEATURE, ...(config.sharedContracts ? [CONTRACT_PEER_FEATURE, FILESYSTEM_PEER_FEATURE] : [])] };
+  return { instanceId: instanceId(), connections, features: [HTTP_TRANSPORT_FEATURE, ...(config.sharedContracts ? [CONTRACT_PEER_FEATURE, CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE] : [])] };
 }
 function decodeInput(raw: any): CallInput {
   return { method: String(raw?.method ?? 'GET'), url: String(raw?.url ?? ''), pathParams: raw?.pathParams, query: raw?.query, headers: raw?.headers,
@@ -51,9 +52,10 @@ function peerCaller(peerId: string, peerUserId: string, raw: any): Caller {
     ip: typeof raw?.ip === 'string' ? raw.ip.slice(0, 100) : null, userAgent: typeof raw?.userAgent === 'string' ? raw.userAgent.slice(0, 300) : 'Peer Switchboard',
     savedCall: typeof raw?.savedCall === 'string' ? raw.savedCall.slice(0, 200) : undefined };
 }
-export async function handleSharedRequest(peerId: string, peerUserId: string, operation: string, payload: any, signal?: AbortSignal) {
+export async function handleSharedRequest(peerId: string, peerUserId: string, operation: string, payload: any, signal?: AbortSignal, features: readonly string[] = []) {
   if (!PEER_OPERATIONS.has(operation)) throw new HttpError(403, 'Peers may only execute explicitly shared connections');
   if (!payload || typeof payload.connection !== 'string') throw new HttpError(400, 'A shared connection id is required');
+  const contractOperation = operation === "contracts" ? contractPeerOperation(payload, features) : undefined;
   const row = sharedConnection(peerId, payload.connection);
   const user = getUser(row.user_id)!;
   const caller = peerCaller(peerId, peerUserId, payload.caller);
@@ -63,7 +65,7 @@ export async function handleSharedRequest(peerId: string, peerUserId: string, op
   }
   if (operation === 'contracts') {
     const { handleContractPeer } = await import('./contracts/peer.ts');
-    return handleContractPeer(peerWebsocketAccess(user, peerId, peerUserId, caller.tokenId!), row.id, payload, signal ?? new AbortController().signal, caller);
+    return handleContractPeer(peerWebsocketAccess(user, peerId, peerUserId, caller.tokenId!), row.id, payload, signal ?? new AbortController().signal, caller, features, contractOperation);
   }
   if (operation === 'websocket') return executeWebSocket(peerWebsocketAccess(user, peerId, peerUserId, caller.tokenId!), row.id, payload.input, signal, caller);
   if (operation === 'mcp') return executeMcp(user, row.id, payload.input, signal, caller);
