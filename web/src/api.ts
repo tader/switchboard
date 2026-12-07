@@ -36,15 +36,23 @@ export async function api<T = any>(path: string, opts: { method?: string; body?:
 }
 
 export interface FolderAccessChange {
-  mutationId: string;
-  status: 'pending' | 'confirmed';
+  id: string;
+  connectionId: string;
+  label: string;
+  kind: 'reduce' | 'replace' | 'disconnect';
+  createdAt: number;
+  state: 'pending' | 'confirmed';
 }
 
 export type FolderMutationReceipt = { state: 'unknown' | 'uncommitted' }
-  | { state: 'committed'; connectionId: string; revision: string; accessChange?: FolderAccessChange['status'] };
+  | { state: 'committed'; connectionId: string; revision: string; accessChange?: FolderAccessChange };
 
 export function folderMutationReceipt(mutationId: string) {
-  return api<FolderMutationReceipt>(`/connection-folder-mutations/${encodeURIComponent(mutationId)}`);
+  return api<FolderMutationReceipt>(`/connection-folder-mutations/${encodeURIComponent(mutationId)}`, { cache: 'no-store' });
+}
+
+export function folderAccessChange(id: string) {
+  return api<FolderAccessChange>(`/connection-folder-access-changes/${encodeURIComponent(id)}`, { cache: 'no-store' });
 }
 
 export interface User {
@@ -108,6 +116,7 @@ export interface Credential {
 export interface BrowserProfile { id: string; name: string | null; connections: {id:string;name:string;serviceId:string}[] }
 
 export interface Connection {
+  displayLabel?: string;
   connectionPolicyLabels?: ConnectionPolicy[];
   bindingRevision?: string;
   connectionPolicies?: Record<string, boolean>;

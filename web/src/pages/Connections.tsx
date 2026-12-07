@@ -7,7 +7,7 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router';
 import { BookOpen, Code2, ExternalLink, FileKey, History, KeyRound, Laptop, LayoutGrid, List, LockKeyhole, MoreHorizontal, Pencil, Plug, Plus, RefreshCw, Search, Server, ShieldCheck, SquareTerminal, Trash2, Unlock } from 'lucide-react';
 import { ConnectionSharing } from '../components/ConnectionSharing';
-import { api, folderMutationReceipt, type BrowserProfile, type Connection, type FlowResult, type FolderAccessChange, type PendingFlowResult, type Service } from '../api';
+import { ApiError, api, folderAccessChange, type BrowserProfile, type Connection, type FlowResult, type FolderAccessChange, type PendingFlowResult, type Service } from '../api';
 import { useSession } from '../auth';
 import { FieldsForm, initialValues } from '../components/forms';
 import {
@@ -17,7 +17,7 @@ import { ago, cx, useResource } from '../lib';
 
 const connectionLinkId = (id: string) => `connection-link-${id}`;
 const accessChangeId = (id: string) => `folder-access-change-${id}`;
-type AccessChangeNotice = FolderAccessChange & { connectionId: string; label: string };
+
 
 export function Connections() {
   const toast = useToast();
@@ -36,7 +36,19 @@ export function Connections() {
   const changeView = (view: 'normal' | 'compact') => setLayout({ view });
   const [highlight, setHighlight] = useState<string | null>(null);
   const [focusTarget, setFocusTarget] = useState<string>();
-  const [accessChanges, setAccessChanges] = useState<AccessChangeNotice[]>([]);
+  const [accessChanges, setAccessChanges] = useState<FolderAccessChange[]>([]);
+  const accessFeed = useResource(() => api<FolderAccessChange[]>('/connection-folder-access-changes', { cache: 'no-store' }));
+  useEffect(() => {
+    const changes = accessFeed.data;
+    if (!changes) return;
+    setAccessChanges(previous => {
+      const byId = new Map(previous.map(change => [change.id, change]));
+      for (const change of changes) {
+        if (byId.get(change.id)?.state !== 'confirmed') byId.set(change.id, change);
+      }
+      return [...byId.values()].sort((left, right) => right.createdAt - left.createdAt);
+    });
+  }, [accessFeed.data]);
   const [checkingAccess, setCheckingAccess] = useState<string>();
   const [accessError, setAccessError] = useState<string>();
   const [wasReconnect, setWasReconnect] = useState(false);
@@ -63,15 +75,15 @@ export function Connections() {
     const c = connections.data.find((x) => x.id === highlight);
     if (c && announced.current !== highlight) {
       announced.current = highlight;
-      toast(<>{wasReconnect ? 'Reconnected' : 'Connected'} <b>{c.account?.label ?? c.name}</b></>);
+      toast(<>{wasReconnect ? 'Reconnected' : 'Connected'} <b>{c.displayLabel ?? c.account?.label ?? c.name}</b></>);
     }
     const t = setTimeout(() => setHighlight(null), 2500);
     return () => clearTimeout(t);
   }, [highlight, connections.data, toast, wasReconnect]);
 
   const list = useList('connections', connections.data ?? [], {
-    search: c => [c.name, c.peer?.connectionName ?? '', c.serviceName, c.account?.label, c.peer?.name],
-    sorts: { service: c => `${c.serviceName} ${c.name}`, name: c => c.name, status: c => c.status, used: c => c.lastUsedAt },
+    search: c => [c.displayLabel, c.name, c.peer?.connectionName ?? '', c.serviceName, c.account?.label, c.peer?.name],
+    sorts: { service: c => `${c.serviceName} ${c.name}`, name: c => c.displayLabel ?? c.name, status: c => c.status, used: c => c.lastUsedAt },
     filters: { status: '', service: '', location: '' },
     filter: (c, f) => (!f.status || c.status === f.status) && (!f.service || c.serviceId === f.service) && (!f.location || (f.location === 'local' ? !c.peer : c.peer?.id === f.location)),
   });
@@ -89,28 +101,26 @@ export function Connections() {
     return () => cancelAnimationFrame(frame);
   }, [focusTarget, connect, connections.data, view, params]);
 
-  function recordAccessChange(connection: Connection, change: FolderAccessChange) {
+  function recordAccessChange(change: FolderAccessChange) {
     setAccessChanges(previous => {
-      const existing = previous.find(item => item.mutationId === change.mutationId);
-      if (existing?.status === 'confirmed' || existing?.status === change.status) return previous;
-      const next = { ...change, connectionId: connection.id, label: connection.name };
-      return existing ? previous.map(item => item === existing ? next : item) : [...previous, next];
+      const existing = previous.find(item => item.id === change.id);
+      if (existing?.state === 'confirmed' || existing?.state === change.state) return previous;
+      return existing ? previous.map(item => item === existing ? change : item) : [change, ...previous];
     });
   }
 
-  async function checkAccessChange(change: AccessChangeNotice, control: HTMLButtonElement) {
-    setCheckingAccess(change.mutationId);
+  async function checkAccessChange(change: FolderAccessChange, control: HTMLButtonElement) {
+    setCheckingAccess(change.id);
     setAccessError(undefined);
     try {
-      const receipt = await folderMutationReceipt(change.mutationId);
-      if (receipt.state === 'committed' && receipt.accessChange === 'confirmed') {
-        setAccessChanges(previous => previous.map(item => item.mutationId === change.mutationId
-          ? { ...item, status: 'confirmed' } : item));
-        if (document.activeElement === control) setFocusTarget(accessChangeId(change.mutationId));
+      const result = await folderAccessChange(change.id);
+      recordAccessChange(result);
+      if (result.state === 'confirmed') {
+        if (document.activeElement === control) setFocusTarget(accessChangeId(change.id));
         connections.reload();
       }
     } catch {
-      setAccessError(change.mutationId);
+      setAccessError(change.id);
     } finally {
       setCheckingAccess(undefined);
     }
@@ -128,17 +138,17 @@ export function Connections() {
 
   const remove = async (c: Connection) => {
     const ok = await confirm({
-      title: `${c.peer ? 'Remove local connection' : 'Disconnect'} ${c.account?.label ?? c.name}?`,
+      title: `${c.peer ? 'Remove local connection' : 'Disconnect'} ${c.displayLabel ?? c.account?.label ?? c.name}?`,
       message: c.peer ? 'Remove this stale connection from this device. Saved calls are kept. The remote connection is unchanged.' : `Scripts using this connection will stop working. Saved calls are kept.${c.browserProfile ? c.browserProfile.connections.length === 1 ? ' This is the last connection using its browser profile. The profile and its saved sign-ins will be deleted.' : ' Its browser profile and saved sign-ins remain available to the other connections.' : ''}`,
       confirm: c.peer ? 'Remove' : 'Disconnect',
       danger: true,
     });
     if (!ok) return;
     try {
-      const result = await api<FolderAccessChange | null>(`/connections/${c.id}`, { method: 'DELETE' });
-      if (result?.mutationId && result.status === 'pending') {
-        recordAccessChange(c, result);
-        setFocusTarget(accessChangeId(result.mutationId));
+      const result = await api<{ ok: boolean; accessChange?: FolderAccessChange }>(`/connections/${c.id}`, { method: 'DELETE' });
+      if (result.accessChange) {
+        recordAccessChange(result.accessChange);
+        setFocusTarget(accessChangeId(result.accessChange.id));
       } else {
         toast(c.peer ? 'Local connection removed' : 'Disconnected');
       }
@@ -153,13 +163,13 @@ export function Connections() {
     return <Button size="sm" className={className} icon={<RefreshCw className="size-3.5" />} onClick={() => setConnect({ service, connection: c })}>Reconnect</Button>;
   };
 
-  const connectionMenu = (c: Connection, service?: Service) => <Menu trigger={p => <IconButton label={`Actions for ${c.name}`} {...p}><MoreHorizontal className="size-4" /></IconButton>} items={[
+  const connectionMenu = (c: Connection, service?: Service) => <Menu trigger={p => <IconButton label={`Actions for ${c.displayLabel ?? c.name}`} {...p}><MoreHorizontal className="size-4" /></IconButton>} items={[
     { label: 'Open in console', icon: <SquareTerminal />, onSelect: () => navigate(`/console?connection=${c.id}`), disabled: c.status === 'unavailable' },
     { label: 'Activity', icon: <History />, onSelect: () => navigate(`/activity?connection=${c.id}`) },
     { label: 'Use from scripts', icon: <Code2 />, onSelect: () => setScripts(c) },
     { label: 'Share with peers', icon: <Server />, onSelect: () => setSharing(c) },
     { label: 'Browser profile', icon: <Laptop />, onSelect: () => setProfileConnection(c), hidden: c.readOnly || !c.browserProfile },
-    { label: c.peer ? 'Rename locally' : 'Rename', icon: <Pencil />, onSelect: () => setRename(c), hidden: c.readOnly && !c.peer },
+    { label: c.peer ? 'Rename locally' : 'Rename', icon: <Pencil />, onSelect: () => setRename(c), hidden: (c.readOnly && !c.peer) || (!c.peer && !!service?.methods.some(m => m.id === c.methodId && m.folderSettings)) },
     { label: 'Folder settings', icon: <Pencil />, onSelect: () => setConnect({ service, connection: c }), hidden: !service || !!c.peer || c.readOnly || !service.methods.some(m => m.id === c.methodId && m.folderSettings) },
     { label: c.credential?.kind === 'static' ? 'Rotate shared credential' : 'Reconnect', icon: <RefreshCw />, onSelect: () => c.credential?.kind === 'static' ? navigate(`/credentials?credential=${c.credential.id}`) : setConnect({ service, connection: c }), hidden: !service || c.readOnly || service.methods.some(m => m.id === c.methodId && m.folderSettings) },
     { label: 'Reconnect on owning Switchboard', icon: <RefreshCw />, onSelect: () => setPeerSignIn(c), hidden: !c.peer },
@@ -189,17 +199,19 @@ export function Connections() {
           )
         }
       />
+      {accessFeed.error && !(accessFeed.error instanceof ApiError && accessFeed.error.status === 404) &&
+        <Button size="sm" onClick={accessFeed.reload}>Retry loading folder access changes</Button>}
       {accessChanges.length > 0 && <section aria-label="Folder access changes" className="mb-4 space-y-3">
-        {accessChanges.map(change => <Card key={change.mutationId} className="space-y-2 p-3">
-          <h2 id={accessChangeId(change.mutationId)} tabIndex={-1}
+        {accessChanges.map(change => <Card key={change.id} className="space-y-2 p-3">
+          <h2 id={accessChangeId(change.id)} tabIndex={-1}
             className="text-sm font-medium [overflow-wrap:anywhere]">
-            {change.label} · {change.status === 'pending' ? 'Access change pending' : 'Access change confirmed'}
+            {change.label} · {change.state === 'pending' ? 'Access change pending' : 'Access change confirmed'}
           </h2>
-          {change.status === 'pending' && <Button size="sm" aria-disabled={!!checkingAccess}
+          {change.state === 'pending' && <Button size="sm" aria-disabled={!!checkingAccess}
             onClick={event => { if (!checkingAccess) void checkAccessChange(change, event.currentTarget); }}>
-            {checkingAccess === change.mutationId ? 'Checking…' : 'Check access status'}
+            {checkingAccess === change.id ? 'Checking…' : 'Check access status'}
           </Button>}
-          {accessError === change.mutationId && <p role="alert">Could not check access status. Try again.</p>}
+          {accessError === change.id && <p role="alert">Could not check access status. Try again.</p>}
         </Card>)}
       </section>}
       {loading ? (
@@ -248,7 +260,7 @@ export function Connections() {
                 </div></td>
                 <td>
                   <div className="flex min-w-0 items-center gap-2">
-                    <Link id={connectionLinkId(c.id)} to={`/console?connection=${c.id}`} className="truncate font-medium hover:text-indigo-600 dark:hover:text-indigo-400" title={c.name}>{c.name}</Link>
+                    <Link id={connectionLinkId(c.id)} to={`/console?connection=${c.id}`} className="truncate font-medium hover:text-indigo-600 dark:hover:text-indigo-400" title={c.displayLabel ?? c.name}>{c.displayLabel ?? c.name}</Link>
                     <AuthIndicator connection={c} service={service} />
                   </div>
                   <PeerConnectionName connection={c} />
@@ -279,7 +291,7 @@ export function Connections() {
                 <Avatar src={c.account?.avatarUrl} label={c.account?.label ?? c.name} className="size-8" />
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                    <Link id={connectionLinkId(c.id)} to={`/console?connection=${c.id}`} className="truncate font-medium hover:text-indigo-600 dark:hover:text-indigo-400">{c.account?.label ?? c.name}</Link>
+                    <Link id={connectionLinkId(c.id)} to={`/console?connection=${c.id}`} className="truncate font-medium hover:text-indigo-600 dark:hover:text-indigo-400">{c.displayLabel ?? c.account?.label ?? c.name}</Link>
                     {c.account?.label && c.account.label !== c.name && <code className="max-w-full truncate rounded bg-zinc-100 px-1.5 py-px font-mono text-[11.5px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">{c.name}</code>}
                   </div>
                   <PeerConnectionName connection={c} />
@@ -308,8 +320,8 @@ export function Connections() {
         services={services.data ?? []}
         initial={connect ?? {}}
         onClose={() => {
-          const pending = accessChanges.find(item => item.status === 'pending' && item.connectionId === connect?.connection?.id);
-          if (pending) setFocusTarget(accessChangeId(pending.mutationId));
+          const pending = accessChanges.find(item => item.state === 'pending' && item.connectionId === connect?.connection?.id);
+          if (pending) setFocusTarget(accessChangeId(pending.id));
           setConnect(null);
         }}
         onAccessChange={recordAccessChange}
@@ -389,7 +401,7 @@ type Step =
 
 export function ConnectDialog({
   open, onClose, services, initial, onConnected, onAccessChange,
-}: { open: boolean; onClose: () => void; services: Service[]; initial: { service?: Service; connection?: Connection; independent?: boolean; credentialId?: string; retryError?: string }; onConnected: (c: Connection) => void; onAccessChange?: (connection: Connection, change: FolderAccessChange) => void }) {
+}: { open: boolean; onClose: () => void; services: Service[]; initial: { service?: Service; connection?: Connection; independent?: boolean; credentialId?: string; retryError?: string }; onConnected: (c: Connection) => void; onAccessChange?: (change: FolderAccessChange) => void }) {
   const { info } = useSession();
   const [step, setStep] = useState<Step>({ kind: 'pick' });
   const [service, setService] = useState<Service | undefined>();
@@ -399,6 +411,7 @@ export function ConnectDialog({
   const [target, setTarget] = useState('local');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [folderSaveLocked, setFolderSaveLocked] = useState(false);
   const reconnecting = initial.connection;
   const attempt = useRef(0);
   const starting = useRef(false);
@@ -430,6 +443,7 @@ export function ConnectDialog({
     setTarget(initial.service?.peer?.id ?? initial.connection?.peer?.id ?? 'local');
     setError('');
     setBusy(false);
+    setFolderSaveLocked(false);
     setRetry('');
     starting.current = false;
     if (initial.service) {
@@ -549,7 +563,7 @@ export function ConnectDialog({
       cancelAuthorization(step.flowId);
     }
   };
-  const close = () => { cancel(); onClose(); };
+  const close = () => { if (!folderSaveLocked) { cancel(); onClose(); } };
   const restart = () => { cancel(); setStep({ kind: 'form' }); };
 
   const fields = method
@@ -625,7 +639,7 @@ export function ConnectDialog({
                   role="radio"
                   aria-checked={m.id === methodId}
                   tabIndex={m.id === (method?.unavailable ? service.methods.find(candidate => !candidate.unavailable)?.id : methodId) ? 0 : -1}
-                  disabled={busy || !!m.unavailable}
+                  disabled={busy || folderSaveLocked || !!m.unavailable}
                   onClick={() => {
                     setMethodId(m.id);
                     setCredentialChoice(null);
@@ -667,7 +681,7 @@ export function ConnectDialog({
               <Button variant="ghost" onClick={initial.service ? close : () => setStep({ kind: 'pick' })}>Back</Button>
             </div> : <FolderSettingsForm key={method.id} service={service} methodId={method.id}
               connection={reconnecting} onBack={initial.service ? close : () => setStep({ kind: 'pick' })} onConnected={onConnected}
-              onAccessChange={onAccessChange} />
+              onAccessChange={onAccessChange} onSaveLockChange={setFolderSaveLocked} />
           ) : <form onSubmit={submit} className="space-y-5">
           {service.methods.length === 1 && method?.unavailable && <Alert tone="amber">{method.unavailable}</Alert>}
           {showBrowser && <section className="space-y-2 text-[13px] [overflow-wrap:anywhere]">

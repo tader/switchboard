@@ -41,8 +41,8 @@ try {
           };
           return { name: 'Project files', path, parent: location, selection: leaf, children: [] };
         },
-        async prepare({ selection }) {
-          if (selection !== leaf) throw new Error('Unavailable');
+        async prepare({ selection, currentBinding }) {
+          if (selection !== leaf && currentBinding?.path !== path) throw new Error('Unavailable');
           return { binding: { path }, assertCurrent() {}, release() {} };
         },
       },
