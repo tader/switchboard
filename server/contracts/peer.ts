@@ -62,7 +62,8 @@ export async function handleContractPeer(
       if (!revision || ((row.peer_id || payload.action === "folder-metadata" || payload.ownerFolderRevision !== undefined) &&
           payload.ownerFolderRevision !== revision)) throw new HttpError(403, "operation_not_available");
       if (payload.action === "folder-metadata") {
-        const label = row.peer_id ? await receivedFolderLabel(access, row, signal)
+        const upstream = row.peer_id ? await receivedFolderLabel(access, row, signal) : undefined;
+        const label = row.peer_id ? (upstream?.current() ? upstream.label : undefined)
           : proveFolderAccess(access, connection, undefined, false, true).label;
         if (!label || signal.aborted) throw new HttpError(403, "operation_not_available");
         return { revision, label };

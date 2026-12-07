@@ -61,16 +61,20 @@ api.patch('/browser-profiles/:id', requireFullAccess, async c => c.json(renameBr
 
 async function projectConnection(c: Context<Env>, view: ReturnType<typeof listConnections>[number]) {
   const access = websocketAccess(c);
+  const fallback = c.get('token')?.connectionIds && view.credential
+    ? { ...view, credential: null, reusable: false, canIssueToken: false } : view;
   if (view.peer) {
     const row = one<{ id: string; user_id: string; peer_id: string; remote_connection_id: string }>(
       'SELECT id,user_id,peer_id,remote_connection_id FROM connections WHERE id = ? AND user_id = ? AND peer_id IS NOT NULL',
       view.id, access.user.id,
     );
-    const label = row && await receivedFolderLabel(access, row, c.req.raw.signal);
-    if (label) return { ...view, displayLabel: label, status: 'ok' as const, statusMessage: null,
-      peer: { ...view.peer, connectionName: label } };
+    const evidence = row && await receivedFolderLabel(access, row, c.req.raw.signal);
+    const peer = view.peer;
+    if (evidence) return () => evidence.current() ?
+      { ...view, displayLabel: evidence.label, status: 'ok' as const, statusMessage: null,
+        peer: { ...peer, connectionName: evidence.label } } : fallback;
   }
-  return c.get('token')?.connectionIds && view.credential ? { ...view, credential: null, reusable: false, canIssueToken: false } : view;
+  return () => fallback;
 }
 
 api.get('/connections', async c => {
@@ -79,7 +83,7 @@ api.get('/connections', async c => {
   const projected = [];
   for (let offset = 0; offset < views.length; offset += 8)
     projected.push(...await Promise.all(views.slice(offset, offset + 8).map(view => projectConnection(c, view))));
-  return c.json(projected);
+  return c.json(projected.map(serialize => serialize()));
 });
 
 api.get('/connections/:ref', async c => {
@@ -88,7 +92,7 @@ api.get('/connections/:ref', async c => {
   assertConnectionAccess(c, row.id);
   const view = listConnections(c.get('user').id, c.get('token')?.connectionIds).find(view => view.id === row.id);
   if (!view) throw notFound();
-  return c.json(await projectConnection(c, view));
+  return c.json((await projectConnection(c, view))());
 });
 
 // POST keeps argument values out of query strings and requires same-origin cookie requests.

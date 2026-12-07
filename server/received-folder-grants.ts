@@ -91,10 +91,15 @@ export async function receivedFolderLabel(access: WebSocketAccess, connection: R
     const result = await requestPeer<{ revision: string; label: string }>(
       connection.peer_id, access.user.id, 'contracts',
       { connection: connection.remote_connection_id, action: 'folder-metadata', ownerFolderRevision: revision }, 2000, signal);
-    access.check(connection.id);
-    peer.assertCurrent();
-    if (signal.aborted || receivedFolderAuthority(access, connection.id, binding) !== incarnation) return;
+    const current = () => {
+      try {
+        access.check(connection.id);
+        peer.assertCurrent();
+        return !signal.aborted && receivedFolderAuthority(access, connection.id, binding) === incarnation;
+      } catch { return false; }
+    };
     if (result?.revision === revision && typeof result.label === 'string' && result.label.trim() &&
-        result.label.length <= 120 && !/[\p{Cc}]/u.test(result.label)) return result.label;
+        result.label.length <= 120 && !/[\p{Cc}]/u.test(result.label) && current())
+      return { label: result.label, current };
   } catch { /* Without current owner authority the neutral connection stays visible. */ }
 }

@@ -469,6 +469,60 @@ test("received managed metadata and reads require a live owner grant and a token
   await until(async () => (await thirdRoots()).status === 200, "new downstream approval arrives");
 });
 
+test("a held metadata lookup cannot return a label from a withdrawn token ceiling", { timeout: 20000 }, async () => {
+  const recipient = await launch("metadata-revoke");
+  const incoming = await recipient.request("POST", "/api/admin/peers", {
+    name: "Metadata fixture", ownerUserId: recipient.user.id,
+  });
+  const socket = new WebSocket(recipient.url.replace("http:", "ws:") + "/api/peers/connect", {
+    headers: { authorization: "Bearer " + incoming.data.token, "x-switchboard-peer-protocol": "3" },
+  });
+  const revision = "a".repeat(64);
+  const messages: any[] = [];
+  socket.on("message", raw => messages.push(JSON.parse(String(raw))));
+  const send = (payload: unknown) => socket.send(JSON.stringify({ protocol: 3, ...(payload as object) }));
+  const reply = (message: any) => send({ type: "result", requestId: message.requestId, result: { revision, label: "Approved files" } });
+  try {
+    await until(() => messages.some(m => m.type === "welcome"));
+    send({ type: "catalog", version: "1", catalog: {
+      instanceId: "metadata-owner", features: ["contracts.v1", "contracts.bindings.v1", "contracts.filesystem.v1", "contracts.filesystem.owner-grants.v1"],
+      connections: ["first", "second"].map(id => ({
+        id, serviceId: "fixture", serviceName: "Local folders", name: "Local folder", kind: "http",
+        hasContracts: true, ownerFolderGrant: true, ownerFolderRevision: revision, status: "ok", route: ["metadata-owner"],
+      })),
+    } });
+    await until(() => messages.some(m => m.type === "catalog.accepted"));
+    // Materialize the local handles directly so the test can control every metadata reply.
+    const allHandles = recipient.request("GET", "/api/connections");
+    await until(() => messages.filter(m => m.type === "request").length === 2);
+    for (const message of messages.filter(m => m.type === "request")) reply(message);
+    const views = (await allHandles).data;
+    const ids: { id: string; remote_connection_id: string }[] = sql(recipient, db =>
+      db.prepare("SELECT id,remote_connection_id FROM connections WHERE peer_id = ?").all(incoming.data.peer.id));
+    assert.equal(views.length, 2);
+    const token = (await recipient.request("POST", "/api/tokens", { name: "Recipient", connectionIds: ids.map(row => row.id) })).data;
+    const grant = (id: unknown, mode: string | null) => recipient.request("PUT", `/api/connections/${id}/folder-received-token-grants/${token.token.id}`, { mode });
+    for (const row of ids) assert.equal((await grant(row.id, "read-only")).status, 200);
+    messages.length = 0;
+    const list = recipient.request("GET", "/api/connections", undefined, token.secret);
+    await until(() => messages.filter(m => m.type === "request").length === 2);
+    const first = messages.find(m => m.payload?.connection === "first");
+    const second = messages.find(m => m.payload?.connection === "second");
+    reply(first);
+    // A later probe on the same socket establishes that core processed the first reply.
+    const firstId = ids.find(row => row.remote_connection_id === "first")!.id;
+    const probe = recipient.request("GET", `/api/connections/${firstId}`, undefined, token.secret);
+    await until(() => messages.some(m => m.payload?.connection === "first" && m.requestId !== first.requestId));
+    reply(messages.find(m => m.payload?.connection === "first" && m.requestId !== first.requestId));
+    assert.equal((await probe).data.displayLabel, "Approved files");
+    assert.equal((await grant(firstId, null)).status, 200);
+    reply(second);
+    const result = await list;
+    assert.equal(result.data.find((item: any) => item.id === firstId).displayLabel, undefined);
+    assert.equal(result.data.find((item: any) => item.id !== firstId).displayLabel, "Approved files");
+  } finally { socket.close(); }
+});
+
 test("a contracts.v1 peer without filesystem negotiation gets a stable upgrade error", { timeout: 30000 }, async () => {
   const server = await launch("compatibility");
   const incoming = await server.request("POST", "/api/admin/peers", { name: "Legacy contract core", ownerUserId: server.user.id });

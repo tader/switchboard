@@ -180,7 +180,16 @@ export function updatePeer(id: string, patch: { name?: string; disabled?: boolea
     run('UPDATE peers SET name = ?, disabled = ?, updated_at = ? WHERE id = ?', name, +(patch.disabled ?? current.disabled), now(), id);
     if (url !== undefined) run('UPDATE peers SET url = ? WHERE id = ?', url, id);
     if (token !== undefined) run('UPDATE peers SET token_enc = ? WHERE id = ?', token, id);
-    if (ids) { run('DELETE FROM peer_users WHERE peer_id = ?', id); for (const userId of ids) run('INSERT INTO peer_users(peer_id, user_id, created_at) VALUES (?, ?, ?)', id, userId, now()); }
+    if (ids) {
+      const removed = JSON.stringify(current.userIds.filter(userId => !ids.includes(userId)));
+      for (const table of ['received_folder_token_grants', 'received_folder_peer_grants']) {
+        run(`DELETE FROM ${table} WHERE connection_id IN (
+          SELECT id FROM connections WHERE peer_id = ? AND user_id IN (SELECT value FROM json_each(?))
+        )`, id, removed);
+      }
+      run('DELETE FROM peer_users WHERE peer_id = ?', id);
+      for (const userId of ids) run('INSERT INTO peer_users(peer_id, user_id, created_at) VALUES (?, ?, ?)', id, userId, now());
+    }
     db.exec('COMMIT');
   } catch (error) { db.exec('ROLLBACK'); throw error; }
   if (ids || patch.disabled) connectionChanged();

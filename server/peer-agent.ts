@@ -48,8 +48,7 @@ export function sharedCatalogue(peerId: string, targetInstance?: string, targetF
         }
       }
       const approved = !!revision;
-      return [{ id: row.id, name: approved ? c.displayLabel ?? 'Local folder' : 'Local folder',
-        ...(approved && c.displayLabel ? { displayLabel: c.displayLabel } : {}),
+      return [{ id: row.id, name: 'Local folder',
         ...(revision ? { ownerFolderRevision: revision } : {}),
         serviceId: c.serviceId, serviceName: 'Local folders', kind: c.kind, route, ownerFolderGrant: true, hasOpenapi: false,
         hasContracts: approved && config.sharedContracts && (row.peer_id

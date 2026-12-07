@@ -86,12 +86,29 @@ test('direct owner grants fence revocation against native publication and old re
     operation: 'filesystem.files.create', arguments: { rootId, path: [name], data: '' }, idempotencyKey: name,
   }, auth);
   assert.equal((await listRoots(bearer)).status, 403);
+  const { createPeer, attachPeerWebSockets, updatePeer } = await import('../server/peers.ts');
+  const member = createUser('temporary-member', 'user');
+  const upstream = createPeer('Membership fixture', owner.id).peer;
+  updatePeer(upstream.id, { userIds: [member.id] });
+  const memberToken = createToken(member.id, 'Member token', null).token;
+  for (const [user, tokenId] of [[owner.id, token.token.id], [member.id, memberToken.id]]) {
+    const imported = 'imported-' + user;
+    database.run(`INSERT INTO connections(id,user_id,service_id,method_id,name,peer_id,remote_connection_id,created_at,updated_at)
+      VALUES(?,?,'fixture','shared','imported',?,'remote-folder',?,?)`, imported, user, upstream.id, time, time);
+    database.run('INSERT INTO received_folder_token_grants VALUES(?,?,?,?)', imported, tokenId, 'upstream', 'token-ceiling');
+    database.run('INSERT INTO received_folder_peer_grants VALUES(?,?,?,?)', imported, upstream.id, 'upstream', 'peer-ceiling');
+  }
+  updatePeer(upstream.id, { userIds: [] });
+  updatePeer(upstream.id, { userIds: [member.id] });
+  for (const table of ['received_folder_token_grants', 'received_folder_peer_grants']) {
+    assert.equal(database.one(`SELECT connection_id FROM ${table}`).connection_id, 'imported-' + owner.id);
+    assert.equal(database.one(`SELECT COUNT(*) AS n FROM ${table}`).n, 1);
+  }
   const ownerRoots = await listRoots(browser);
   assert.equal(ownerRoots.status, 200);
   assert.deepEqual(ownerRoots.data.items.map((r: any) => r.name), ['Project files']);
   assert.throws(() => proveFolderAccess({ user: owner, peerId: 'relay', principal: 'peer', check() {} }, id, rootId, false),
     /contract_peer_upgrade_required/);
-  const { createPeer, attachPeerWebSockets } = await import('../server/peers.ts');
   const { setConnectionShares } = await import('../server/peer-settings.ts');
   const { handleSharedRequest, sharedCatalogue } = await import('../server/peer-agent.ts');
   const { CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE, OWNER_FOLDER_GRANTS_FEATURE, instanceId, peerRoute } =
@@ -110,7 +127,8 @@ test('direct owner grants fence revocation against native publication and old re
   assert.equal(database.one('SELECT count(*) n FROM contract_subscription_access').n, 0);
   assert.equal(sharedCatalogue(peer.id, undefined, peerFeatures).connections[0].name, 'Local folder');
   assert.equal((await approvePeer('read-only')).status, 200);
-  assert.equal(sharedCatalogue(peer.id, undefined, peerFeatures).connections[0].name, 'Project files');
+  assert.equal(sharedCatalogue(peer.id, undefined, peerFeatures).connections[0].name, 'Local folder');
+  assert.equal(sharedCatalogue(peer.id, undefined, peerFeatures).connections[0].displayLabel, undefined);
   assert.equal(sharedCatalogue(peer.id).connections[0].hasContracts, false);
   await assert.rejects(fromPeer(discovery, peerFeatures.slice(0, 2)), /contract_peer_upgrade_required/);
   await assert.rejects(fromPeer(discovery, peerFeatures, ['downstream', 'recipient']), /contract_peer_upgrade_required/);
@@ -151,6 +169,8 @@ test('direct owner grants fence revocation against native publication and old re
     } }));
     const advertised = await next(msg => msg.type === 'catalog' && msg.catalog.connections.some((entry: any) => entry.hasContracts));
     assert.equal(advertised.catalog.connections[0].ownerFolderGrant, true);
+    assert.equal(advertised.catalog.connections[0].name, 'Local folder');
+    assert.equal(advertised.catalog.connections[0].displayLabel, undefined);
     for (const [requestId, route] of [['one-edge', ['recipient']], ['third-peer', ['third', 'recipient']]] as const) {
       socket.send(JSON.stringify({ protocol: 3, type: 'request', operation: 'contracts', requestId,
         userId: 'recipient-user', route, deadline: Date.now() + 5000, payload: { connection: id, ...remoteList } }));
