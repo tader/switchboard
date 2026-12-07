@@ -56,7 +56,10 @@ function view(r: any) {
     connectedAt: session?.connectedAt ?? null,
     lastSeenAt: r.last_seen_at ?? null,
     catalogVersion: r.catalog_version ?? null,
-    connections: catalog(r).connections,
+    connections: catalog(r).connections.map(entry => entry.ownerFolderGrant
+      ? { ...entry, name: 'Local folder', displayLabel: undefined, hasContracts: false, ownerFolderRevision: undefined,
+          status: 'unavailable' as const }
+      : entry),
     userIds: all<{ user_id: string }>('SELECT user_id FROM peer_users WHERE peer_id = ? ORDER BY user_id', r.id).map((x) => x.user_id),
     createdAt: r.created_at,
     updatedAt: r.updated_at,
@@ -194,6 +197,7 @@ export function deletePeer(id: string) {
   // Preserve imported handles referenced by saved calls; this tombstone cannot reconnect.
   run('UPDATE peers SET token_hash = ? WHERE id = ?', sha256(randomToken(32)), id);
   run('DELETE FROM folder_root_peer_grants WHERE peer_id = ?', id);
+  run('DELETE FROM received_folder_peer_grants WHERE peer_id = ?', id);
   run('DELETE FROM connection_peer_shares WHERE peer_id = ?', id);
   peersChanged();
 }
@@ -232,7 +236,7 @@ export function validatePeerCatalog(value: any): { instanceId: string; connectio
         ...(typeof c.ownerFolderRevision === 'string' && /^[a-f0-9]{64}$/.test(c.ownerFolderRevision)
           ? { ownerFolderRevision: c.ownerFolderRevision } : {}) } : {}),
       hasContracts: c.hasContracts === true && features.includes(CONTRACT_PEER_FEATURE) &&
-        (c.ownerFolderGrant !== true || (features.includes(OWNER_FOLDER_GRANTS_FEATURE) && c.route.length === 1)),
+        (c.ownerFolderGrant !== true || (features.includes(OWNER_FOLDER_GRANTS_FEATURE) && typeof c.ownerFolderRevision === 'string' && /^[a-f0-9]{64}$/.test(c.ownerFolderRevision))),
       contractAuthRevision: typeof c.contractAuthRevision === 'string' && /^[a-zA-Z0-9_-]{1,100}$/.test(c.contractAuthRevision) ? c.contractAuthRevision : undefined,
       hasOpenapi: !!c.hasOpenapi, hasWebSocket: c.hasWebSocket === true, icon: typeof c.icon === 'string' && c.icon.length <= 100_000 ? c.icon : undefined, route: [...c.route] };
   });

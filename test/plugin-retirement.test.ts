@@ -22,10 +22,11 @@ test('native plugin reload requires definitive retirement of its previous genera
   const version = database.one('PRAGMA user_version').user_version;
   database.db.exec(`DROP TABLE folder_publication_settlements;
     ALTER TABLE folder_publication_admissions DROP COLUMN provider_generation;
+    DROP TABLE received_folder_peer_grants;
     DROP TABLE received_folder_token_grants;
     ALTER TABLE folder_access_changes DROP COLUMN recovery_after;
     ALTER TABLE plugin_retirement_fences DROP COLUMN worker_process;
-    PRAGMA user_version = ${version - 2}`);
+    PRAGMA user_version = ${version - 3}`);
   database.run(`INSERT INTO folder_access_changes(id,user_id,connection_id,label,kind,created_at,affected_revision,direct_only)
     VALUES('historical',?,'previous-folder','Folder','disconnect',0,'previous-revision',0),
       ('unknown',?,'unknown-folder','Folder','disconnect',0,'previous-revision',0)`, ownerId, ownerId);
@@ -113,7 +114,7 @@ test('native plugin reload requires definitive retirement of its previous genera
   assert.ok(database.one('SELECT 1 FROM plugin_retirement_fences WHERE plugin_id = ? AND generation = ?', id, unconfirmedGeneration));
 
   if (process.platform === 'linux') {
-    const { workerProcessIdentity } = await import('../server/plugins/worker-process.ts');
+    const { workerProcessIdentity, workerProcessRetired } = await import('../server/plugins/worker-process.ts');
     if (workerProcessIdentity()) {
       // The exact worker-thread host publishes its identity and exits abruptly.
       const childSource = `import { workerProcessIdentity } from ${JSON.stringify(new URL('../server/plugins/worker-process.ts', import.meta.url).href)};
@@ -128,7 +129,10 @@ test('native plugin reload requires definitive retirement of its previous genera
           exited.then(() => { throw Error('Crash fixture exited before worker startup'); }),
         ]);
         const identity = String(raw).trim();
-        assert.equal(JSON.parse(identity).pid, child.pid);
+        const processIdentity = JSON.parse(identity);
+        assert.equal(processIdentity.pid, child.pid);
+        const incomparable = JSON.stringify({ ...processIdentity, timeNamespace: 'time:[0]', start: '0' });
+        assert.equal(workerProcessRetired(incomparable), false);
         const crashId = 'crash-fixture';
         const crashDir = path.join(dir, 'plugins', crashId);
         await mkdir(crashDir);

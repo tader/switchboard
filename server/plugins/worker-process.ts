@@ -6,7 +6,8 @@ function linuxContext() {
     if (readlinkSync('/proc/self') !== String(process.pid)) return;
     const boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
     const namespace = readlinkSync('/proc/self/ns/pid');
-    if (/^[0-9a-f-]{36}$/.test(boot) && /^pid:\[\d+\]$/.test(namespace)) return { boot, namespace };
+    const timeNamespace = readlinkSync('/proc/self/ns/time');
+    if (/^time:\[\d+\]$/.test(timeNamespace) && /^[0-9a-f-]{36}$/.test(boot) && /^pid:\[\d+\]$/.test(namespace)) return { boot, namespace, timeNamespace };
   } catch { /* No comparable process namespace. */ }
 }
 
@@ -31,6 +32,7 @@ export function workerProcessRetired(value: string) {
   try {
     const previous = JSON.parse(value);
     if (previous?.boot !== context.boot || previous.namespace !== context.namespace ||
+        previous.timeNamespace !== context.timeNamespace ||
         !Number.isSafeInteger(previous.pid) || previous.pid < 1 || !/^\d+$/.test(previous.start)) return false;
     try {
       return startTime(previous.pid) !== previous.start;

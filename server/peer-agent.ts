@@ -1,3 +1,4 @@
+import { receivedFolderBinding, receivedFolderPeerRevision } from './received-folder-grants.ts';
 import { checkResponseTransport, streamingPolicy } from './public-transport.ts';
 import { contractAuthRevision } from './contracts/auth-revision.ts';
 import { config } from './config.ts';
@@ -15,7 +16,7 @@ import { getUser } from './users.ts';
 import { all } from './db.ts';
 import { executeMcp } from './provider-mcp.ts';
 import { sharedConnection } from './peer-settings.ts';
-import { peerConnection, type PeerConnection } from './peers.ts';
+import { peerConnection, pinContractPeer, type PeerConnection } from './peers.ts';
 import { instanceId, MAX_PEER_HOPS, PEER_OPERATIONS, peerRoute } from './peer-protocol.ts';
 import { HttpError } from './http.ts';
 import { folderPeerGrantRevision, managedFolder } from './folder-root-access.ts';
@@ -35,14 +36,25 @@ export function sharedCatalogue(peerId: string, targetInstance?: string, targetF
       ? peerConnection(row.user_id, row.peer_id, row.remote_connection_id).ownerFolderGrant === true
       : !!managedFolder(row.id);
     if (managed) {
-      const revision = !row.peer_id && targetFeatures.includes(OWNER_FOLDER_GRANTS_FEATURE) &&
-        targetFeatures.includes(CONTRACT_BINDINGS_FEATURE) ? folderPeerGrantRevision(row.id, peerId) : undefined;
+      let revision: string | undefined;
+      if (targetFeatures.includes(OWNER_FOLDER_GRANTS_FEATURE) && targetFeatures.includes(CONTRACT_BINDINGS_FEATURE)) {
+        if (row.peer_id) {
+          try {
+            const upstream = pinContractPeer(row.user_id, row.peer_id, row.remote_connection_id);
+            revision = receivedFolderPeerRevision(row.id, peerId, receivedFolderBinding(upstream.entry));
+          } catch { /* Without a live upstream catalog, advertise only the neutral handle. */ }
+        } else {
+          revision = folderPeerGrantRevision(row.id, peerId);
+        }
+      }
       const approved = !!revision;
       return [{ id: row.id, name: approved ? c.displayLabel ?? 'Local folder' : 'Local folder',
         ...(approved && c.displayLabel ? { displayLabel: c.displayLabel } : {}),
         ...(revision ? { ownerFolderRevision: revision } : {}),
         serviceId: c.serviceId, serviceName: 'Local folders', kind: c.kind, route, ownerFolderGrant: true, hasOpenapi: false,
-        hasContracts: approved && config.sharedContracts && !!plugins.service(c.serviceId)?.contracts,
+        hasContracts: approved && config.sharedContracts && (row.peer_id
+          ? peerConnection(row.user_id, row.peer_id, row.remote_connection_id).hasContracts === true
+          : !!plugins.service(c.serviceId)?.contracts),
         status: approved ? c.status : 'unavailable' }];
     }
     return [{ id: row.id, name: c.displayLabel ?? c.name, ...(c.displayLabel ? { displayLabel: c.displayLabel } : {}), serviceId: c.serviceId, serviceName: c.serviceName, kind: c.kind,
@@ -85,8 +97,9 @@ export async function handleSharedRequest(peerId: string, peerUserId: string, op
   if (operation === 'contracts') {
     const { handleContractPeer } = await import('./contracts/peer.ts');
     const access = peerWebsocketAccess(user, peerId, peerUserId, caller.tokenId!);
-    if (features.includes(OWNER_FOLDER_GRANTS_FEATURE) && features.includes(CONTRACT_BINDINGS_FEATURE) &&
-        peerRoute.getStore()?.path.length === 1) access.ownerFolderEdge = true;
+    const route = peerRoute.getStore();
+    if (features.includes(OWNER_FOLDER_GRANTS_FEATURE) && features.includes(CONTRACT_BINDINGS_FEATURE) && route &&
+        (route.path.length === 1 || typeof payload.ownerFolderRevision === 'string')) access.ownerFolderEdge = true;
     return handleContractPeer(access, row.id, payload, signal ?? new AbortController().signal, caller, features, contractOperation);
   }
   if (operation === 'websocket') return executeWebSocket(peerWebsocketAccess(user, peerId, peerUserId, caller.tokenId!), row.id, payload.input, signal, caller);

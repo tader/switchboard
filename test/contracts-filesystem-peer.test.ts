@@ -407,10 +407,54 @@ test("received managed metadata and reads require a live owner grant and a token
   assert.equal((await roots(token)).data.items[0].mode, "read-only");
   assert.equal((await getAsToken()).data.displayLabel, "Project files");
 
+  const third = await launch("managed-third");
+  const second = await pair(third, recipient);
+  assert.equal((await recipient.request("PUT", endpoint + "/shares", { peerIds: [second.outgoing] })).status, 200);
+  let forwarded: any;
+  await until(async () => {
+    forwarded = (await third.request("GET", "/api/connections")).data.find((item: any) => item.peer?.id === second.incoming);
+    return !!forwarded;
+  }, "downstream handle arrives without a grant");
+  assert.equal(forwarded.displayLabel, undefined);
+  const thirdEndpoint = `/api/connections/${forwarded.id}`;
+  const thirdRoots = () => third.request("POST", thirdEndpoint + "/contracts/v1/call", { operation: "filesystem.roots.list", arguments: {} });
+  assert.notEqual((await thirdRoots()).status, 200);
+  const relayGrant = () => recipient.request("PUT", endpoint + "/folder-peer-grants/" + second.outgoing, { mode: "read-only" });
+  assert.equal((await relayGrant()).status, 200);
+  await until(async () => (await third.request("GET", thirdEndpoint)).data.displayLabel === "Project files", "explicit downstream grant arrives");
+  assert.equal((await thirdRoots()).data.items[0].mode, "read-only");
+  assert.notEqual((await third.request("POST", thirdEndpoint + "/contracts/v1/call", {
+    operation: "filesystem.files.create", arguments: { rootId: "managed-root", path: ["denied.txt"], data: "" },
+    idempotencyKey: "denied-relay-write",
+  })).status, 200);
+
+  assert.equal((await recipient.request("PUT", endpoint + "/folder-peer-grants/" + second.outgoing, { mode: null })).status, 200);
+  assert.notEqual((await thirdRoots()).status, 200);
+  assert.equal((await roots(token)).status, 200);
+  assert.equal((await relayGrant()).status, 200);
+  await until(async () => (await thirdRoots()).status === 200, "restored downstream approval arrives");
+
+  // Bypass the catalog notification to exercise the still-open, stale catalog.
+  sql(owner, db => db.prepare("DELETE FROM folder_root_peer_grants WHERE connection_id = ? AND peer_id = ?").run(id, link.outgoing));
+  const staleBrowser = (await recipient.request("GET", endpoint)).data;
+  assert.equal(staleBrowser.peer.online, true);
+  assert.equal(staleBrowser.displayLabel, undefined);
+  assert.equal((await getAsToken()).data.displayLabel, undefined);
+  assert.equal((await third.request("GET", thirdEndpoint)).data.displayLabel, undefined);
+  assert.notEqual((await thirdRoots()).status, 200);
+  const adminToken = (await recipient.request("POST", "/api/tokens", { name: "Diagnostic admin" })).data.secret;
+  const assertDiagnosticNeutral = async () => {
+    const diagnostic = await recipient.request("GET", "/api/admin/peers/" + link.incoming, undefined, adminToken);
+    assert.equal(diagnostic.status, 200);
+    assert.equal(diagnostic.data.connections[0].name, "Local folder");
+    assert.equal(diagnostic.data.connections[0].displayLabel, undefined);
+  };
+  await assertDiagnosticNeutral();
+
   await owner.stop();
   await until(async () => (await recipient.request("GET", endpoint)).data.displayLabel === undefined, "offline label withheld");
   assert.equal((await getAsToken()).data.displayLabel, undefined);
-  sql(owner, db => db.prepare("DELETE FROM folder_root_peer_grants WHERE connection_id = ? AND peer_id = ?").run(id, link.outgoing));
+  await assertDiagnosticNeutral();
   await owner.restart();
   await until(async () => (await recipient.request("GET", endpoint)).data.peer.online, "owner reconnected");
   assert.equal((await recipient.request("GET", endpoint)).data.displayLabel, undefined);
@@ -418,8 +462,11 @@ test("received managed metadata and reads require a live owner grant and a token
   await until(async () => (await recipient.request("GET", endpoint)).data.displayLabel === "Project files", "new owner grant arrives");
   assert.equal((await getAsToken()).data.displayLabel, undefined);
   assert.equal((await roots(token)).status, 403);
+  assert.notEqual((await thirdRoots()).status, 200);
   assert.equal((await tokenGrant()).status, 200);
   assert.equal((await roots(token)).status, 200);
+  assert.equal((await relayGrant()).status, 200);
+  await until(async () => (await thirdRoots()).status === 200, "new downstream approval arrives");
 });
 
 test("a contracts.v1 peer without filesystem negotiation gets a stable upgrade error", { timeout: 30000 }, async () => {

@@ -96,7 +96,10 @@ async function prepareBinding(
     const route = [...peer.route, instanceId()];
     if (expectedRoute !== undefined && !isDeepStrictEqual(route, expectedRoute))
       throw new HttpError(501, "contract_peer_upgrade_required");
-    return { view: peer.view, check: peer.check, route, remote: peer };
+    const view = peer.downstreamFolderRevision && peer.view.ownerFolderGrant
+      ? { ...peer.view, ownerFolderRevision: peer.downstreamFolderRevision }
+      : peer.view;
+    return { view, check: peer.check, route, remote: peer };
   }
   const route = [instanceId()];
   if (expectedRoute !== undefined && !isDeepStrictEqual(route, expectedRoute))
@@ -235,6 +238,7 @@ async function authorizeFilesystemOnBinding(
     const response = await requestPeer<{ authorized: true; binding?: BindingPin }>(row.peer_id, access.user.id, "contracts", {
       connection: row.remote_connection_id, action: "authorize", operation, arguments: args, callerScope,
       contract: selector, binding: sent,
+      ...(prepared.remote.ownerFolderRevision ? { ownerFolderRevision: prepared.remote.ownerFolderRevision } : {}),
     }, 120000, signal);
     if (response?.authorized !== true || (sent && !isDeepStrictEqual(response.binding, sent)))
       throw new HttpError(502, "invalid_contract_response");
@@ -391,6 +395,7 @@ async function callContractOnBinding(
           binding: sent,
           caller,
           ...(filesystem ? { callerScope: scope } : {}),
+          ...(prepared.remote.ownerFolderRevision ? { ownerFolderRevision: prepared.remote.ownerFolderRevision } : {}),
         },
         120000,
         signal,

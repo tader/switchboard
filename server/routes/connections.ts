@@ -1,4 +1,4 @@
-import { approveReceivedFolderToken } from '../received-folder-grants.ts';
+import { approveReceivedFolderPeer, approveReceivedFolderToken, receivedFolderLabel } from '../received-folder-grants.ts';
 import { approveFolderPeer, approveFolderToken, recoverFolderAccessChange } from '../folder-root-access.ts';
 import { getFolderAccessChange, listFolderAccessChanges } from '../folder-access-changes.ts';
 import {
@@ -25,7 +25,7 @@ import { type CallInput, envelope, execute, issueToken, passThrough } from '../p
 import { auditFacets, auditHistogram, callerFrom, getAudit, queryAudit } from '../audit.ts';
 import { getDoc, guidesByService, listDocs } from '../docs.ts';
 import { listPeers, requestPeer } from '../peers.ts';
-import { connectionShares, setConnectionShares, setConnectionPeerShare, sharingMatrix } from '../peer-settings.ts';
+import { peersChanged, connectionShares, setConnectionShares, setConnectionPeerShare, sharingMatrix } from '../peer-settings.ts';
 import { mcpClientMetadata } from '../mcp-auth.ts';
 import { executeMcp, validateMcpInput, type McpInput, type McpOperation } from '../provider-mcp.ts';
 
@@ -59,13 +59,36 @@ api.put('/connections/:ref/shares', requireFullAccess, async (c) => c.json(setCo
 api.get('/browser-profiles', requireFullAccess, c => { listConnections(c.get('user').id); return c.json(listBrowserProfiles(c.get('user').id)); });
 api.patch('/browser-profiles/:id', requireFullAccess, async c => c.json(renameBrowserProfile(c.get('user').id, c.req.param('id'), (await c.req.json()).name)));
 
-api.get('/connections', (c) => c.json(listConnections(c.get('user').id, c.get('token')?.connectionIds, websocketAccess(c).principal).map(view => c.get('token')?.connectionIds && view.credential ? { ...view, credential: null, reusable: false, canIssueToken: false } : view)));
+async function projectConnection(c: Context<Env>, view: ReturnType<typeof listConnections>[number]) {
+  const access = websocketAccess(c);
+  if (view.peer) {
+    const row = one<{ id: string; user_id: string; peer_id: string; remote_connection_id: string }>(
+      'SELECT id,user_id,peer_id,remote_connection_id FROM connections WHERE id = ? AND user_id = ? AND peer_id IS NOT NULL',
+      view.id, access.user.id,
+    );
+    const label = row && await receivedFolderLabel(access, row, c.req.raw.signal);
+    if (label) return { ...view, displayLabel: label, status: 'ok' as const, statusMessage: null,
+      peer: { ...view.peer, connectionName: label } };
+  }
+  return c.get('token')?.connectionIds && view.credential ? { ...view, credential: null, reusable: false, canIssueToken: false } : view;
+}
 
-api.get('/connections/:ref', (c) => {
+api.get('/connections', async c => {
+  c.header('cache-control', 'no-store');
+  const views = listConnections(c.get('user').id, c.get('token')?.connectionIds);
+  const projected = [];
+  for (let offset = 0; offset < views.length; offset += 8)
+    projected.push(...await Promise.all(views.slice(offset, offset + 8).map(view => projectConnection(c, view))));
+  return c.json(projected);
+});
+
+api.get('/connections/:ref', async c => {
+  c.header('cache-control', 'no-store');
   const row = getConnectionRow(c.get('user').id, c.req.param('ref'));
   assertConnectionAccess(c, row.id);
-  const view = listConnections(c.get('user').id, c.get('token')?.connectionIds, websocketAccess(c).principal).find(view => view.id === row.id)!;
-  return c.json(c.get('token')?.connectionIds && view.credential ? { ...view, credential: null, reusable: false, canIssueToken: false } : view);
+  const view = listConnections(c.get('user').id, c.get('token')?.connectionIds).find(view => view.id === row.id);
+  if (!view) throw notFound();
+  return c.json(await projectConnection(c, view));
 });
 
 // POST keeps argument values out of query strings and requires same-origin cookie requests.
@@ -181,6 +204,11 @@ api.put('/connections/:ref/folder-peer-grants/:peerId', requireFullAccess, async
   const request = await c.req.json<{ mode?: string | null }>();
   const actor = folderSettingsActor(c);
   const target = getConnectionRow(actor.userId, c.req.param('ref'));
+  if (target.peer_id) {
+    const changed = approveReceivedFolderPeer(actor.userId, target, c.req.param('peerId'), request?.mode);
+    peersChanged();
+    return c.json(changed);
+  }
   return c.json(approveFolderPeer(actor.userId, target.id, c.req.param('peerId'), request?.mode));
 });
 api.put('/connections/:ref/folder-received-token-grants/:tokenId', requireFullAccess, async c => {

@@ -486,6 +486,13 @@ const migrations: string[] = [
      incarnation TEXT NOT NULL,
      PRIMARY KEY(connection_id, token_id)
    );`,
+  `CREATE TABLE received_folder_peer_grants (
+     connection_id TEXT NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
+     peer_id TEXT NOT NULL REFERENCES peers(id) ON DELETE CASCADE,
+     upstream_revision TEXT NOT NULL,
+     incarnation TEXT NOT NULL,
+     PRIMARY KEY(connection_id, peer_id)
+   );`,
 ];
 
 export function initDb() {

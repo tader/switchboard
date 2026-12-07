@@ -1,4 +1,4 @@
-import { receivedFolderReadIncarnation } from "../received-folder-grants.ts";
+import { receivedFolderAuthority, receivedFolderBinding } from "../received-folder-grants.ts";
 import { isDeepStrictEqual } from "node:util";
 import { sha256 } from "../crypto.ts";
 import { HttpError } from "../http.ts";
@@ -54,7 +54,7 @@ function operationProof(op: OperationView, upgraded: boolean): boolean {
 }
 
 export async function negotiatePeer(
-  access: Pick<WebSocketAccess, "user" | "check"> & Partial<Pick<WebSocketAccess, "principal" | "peerId">>, row: any, signal: AbortSignal, caller?: Caller,
+  access: Pick<WebSocketAccess, "user" | "check"> & Partial<Pick<WebSocketAccess, "principal" | "peerId" | "ownerFolderEdge">>, row: any, signal: AbortSignal, caller?: Caller,
   operation?: string, selector?: ContractSelector,
 ) {
   const peer = pinContractPeer(access.user.id, row.peer_id, row.remote_connection_id);
@@ -66,12 +66,12 @@ export async function negotiatePeer(
   if (operation?.startsWith("filesystem.") && !filesystem)
     throw new HttpError(501, "contract_peer_upgrade_required");
 
-  const currentIncarnation = () => receivedFolderReadIncarnation(row.id, access.principal, peer.entry.ownerFolderRevision);
+  const currentIncarnation = () => receivedFolderAuthority(access, row.id, receivedFolderBinding(peer.entry));
   const localIncarnation = peer.entry.ownerFolderGrant ? currentIncarnation() : undefined;
   if (peer.entry.ownerFolderGrant) {
-    if (!upgraded || !peer.features.includes(OWNER_FOLDER_GRANTS_FEATURE) || route.length !== 1)
+    if (!upgraded || !peer.features.includes(OWNER_FOLDER_GRANTS_FEATURE))
       throw new HttpError(501, "contract_peer_upgrade_required");
-    if (access.peerId || !localIncarnation)
+    if (!localIncarnation)
       throw new HttpError(403, "operation_not_available");
   }
   const check = () => {
@@ -85,6 +85,7 @@ export async function negotiatePeer(
     row.peer_id, access.user.id, "contracts", {
       connection: row.remote_connection_id, action: "describe", operation: name, caller, contract,
       ...(upgraded ? { bindingRoute: route } : {}),
+      ...(peer.entry.ownerFolderGrant ? { ownerFolderRevision: peer.entry.ownerFolderRevision } : {}),
     }, 120000, signal,
   );
   const description = async (name?: string, contract?: ContractSelector) => {
@@ -102,9 +103,9 @@ export async function negotiatePeer(
   if (view.ownerFolderGrant === true) {
     if (view.ownerFolderRevision !== peer.entry.ownerFolderRevision)
       throw new HttpError(409, "contract_mismatch");
-    if (!upgraded || !peer.features.includes(OWNER_FOLDER_GRANTS_FEATURE) || route.length !== 1)
+    if (!upgraded || !peer.features.includes(OWNER_FOLDER_GRANTS_FEATURE))
       throw new HttpError(501, "contract_peer_upgrade_required");
-    if (access.peerId || !localIncarnation)
+    if (!localIncarnation)
       throw new HttpError(403, "operation_not_available");
   }
   const fsEvidence = (proof: ContractView) => proof.filesystem?.version === 1 && proof.filesystem.revision === 1;
@@ -150,5 +151,6 @@ export async function negotiatePeer(
     throw new HttpError(upgraded ? 409 : 501, code);
   }
   const normalized = normalizePeerContract({ ...view, operations });
-  return { view: normalized, check, route, upgraded };
+  return { view: normalized, check, route, upgraded, ownerFolderRevision: peer.entry.ownerFolderRevision,
+    downstreamFolderRevision: access.peerId ? localIncarnation : undefined };
 }
