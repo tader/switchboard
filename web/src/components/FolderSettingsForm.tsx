@@ -1,0 +1,268 @@
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { ApiError, api, type Connection, type Service } from '../api';
+import { Alert, Button, Checkbox, FormField, Input, useConfirm } from './ui';
+
+interface Draft {
+  draftId: string;
+  location: string;
+  mutationId: string;
+  revision?: string;
+  saved?: { path: string; allowWrite: boolean; unavailable?: boolean };
+}
+
+interface Page {
+  path: string;
+  parent?: string;
+  children: { name: string; location: string; selectable: boolean }[];
+  selection?: string;
+  nextCursor?: string;
+}
+
+type SaveResult = { status: 'connected'; connection: Connection; accessChange?: 'pending' | 'confirmed' };
+type Receipt = { status: 'unknown' } | { status: 'committed'; result: SaveResult };
+
+const draftEndpoint = '/connection-folder-drafts';
+const draftPath = (draft: Draft) => `${draftEndpoint}/${encodeURIComponent(draft.draftId)}`;
+const cancelDraft = (draft: Draft) => api(draftPath(draft), { method: 'DELETE' }).catch(() => {});
+const expired = (error: unknown) => error instanceof ApiError && ['draft_expired', 'draft_exhausted'].includes(error.code ?? '');
+
+export function FolderSettingsForm({ service, methodId, connection, onBack, onConnected }: {
+  service: Service;
+  methodId: string;
+  connection?: Connection;
+  onBack(): void;
+  onConnected(connection: Connection): void;
+}) {
+  const confirm = useConfirm();
+  const [draft, setDraft] = useState<Draft>();
+  const [picker, setPicker] = useState(false);
+  const [location, setLocation] = useState<string>();
+  const [page, setPage] = useState<Page>();
+  const [selection, setSelection] = useState<{ handle: string; path: string }>();
+  const [allowWrite, setAllowWrite] = useState(false);
+  const [name, setName] = useState(connection?.name ?? 'Folder');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState<SaveResult>();
+  const [uncertain, setUncertain] = useState(false);
+  const intent = useRef<object | undefined>(undefined);
+  const active = useRef(false);
+  const inFlight = useRef(false);
+  const liveDraft = useRef<Draft | undefined>(undefined);
+  const choose = useRef<HTMLButtonElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const nameId = useId();
+  const errorId = useId();
+
+  useEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+      if (liveDraft.current && !intent.current) void cancelDraft(liveDraft.current);
+      liveDraft.current = undefined;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (picker) heading.current?.focus();
+  }, [picker, page?.path]);
+
+  async function run(action: () => Promise<void>) {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      await action();
+    } catch (failure) {
+      if (!active.current) return;
+      if (expired(failure)) {
+        const previous = liveDraft.current;
+        liveDraft.current = undefined;
+        setDraft(undefined);
+        setSelection(undefined);
+        setPage(undefined);
+        setLocation(undefined);
+        intent.current = undefined;
+        if (previous) void cancelDraft(previous);
+        setError('Folder selection expired. Choose the folder again.');
+      } else if (failure instanceof ApiError && ['invalid_handle', 'reselection_required'].includes(failure.code ?? '')) {
+        setError('Choose the folder again.');
+      } else if (failure instanceof ApiError && failure.code === 'listing_limit') {
+        setError('This location has too many folders to list. Choose another location.');
+      } else if (failure instanceof ApiError && failure.status === 401) {
+        setSelection(undefined);
+        setPicker(false);
+        setError('Sign in again before choosing a folder.');
+      } else {
+        setError(failure instanceof ApiError && failure.status === 409
+          ? 'Folder settings changed. Close this form and reopen it to load the latest settings.'
+          : 'Could not complete the request. Try again.');
+      }
+    } finally {
+      inFlight.current = false;
+      if (active.current) setBusy(false);
+    }
+  }
+
+  async function openDraft() {
+    if (liveDraft.current) return liveDraft.current;
+    const opened = await api<Draft>(draftEndpoint, { body: connection
+      ? { connectionId: connection.id } : { serviceId: service.id, methodId } });
+    if (!active.current) {
+      void cancelDraft(opened);
+      return;
+    }
+    liveDraft.current = opened;
+    setDraft(opened);
+    return opened;
+  }
+
+  async function browse(current: Draft, handle: string, cursor?: string) {
+    const next = await api<Page>(`${draftPath(current)}/browse`, { body: { location: handle, cursor } });
+    if (!active.current) return;
+    setLocation(handle);
+    setPage(previous => cursor && previous ? { ...next, children: [...previous.children, ...next.children] } : next);
+  }
+
+  useEffect(() => {
+    if (!connection) return;
+    void run(async () => {
+      const current = await openDraft();
+      if (current?.saved) setAllowWrite(current.saved.allowWrite);
+    });
+  }, [connection]);
+
+  function openPicker() {
+    setPicker(true);
+    setPage(undefined);
+    void run(async () => {
+      const current = await openDraft();
+      if (current) await browse(current, current.location);
+    });
+  }
+
+  function closePicker() {
+    setPicker(false);
+    setError('');
+    requestAnimationFrame(() => choose.current?.focus());
+  }
+
+  function applyResult(result: SaveResult) {
+    liveDraft.current = undefined;
+    intent.current = undefined;
+    setUncertain(false);
+    if (result.accessChange === 'pending') setPending(result);
+    else onConnected(result.connection);
+  }
+
+  async function reconcile(mutationId: string) {
+    const receipt = await api<Receipt>(`/connection-folder-mutations/${encodeURIComponent(mutationId)}`);
+    if (active.current && receipt.status === 'committed') applyResult(receipt.result);
+    return receipt.status;
+  }
+
+  async function send(body: object) {
+    const endpoint = connection ? `/connections/${encodeURIComponent(connection.id)}/reconnect` : '/connections';
+    try {
+      const result = await api<SaveResult>(endpoint, { body });
+      if (active.current) applyResult(result);
+    } catch (failure) {
+      if (failure instanceof ApiError && failure.status < 500) {
+        intent.current = undefined;
+        setUncertain(false);
+        if (failure.code === 'invalid_handle' || failure.code === 'reselection_required') setSelection(undefined);
+        throw failure;
+      }
+      if (!active.current) return;
+      setUncertain(true);
+      await reconcile(draft!.mutationId);
+    }
+  }
+
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!draft || (!selection && !draft.saved) || !name.trim() || pending || uncertain) return;
+    void run(async () => {
+      if (connection && (selection || (draft.saved?.allowWrite && !allowWrite))) {
+        const accepted = await confirm({
+          title: `Change access for ${connection.name}?`,
+          message: selection ? 'Existing sharing does not extend to the replacement folder.' : 'Recipients with write access will lose it.',
+          confirm: 'Save changes',
+        });
+        if (!accepted || !active.current) return;
+      }
+      const body = {
+        service: service.id, method: methodId, config: {}, name: name.trim(),
+        folderSettings: {
+          draftId: draft.draftId, ...(selection ? { selection: selection.handle } : { keepCurrent: true }),
+          allowWrite, mutationId: draft.mutationId, expectedRevision: draft.revision,
+        },
+      };
+      intent.current = body;
+      await send(body);
+    });
+  }
+
+  if (picker) return <section className="space-y-3" onKeyDown={event => {
+    if (event.key !== 'Escape') return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!inFlight.current) closePicker();
+  }}>
+    <h3 ref={heading} tabIndex={-1} className="font-semibold [overflow-wrap:anywhere]">{page?.path ?? 'Choose folder'}</h3>
+    {busy && <p role="status">Loading folders…</p>}
+    {error && <div role="alert"><Alert>{error}</Alert></div>}
+    {!page && error && <Button disabled={busy} onClick={openPicker}>Try again</Button>}
+    {page && <>
+      {!page.selection && <p>Choose an eligible folder within this location.</p>}
+      {page.parent && <Button disabled={busy} onClick={() => void run(() => browse(draft!, page.parent!))}>Up</Button>}
+      {!page.children.length && !busy && <p>No folders here.</p>}
+      <ul className="space-y-2">
+        {page.children.map(child => <li key={child.location}>
+          <Button className="h-auto min-h-9 max-w-full whitespace-normal text-left [overflow-wrap:anywhere]" disabled={busy}
+            onClick={() => void run(() => browse(draft!, child.location))}>{child.name}</Button>
+          {!child.selectable && <span className="ml-2 text-sm">Browse only</span>}
+        </li>)}
+      </ul>
+      {page.nextCursor && location && <Button disabled={busy} onClick={() => void run(() => browse(draft!, location, page.nextCursor))}>Load more</Button>}
+    </>}
+    <div className="flex flex-wrap justify-end gap-2">
+      <Button disabled={busy} onClick={closePicker}>Cancel</Button>
+      <Button variant="primary" disabled={busy || !page?.selection} onClick={() => {
+        if (!page?.selection) return;
+        setSelection({ handle: page.selection, path: page.path });
+        if (connection && selection?.handle !== page.selection) setAllowWrite(false);
+        closePicker();
+      }}>Use this folder</Button>
+    </div>
+  </section>;
+
+  const locked = busy || uncertain || !!pending;
+  const path = selection?.path ?? draft?.saved?.path;
+  return <form onSubmit={submit} className="space-y-4">
+    <section aria-label="Host folder" aria-describedby={error ? errorId : undefined} className="space-y-2">
+      <h3 className="text-sm font-medium">Host folder</h3>
+      <p className="text-sm [overflow-wrap:anywhere]">{path ?? 'No folder selected'}</p>
+      {draft?.saved?.unavailable && !selection && <p>Folder unavailable</p>}
+      <Button ref={choose} disabled={locked} onClick={openPicker}>Choose folder…</Button>
+    </section>
+    <label className="flex items-center gap-2"><Checkbox checked={allowWrite} disabled={locked} onChange={setAllowWrite} /> Allow write</label>
+    <FormField label="Recipient-visible name" htmlFor={nameId}>
+      <Input id={nameId} value={name} required disabled={locked} onChange={event => setName(event.target.value)} />
+    </FormField>
+    {error && <div id={errorId} role="alert"><Alert>{error}</Alert></div>}
+    {uncertain && <p role="status">The save could not be confirmed.</p>}
+    {pending && <p role="status">Access change pending</p>}
+    {(uncertain || pending) && draft && <Button disabled={busy} onClick={() => void run(async () => {
+      const state = await reconcile(draft.mutationId);
+      if (state === 'unknown' && uncertain && intent.current) await send(intent.current);
+    })}>{uncertain ? 'Check and retry save' : 'Check access status'}</Button>}
+    <div className="flex flex-wrap justify-between gap-2">
+      <Button variant="ghost" disabled={busy} onClick={onBack}>{connection ? 'Cancel' : 'Back'}</Button>
+      <Button variant="primary" type="submit" disabled={locked || !path || !name.trim()}>
+        {busy && !uncertain && !pending ? 'Working…' : connection ? 'Save changes' : 'Connect'}
+      </Button>
+    </div>
+  </form>;
+}

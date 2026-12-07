@@ -1,3 +1,4 @@
+import { FolderSettingsForm } from '../components/FolderSettingsForm';
 import { PeerConnectionName } from '../components/PeerConnectionName';
 import QRCode from 'qrcode';
 import { ListToolbar, SortHeader, useList, useViewState } from '../components/ListControls';
@@ -96,7 +97,7 @@ export function Connections() {
   };
 
   const reconnectButton = (c: Connection, service?: Service, className?: string) => {
-    if (c.status !== 'error' || c.readOnly || !service) return null;
+    if (c.status !== 'error' || c.readOnly || !service || service.methods.some(m => m.id === c.methodId && m.folderSettings)) return null;
     return <Button size="sm" className={className} icon={<RefreshCw className="size-3.5" />} onClick={() => setConnect({ service, connection: c })}>Reconnect</Button>;
   };
 
@@ -107,7 +108,8 @@ export function Connections() {
     { label: 'Share with peers', icon: <Server />, onSelect: () => setSharing(c) },
     { label: 'Browser profile', icon: <Laptop />, onSelect: () => setProfileConnection(c), hidden: c.readOnly || !c.browserProfile },
     { label: c.peer ? 'Rename locally' : 'Rename', icon: <Pencil />, onSelect: () => setRename(c), hidden: c.readOnly && !c.peer },
-    { label: c.credential?.kind === 'static' ? 'Rotate shared credential' : 'Reconnect', icon: <RefreshCw />, onSelect: () => c.credential?.kind === 'static' ? navigate(`/credentials?credential=${c.credential.id}`) : setConnect({ service, connection: c }), hidden: !service || c.readOnly },
+    { label: 'Folder settings', icon: <Pencil />, onSelect: () => setConnect({ service, connection: c }), hidden: !service || !!c.peer || c.canManageFolderSettings !== true },
+    { label: c.credential?.kind === 'static' ? 'Rotate shared credential' : 'Reconnect', icon: <RefreshCw />, onSelect: () => c.credential?.kind === 'static' ? navigate(`/credentials?credential=${c.credential.id}`) : setConnect({ service, connection: c }), hidden: !service || c.readOnly || service.methods.some(m => m.id === c.methodId && m.folderSettings) },
     { label: 'Reconnect on owning Switchboard', icon: <RefreshCw />, onSelect: () => setPeerSignIn(c), hidden: !c.peer },
     { label: 'Manage credentials', icon: <KeyRound />, onSelect: () => navigate(`/credentials?connection=${c.id}`), hidden: c.readOnly || !c.reusable },
     { label: 'Make independent', icon: <KeyRound />, onSelect: async () => { if (c.credential?.kind === 'oauth') setConnect({ service, connection: c, independent: true }); else { try { await api(`/connections/${c.id}/credential/independent`, { body: {} }); connections.reload(); } catch (e: any) { toast(e.message, 'error'); } } }, hidden: !c.credential || c.readOnly },
@@ -510,7 +512,7 @@ export function ConnectDialog({
         ) : (
           <span className="flex items-center gap-2.5 [overflow-wrap:anywhere]">
             {service && <ServiceIcon icon={service.icon} name={service.name} size="sm" />}
-            {reconnecting ? `Reconnect ${reconnecting.account?.label ?? reconnecting.name}` : `Connect ${service?.name}`}
+            {reconnecting && method?.folderSettings ? 'Folder settings' : reconnecting ? `Reconnect ${reconnecting.account?.label ?? reconnecting.name}` : `Connect ${service?.name}`}
           </span>
         )
       }
@@ -531,7 +533,7 @@ export function ConnectDialog({
       )}
 
       {step.kind === 'form' && service && (
-        <form onSubmit={submit} className="space-y-5">
+        <div className="space-y-5">
           {service.methods.length > 1 && (
             <div role="radiogroup" aria-label="Sign-in method" className="grid gap-2" onKeyDown={e => {
               const direction = ['ArrowDown', 'ArrowRight'].includes(e.key) ? 1 : ['ArrowUp', 'ArrowLeft'].includes(e.key) ? -1 : 0;
@@ -583,6 +585,17 @@ export function ConnectDialog({
               ))}
             </div>
           )}
+          {method?.folderSettings ? (
+            service.peer || reconnecting?.peer ? <div className="space-y-3">
+              <p>Open Connections on {(service.peer ?? reconnecting?.peer)?.name} to manage this folder.</p>
+              {connectionsAddress((service.peer ?? reconnecting?.peer)?.consoleUrl) && <a className="underline" href={connectionsAddress((service.peer ?? reconnecting?.peer)?.consoleUrl)}>Open owning Switchboard</a>}
+              <Button variant="ghost" onClick={initial.service ? close : () => setStep({ kind: 'pick' })}>Back</Button>
+            </div> : method.unavailable || method.folderSettings.disabledReason || (reconnecting && !reconnecting.canManageFolderSettings) ? <div className="space-y-3">
+              <Alert tone="amber">{method.folderSettings.disabledReason ?? method.unavailable ?? 'Folder settings are unavailable for this connection.'}</Alert>
+              <Button variant="ghost" onClick={initial.service ? close : () => setStep({ kind: 'pick' })}>Back</Button>
+            </div> : <FolderSettingsForm key={method.id} service={service} methodId={method.id}
+              connection={reconnecting} onBack={initial.service ? close : () => setStep({ kind: 'pick' })} onConnected={onConnected} />
+          ) : <form onSubmit={submit} className="space-y-5">
           {service.methods.length === 1 && method?.unavailable && <Alert tone="amber">{method.unavailable}</Alert>}
           {showBrowser && <section className="space-y-2 text-[13px] [overflow-wrap:anywhere]">
             <h3 className="font-medium">{usesDeviceCode ? 'Approve sign-in in a browser' : 'Sign in with this browser'}</h3>
@@ -632,7 +645,8 @@ export function ConnectDialog({
               {busy ? 'Starting sign-in…' : retry || 'Continue'}
             </Button>
           </div>
-        </form>
+          </form>}
+        </div>
       )}
 
       {step.kind === 'paste' && <PasteStep step={step} onConnected={c => { if (cancelledFlow.current !== step.flowId) onConnected(c); }} onRestart={restart} />}
