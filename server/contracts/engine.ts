@@ -1,4 +1,5 @@
-import { normalizePeerContract } from "./peer-view.ts";
+import { isDeepStrictEqual } from "node:util";
+import { negotiatePeer, selectOperation, type BindingPin } from "./negotiation.ts";
 import { ContractValidators } from "./validation.ts";
 import { db } from "../db.ts";
 import { getConnectionRow, loadConnection } from "../connections.ts";
@@ -14,6 +15,7 @@ import type { ContractCollectors } from "./runtime.ts";
 import { ContractStore } from "./store.ts";
 import { filesystemEnvelope, filesystemValue, filesystemRejection, rejectionError, filesystemErrors } from "./filesystem-schema.ts";
 import { bindLegacyOperation, hasEventRead, legacyOperation } from "./registry.ts";
+import type { ContractSelector } from "./registry.ts";
 import type { Category } from "./model.ts";
 const validators = new ContractValidators();
 function validate(
@@ -35,6 +37,9 @@ export interface OperationView {
   inputSchema: Record<string, unknown>;
   outputSchema: Record<string, unknown>;
   inputConstraints: Record<string, unknown>;
+  contract?: ContractSelector;
+  legacyOnly?: true;
+  bindingRevision?: string;
 }
 export interface ContractView {
   version: 1;
@@ -48,26 +53,34 @@ export async function describeContract(
   signal: AbortSignal,
   caller?: Caller,
   operation?: string,
+  selector?: unknown,
+  expectedRoute?: unknown,
 ): Promise<ContractView> {
   const row = getConnectionRow(access.user.id, ref);
+  return (await prepareBinding(access, row, signal, caller, operation, selector, expectedRoute)).view;
+}
+
+async function prepareBinding(
+  access: WebSocketAccess, row: any, signal: AbortSignal, caller?: Caller,
+  operation?: string, selector?: unknown, expectedRoute?: unknown,
+) {
   access.check(row.id);
+  if (operation !== undefined && typeof operation !== "string")
+    throw badRequest("Operation required");
+  const selected = operation ? selectOperation(operation, selector) : undefined;
+  if (selector !== undefined && !selected) throw badRequest("Operation required");
   if (row.peer_id) {
-    const view = await requestPeer<ContractView>(
-      row.peer_id,
-      access.user.id,
-      "contracts",
-      {
-        connection: row.remote_connection_id,
-        action: "describe",
-        operation,
-        caller,
-      },
-      120000,
-      signal,
-    );
-    access.check(row.id);
-    return normalizePeerContract(view);
+    const peer = await negotiatePeer(access, row, signal, caller, operation, selector === undefined ? undefined : selected?.contract.selector);
+    const route = [...peer.route, instanceId()];
+    if (expectedRoute !== undefined && !isDeepStrictEqual(route, expectedRoute))
+      throw new HttpError(501, "contract_peer_upgrade_required");
+    return { view: peer.view, check: peer.check, route, remote: peer };
   }
+  const route = [instanceId()];
+  if (expectedRoute !== undefined && !isDeepStrictEqual(route, expectedRoute))
+    throw new HttpError(501, "contract_peer_upgrade_required");
+  const localRevision = (current: any) => sha256(JSON.stringify([current.id, current.service_id, current.method_id, current.account_id, current.credential_id, current.binding_revision]));
+  const bindingRevision = localRevision(row);
   const { conn, service } = loadConnection(access.user.id, row.id),
     definition = service.contracts;
   if (!definition) throw new HttpError(501, "contract_not_supported");
@@ -91,9 +104,11 @@ export async function describeContract(
       names
         .filter((n) => !operation || n === operation)
         .map(async (name) => {
-          const { handler: op, operation } = bindLegacyOperation(definition, name)!;
+          const { handler: op, operation, contract } = bindLegacyOperation(definition, name)!;
           return {
             name,
+            contract: contract.selector,
+            bindingRevision,
             category: operation.category,
             readOnly: operation.effect === "read",
             inputSchema: operation.inputSchema,
@@ -112,8 +127,15 @@ export async function describeContract(
     ),
   };
   if (view.filesystem) filesystemEnvelope(view, true);
-  access.check(row.id);
-  return view;
+  const check = () => {
+    access.check(row.id);
+    if (signal.aborted) throw new HttpError(499, "request_cancelled");
+    if (localRevision(getConnectionRow(access.user.id, row.id)) !== bindingRevision ||
+        loadConnection(access.user.id, row.id).service.contracts !== definition)
+      throw new HttpError(409, "contract_mismatch");
+  };
+  check();
+  return { view, check, route, local: { conn, definition } };
 }
 function receipt(value: any) {
   if (!value || !["accepted", "rejected", "uncertain"].includes(value.status))
@@ -134,29 +156,44 @@ function filesystemScope(access: WebSocketAccess, connection: string, forwardedS
   return sha256(JSON.stringify(["filesystem.v1", instanceId(), connection, access.user.id, access.peerId ?? access.principal,
     access.peerId ? forwardedScope : undefined]));
 }
+function bindingPin(view: OperationView, contract: ContractSelector, route: string[]): BindingPin {
+  return { contract, legacyOnly: view.legacyOnly === true, route, ...(view.bindingRevision ? { bindingRevision: view.bindingRevision } : {}) };
+}
+function assertBinding(expected: unknown, pin: BindingPin) {
+  if (expected !== undefined && !isDeepStrictEqual(expected, pin))
+    throw new HttpError(409, "contract_mismatch");
+}
 /** Check every hop even when a gateway already has the final receipt. No effects or receipts here. */
-export async function authorizeFilesystem(access: WebSocketAccess, ref: string, operation: string, args: any, signal: AbortSignal, forwardedScope?: string) {
+export async function authorizeFilesystem(access: WebSocketAccess, ref: string, operation: string, args: any, signal: AbortSignal, forwardedScope?: string, selector?: unknown, expected?: BindingPin) {
   const row = getConnectionRow(access.user.id, ref);
   access.check(row.id);
   if (signal.aborted) throw new HttpError(499, "request_cancelled");
-  const descriptor = legacyOperation(operation)?.operation;
+  const binding = typeof operation === "string" ? selectOperation(operation, selector) : undefined;
+  const descriptor = binding?.operation;
   if (descriptor?.policy !== "filesystem-v1") throw new HttpError(400, "invalid_contract_arguments");
   validate(descriptor.inputSchema, args);
   const callerScope = filesystemScope(access, row.id, forwardedScope);
-  if (row.peer_id) {
-    await requestPeer(row.peer_id, access.user.id, "contracts", {
+  const prepared = await prepareBinding(access, row, signal, undefined, operation, selector, expected?.route);
+  const view = prepared.view.operations[0];
+  const pin = bindingPin(view, binding!.contract.selector, prepared.route);
+  assertBinding(expected, pin);
+  prepared.check();
+  if (prepared.remote) {
+    const sent = prepared.remote.upgraded ? { ...pin, route: prepared.remote.route } : undefined;
+    const response = await requestPeer<{ authorized: true; binding?: BindingPin }>(row.peer_id, access.user.id, "contracts", {
       connection: row.remote_connection_id, action: "authorize", operation, arguments: args, callerScope,
+      contract: selector, binding: sent,
     }, 120000, signal);
+    if (response?.authorized !== true || (sent && !isDeepStrictEqual(response.binding, sent)))
+      throw new HttpError(502, "invalid_contract_response");
   } else {
-    const { conn, service } = loadConnection(access.user.id, row.id);
-    if (!(await service.contracts?.available(conn))?.includes(operation)) throw new HttpError(403, "operation_not_available");
-    const op = bindLegacyOperation(service.contracts!, operation)?.handler;
+    const { conn, definition } = prepared.local;
+    const op = bindLegacyOperation(definition, operation)?.handler;
     if (!op?.authorize) throw new HttpError(502, "invalid_contract_response");
-    validate(op.inputSchema, args);
-    if (op.inputConstraints) validate(await op.inputConstraints(conn), args);
+    validate(view.inputConstraints, args);
     await op.authorize(args, { connection: conn, signal, callerScope });
   }
-  access.check(row.id);
+  prepared.check();
 }
 export async function callContract(
   access: WebSocketAccess,
@@ -166,10 +203,11 @@ export async function callContract(
   caller: Caller | undefined,
   auth: Pick<ContractCollectors, "state" | "pauseAuthentication">,
   forwardedScope?: string,
+  expected?: BindingPin,
 ): Promise<{ status: 200 | 202; result: any }> {
   const row = getConnectionRow(access.user.id, ref);
   access.check(row.id);
-  const binding = typeof input?.operation === "string" && legacyOperation(input.operation);
+  const binding = typeof input?.operation === "string" && selectOperation(input.operation, input.contract);
   if (!binding) throw badRequest("Operation required");
   const descriptor = binding.operation;
   const readOnly = descriptor.effect === "read";
@@ -177,16 +215,12 @@ export async function callContract(
   const durable = descriptor.effect === "durable";
   if (Buffer.byteLength(JSON.stringify(input)) > 1024 * 1024)
     throw new HttpError(413, "body_too_large");
-  const description = await describeContract(
-      access,
-      row.id,
-      signal,
-      caller,
-      input.operation,
-    ),
-    op = description.operations.find((o) => o.name === input.operation);
+  const prepared = await prepareBinding(access, row, signal, caller, input.operation, input.contract, expected?.route);
+  const op = prepared.view.operations.find((o) => o.name === input.operation);
   if (!op || op.readOnly !== readOnly || op.category !== descriptor.category)
     throw new HttpError(502, "invalid_contract_response");
+  const pin = bindingPin(op, binding.contract.selector, prepared.route);
+  assertBinding(expected, pin);
   const args = input.arguments ?? {};
   validate(descriptor.inputSchema, args);
   validate(op.inputConstraints, args);
@@ -194,9 +228,9 @@ export async function callContract(
   const scope = filesystem ? filesystemScope(access, row.id, forwardedScope) : "";
   const key = filesystem && durable && typeof input.idempotencyKey === "string"
     ? sha256(JSON.stringify([scope, input.idempotencyKey])) : input.idempotencyKey;
-  const checkAccess = () => authorizeFilesystem(access, row.id, input.operation, args, signal, forwardedScope);
+  const checkAccess = () => authorizeFilesystem(access, row.id, input.operation, args, signal, forwardedScope, input.contract, pin);
   if (filesystem) await checkAccess();
-  access.check(row.id);
+  prepared.check();
   const store = new ContractStore(db);
   if (!readOnly) {
     if (auth.state(row.id).status === "auth_required")
@@ -208,13 +242,41 @@ export async function callContract(
     const prior = durable ? store.intent(row.id, key, {
       operation: input.operation,
       arguments: args,
-    }) : null;
-    if (prior) {
+    }, pin.bindingRevision ? sha256(JSON.stringify([
+      pin.contract, pin.route, pin.bindingRevision, row.peer_id, row.remote_connection_id, descriptor.policy,
+    ])) : undefined) : null;
+    if (prior?.kind === "existing") {
+      prepared.check();
+      // Legacy describe and authorize do not attest current mutation authentication.
+      if (pin.legacyOnly || !prior.proven)
+        return { status: 202, result: { status: "uncertain" } };
+      const outcome = prior.outcome;
+      if (!outcome || typeof outcome !== "object" || Array.isArray(outcome))
+        return { status: 202, result: { status: "uncertain" } };
+      const previous = outcome as Record<string, unknown>;
       if (filesystem) {
         await checkAccess();
-        if (prior.httpStatus) throw rejectionError(prior);
+        if (previous.httpStatus) {
+          const rejection = filesystemRejection({ ...previous, definitive: true });
+          if (previous.status === "rejected" && rejection?.httpStatus === previous.httpStatus)
+            throw rejectionError(rejection!);
+          return { status: 202, result: { status: "uncertain" } };
+        }
       }
-      return { status: filesystem && prior.status === "uncertain" ? 202 : 200, result: prior };
+      prepared.check();
+      if (previous.status === "uncertain") return { status: filesystem || input.contract !== undefined ? 202 : 200, result: { status: "uncertain" } };
+      try {
+        const result = receipt(previous);
+        validate(descriptor.outputSchema, result, true);
+        if (prepared.local) {
+          const handler = bindLegacyOperation(prepared.local.definition, input.operation)!.handler;
+          validate(handler.outputSchema, result, true);
+        }
+        if (filesystem) filesystemValue(input.operation, result, true, args);
+        return { status: 200, result };
+      } catch {
+        return { status: 202, result: { status: "uncertain" } };
+      }
     }
   }
   let completed = false;
@@ -222,7 +284,8 @@ export async function callContract(
     let result: any,
       status: 200 | 202 = 200;
     let providerOutputSchema: Record<string, unknown> | undefined;
-    if (row.peer_id) {
+    if (prepared.remote) {
+      const sent = prepared.remote.upgraded ? { ...pin, route: prepared.remote.route } : undefined;
       const forwarded = {
         ...input,
         idempotencyKey: !durable
@@ -244,25 +307,22 @@ export async function callContract(
           connection: row.remote_connection_id,
           action: "call",
           input: forwarded,
+          binding: sent,
           caller,
           ...(filesystem ? { callerScope: scope } : {}),
         },
         120000,
         signal,
       );
-      if (!response || ![200, 202].includes(response.status))
+      if (!response || ![200, 202].includes(response.status) || (sent && !isDeepStrictEqual(response.binding, sent)))
         throw new HttpError(502, "invalid_contract_response");
       result = response.result;
       status = response.status;
     } else {
-      const { conn, service } = loadConnection(access.user.id, row.id),
-        definition = service.contracts;
-      const live = definition && bindLegacyOperation(definition, input.operation);
-      if (!definition || !live || !(await definition.available(conn)).includes(input.operation))
-        throw new HttpError(403, "operation_not_available");
-      const handler = live.handler;
+      const { conn, definition } = prepared.local;
+      const handler = bindLegacyOperation(definition, input.operation)!.handler;
       providerOutputSchema = handler.outputSchema;
-      access.check(row.id);
+      prepared.check();
       result = await handler.invoke(args, {
         connection: conn,
         signal,
@@ -283,6 +343,7 @@ export async function callContract(
     validate(descriptor.outputSchema, result, true);
     if (providerOutputSchema) validate(providerOutputSchema, result, true);
     if (filesystem) filesystemValue(input.operation, result, true, args);
+    prepared.check();
     if (durable) store.receipt(row.id, key, result);
     return { status, result };
   } catch (error: any) {
@@ -322,6 +383,9 @@ export function contractFailure(error: any) {
     authentication_required: 409,
     rate_limited: 429,
     contract_peer_upgrade_required: 501,
+    contract_missing: 409,
+    contract_mismatch: 409,
+    invalid_contract_selector: 400,
     contract_not_supported: 501,
     collector_not_supported: 501,
     peer_offline: 503,

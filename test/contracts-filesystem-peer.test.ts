@@ -9,6 +9,7 @@ import type { AddressInfo } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { WebSocket } from "ws";
 import { filesystemConformance } from "./conformance/filesystem.ts";
+import { contractDescriptor } from "../server/contracts/registry.ts";
 import { digest } from "./support/filesystem-provider.ts";
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "filesystem-peers-")), children: ChildProcess[] = [];
 after(async () => {
@@ -165,6 +166,35 @@ test("filesystem conformance, authorization and receipts traverse two real peers
   const driver = { describe: () => gateway.request("GET", base, undefined, token), call: (operation: string, args: Record<string, unknown>, idempotencyKey?: string) => gateway.request("POST", base + "/call", { operation, arguments: args, ...(idempotencyKey ? { idempotencyKey } : {}) }, token) };
   await filesystemConformance(driver, "peer");
   assert.deepEqual((await driver.describe()).data.changes, { native: false, reconciliation: false });
+  const contract = contractDescriptor("filesystem")!.selector;
+  const exact = (node: any, id: string, operation: string, args: unknown, key?: string, selector = contract) =>
+    node.request("POST", `/api/connections/${id}/contracts/v1/call`, { operation, arguments: args, idempotencyKey: key, contract: selector });
+  for (const [node, id] of [[origin, originId], [middle, mid.id], [gateway, local.id]]) {
+    const view = await node.request("GET", `/api/connections/${id}/contracts/v1`);
+    assert.deepEqual(view.data.operations.find((op: any) => op.name === "filesystem.roots.list").contract, contract);
+    assert.equal((await exact(node, id, "filesystem.roots.list", {})).status, 200);
+  }
+  const routeCounts = [origin, middle, gateway].map(receipts);
+  const target = { rootId: "rw", path: ["qualified-replay"], data: "" };
+  const mismatch = await exact(gateway, local.id, "filesystem.files.create", target, "qualified-replay", { ...contract, digest: "0".repeat(64) });
+  assert.equal(mismatch.data.error.code, "contract_mismatch");
+  assert.deepEqual(mismatch.data.error.requiredContract, contract);
+  assert.deepEqual([origin, middle, gateway].map(receipts), routeCounts);
+  const unqualified = await gateway.request("POST", base + "/call", {
+    operation: "filesystem.files.create", arguments: target, idempotencyKey: "qualified-replay",
+  });
+  assert.equal(unqualified.status, 200);
+  assert.deepEqual(await exact(gateway, local.id, "filesystem.files.create", target, "qualified-replay"), unqualified);
+  const conflict = await exact(gateway, local.id, "filesystem.files.create", { ...target, path: ["other"] }, "qualified-replay");
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.data.error.code, "idempotency_conflict");
+  assert.deepEqual([origin, middle, gateway].map(receipts), routeCounts.map(count => count + 1));
+  // Emulate an unannotated pre-loader row without changing its stored key or outcome.
+  sql(gateway, db => db.prepare("DELETE FROM contract_receipt_bindings WHERE rowid = (SELECT max(rowid) FROM contract_receipt_bindings)").run());
+  assert.deepEqual(await exact(gateway, local.id, "filesystem.files.create", target, "qualified-replay"),
+    { status: 202, data: { status: "uncertain" } });
+  assert.deepEqual([origin, middle, gateway].map(receipts), routeCounts.map(count => count + 1));
+
   const subscriptions = "/api/contracts/v1/subscriptions";
   const sub = await gateway.request("POST", subscriptions, { connections: [local.id] }, token);
   assert.equal(sub.status, 201);
@@ -231,9 +261,207 @@ test("a contracts.v1 peer without filesystem negotiation gets a stable upgrade e
     socket.send(JSON.stringify({ protocol: 3, type: "request", requestId: "old-filesystem", userId: "fixture", operation: "contracts", route: ["legacy-fixture"], deadline: Date.now() + 10000, payload: { connection: "not-shared", action: "call", input: { operation: "filesystem.uploads.chunk", arguments: {} } } }));
     await until(() => messages.some(m => m.requestId === "old-filesystem"));
     const r = messages.find(m => m.requestId === "old-filesystem"); assert.equal(r.status, 501); assert.equal(r.error, "contract_peer_upgrade_required");
+    for (const action of ["describe", "authorize", "call"]) {
+      const requestId = "ambiguous-" + action;
+      socket.send(JSON.stringify({ protocol: 3, type: "request", requestId, userId: "fixture", operation: "contracts",
+        route: ["legacy-fixture"], deadline: Date.now() + 10000, payload: { connection: "not-shared",
+          action, operation: "filesystem.roots.list", input: { operation: "email.mailboxes.list" } } }));
+      await until(() => messages.some(m => m.requestId === requestId));
+      assert.equal(messages.find(m => m.requestId === requestId).status, 400);
+      assert.equal(messages.find(m => m.requestId === requestId).error, "invalid_request");
+    }
     let local: any;
     await until(async () => { local = (await server.request("GET", "/api/connections")).data.find((c: any) => c.name === "legacy-storage"); return local; });
     const outbound = await server.request("POST", `/api/connections/${local.id}/contracts/v1/call`, { operation: "filesystem.roots.list", arguments: {} });
     assert.equal(outbound.status, 501); assert.equal(outbound.data.error.code, "contract_peer_upgrade_required");
+  } finally { socket.terminate(); }
+});
+
+test("legacy compatibility is limited to a proved singleton and survives an upgraded prefix", { timeout: 30000 }, async () => {
+  const edge = await launch("legacy-edge"), gateway = await launch("legacy-gateway");
+  const link = await pair(gateway, edge);
+  const incoming = await edge.request("POST", "/api/admin/peers", { name: "Legacy fixture", ownerUserId: edge.user.id });
+  assert.equal(incoming.status, 201);
+  const socket = new WebSocket(edge.url.replace("http:", "ws:") + "/api/peers/connect", {
+    headers: { authorization: "Bearer " + incoming.data.token, "x-switchboard-peer-protocol": "3" },
+  });
+  const frames: any[] = [];
+  const definition = contractDescriptor("filesystem")!;
+  const operations = definition.operations.map(op => ({
+    name: op.name, category: op.category, readOnly: op.effect === "read",
+    inputSchema: op.inputSchema, outputSchema: op.outputSchema, inputConstraints: op.inputSchema,
+  }));
+  let providerDispatches = 0;
+  let originAuthPaused = false;
+  let providerIntents = 0;
+  let mutationForwards = 0;
+  let advertised: Record<string, unknown> = {};
+  let changeRouteDuringDescribe = false;
+  socket.on("message", raw => {
+    const frame = JSON.parse(String(raw));
+    frames.push(frame);
+    if (frame.type !== "request") return;
+    const { action, operation, input, connection } = frame.payload;
+    let result: unknown;
+    if (action === "describe") {
+      if (changeRouteDuringDescribe) {
+        changeRouteDuringDescribe = false;
+        sendCatalog("2", [entry("singleton", ["changed-origin", remote]), ...entries.slice(1)]);
+      }
+      result = {
+        version: 1, filesystem: { version: 1, revision: 1 }, changes: { native: false, reconciliation: false },
+        operations: operations.filter(op => !operation || op.name === operation).map(op => ({ ...op, ...advertised })),
+      };
+    } else if (action === "authorize") {
+      result = { authorized: true };
+    } else if (action === "call") {
+      if (connection !== "singleton") mutationForwards++;
+      providerDispatches++;
+      if (input?.idempotencyKey) providerIntents++;
+      if (input?.idempotencyKey && originAuthPaused) {
+        socket.send(JSON.stringify({ protocol: 3, type: "error", requestId: frame.requestId, status: 409, code: "authentication_required" }));
+        return;
+      }
+      result = { status: 200, result: input?.idempotencyKey
+        ? { status: "accepted", resourceId: "legacy-receipt" }
+        : { items: [], coverage: { complete: true } } };
+    }
+    socket.send(JSON.stringify({ protocol: 3, type: "result", requestId: frame.requestId, result }));
+  });
+  const remote = "legacy-origin";
+  const entry = (id: string, route: string[]) => ({
+    id, name: id, serviceId: "fixture", serviceName: "Fixture", kind: "http", hasContracts: true,
+    hasOpenapi: false, status: "ok", route,
+  });
+  const entries = [
+    entry("singleton", [remote]), entry("relay-capable", ["capable-origin", remote]),
+    entry("relay-incapable", ["incapable-origin", remote]),
+  ];
+  const sendCatalog = (version: string, connections = entries, extraFeatures: string[] = []) =>
+    socket.send(JSON.stringify({ protocol: 3, type: "catalog", version, catalog: {
+      instanceId: remote, connections, features: ["contracts.v1", "contracts.filesystem.v1", ...extraFeatures],
+    } }));
+  const find = async (server: any, name: string) => {
+    let found: any;
+    await until(async () => { found = (await server.request("GET", "/api/connections")).data.find((row: any) => row.name === name); return found; });
+    return `/api/connections/${found.id}`;
+  };
+  try {
+    await until(() => frames.some(frame => frame.type === "welcome"));
+    sendCatalog("1");
+    await until(() => frames.some(frame => frame.type === "catalog.accepted"));
+    const connected = await edge.request("POST", "/api/connections", { service: "filesystem-test", method: "fixture", name: "local-origin" });
+    assert.equal(connected.status, 200);
+    const localOrigin = connected.data.connection.id;
+    assert.equal((await edge.request("PUT", `/api/connections/${localOrigin}/shares`, { peerIds: [incoming.data.peer.id] })).status, 200);
+    const fromLegacy = async (requestId: string, payload: any) => {
+      socket.send(JSON.stringify({
+        protocol: 3, type: "request", requestId, userId: "fixture", operation: "contracts",
+        deadline: Date.now() + 10000, route: [remote], payload: { connection: localOrigin, ...payload },
+      }));
+      await until(() => frames.some(frame => frame.requestId === requestId));
+      return frames.find(frame => frame.requestId === requestId);
+    };
+    const legacyDescribe = await fromLegacy("legacy-describe", { action: "describe", operation: "filesystem.roots.list" });
+    assert.equal(legacyDescribe.result.operations[0].contract, undefined);
+    const legacyCall = await fromLegacy("legacy-call", {
+      action: "call", callerScope: "0".repeat(64), input: { operation: "filesystem.roots.list", arguments: {} },
+    });
+    assert.equal(legacyCall.result.status, 200);
+
+    const singleton = await find(edge, "singleton");
+    const relays = await Promise.all(["relay-capable", "relay-incapable"].map(name => find(edge, name)));
+    for (const ref of [singleton, ...relays])
+      assert.equal((await edge.request("PUT", ref + "/shares", { peerIds: [link.outgoing] })).status, 200);
+    const gatewaySingleton = await find(gateway, "singleton");
+    for (const [server, ref] of [[edge, singleton], [gateway, gatewaySingleton]] as const) {
+      const view = await server.request("GET", ref + "/contracts/v1");
+      assert.ok(view.data.operations.length);
+      assert.ok(view.data.operations.every((op: any) => op.legacyOnly === true && op.contract === undefined));
+      const call = (contract?: unknown) => server.request("POST", ref + "/contracts/v1/call", {
+        operation: "filesystem.roots.list", arguments: {}, contract,
+      });
+      assert.equal((await call()).status, 200);
+      assert.equal((await call(definition.selector)).data.error.code, "contract_peer_upgrade_required");
+    }
+    const dispatches = providerDispatches;
+    for (const name of ["relay-capable", "relay-incapable"]) {
+      const ref = await find(gateway, name);
+      for (const contract of [undefined, definition.selector]) {
+        const response = await gateway.request("POST", ref + "/contracts/v1/call", {
+          operation: "filesystem.uploads.commit", arguments: { rootId: "rw", transferId: "fixture" },
+          idempotencyKey: "must-not-reserve", contract,
+        });
+        assert.equal(response.status, 501);
+        assert.equal(response.data.error.code, "contract_peer_upgrade_required");
+      }
+    }
+    const discovery = await gateway.request("GET", "/api/contracts/v1/connections?category=filesystem");
+    assert.deepEqual(discovery.data.connections.map((item: any) => item.name), ["singleton"]);
+    assert.equal(mutationForwards, 0);
+    assert.equal(providerDispatches, dispatches);
+    assert.equal(providerIntents, 0);
+    assert.deepEqual([edge, gateway].map(receipts), [0, 0]);
+    assert.ok(frames.some(frame => frame.payload?.action === "describe" && frame.payload.operation === "filesystem.roots.list"));
+    const mutation = {
+      operation: "filesystem.uploads.commit", arguments: { rootId: "rw", transferId: "fixture" },
+      idempotencyKey: "must-not-reserve",
+    };
+    changeRouteDuringDescribe = true;
+    const stale = await edge.request("POST", singleton + "/contracts/v1/call", mutation);
+    assert.ok([499, 501].includes(stale.status), JSON.stringify(stale));
+    await until(() => frames.some(frame => frame.type === "catalog.accepted" && frame.version === "2"));
+    assert.equal((await edge.request("POST", singleton + "/contracts/v1/call", mutation)).data.error.code, "contract_peer_upgrade_required");
+
+    sendCatalog("3", entries, ["contracts.bindings.v1"]);
+    await until(() => frames.some(frame => frame.type === "catalog.accepted" && frame.version === "3"));
+    advertised = { bindingRevision: "1".repeat(64) };
+    const exact = { ...mutation, contract: definition.selector };
+    assert.deepEqual((await edge.request("GET", singleton + "/contracts/v1")).data.operations, []);
+    assert.equal((await edge.request("POST", singleton + "/contracts/v1/call", exact)).data.error.code, "contract_missing");
+    advertised.contract = { ...definition.selector, digest: "0".repeat(64) };
+    assert.deepEqual((await edge.request("GET", singleton + "/contracts/v1")).data.operations, []);
+    assert.equal((await edge.request("POST", singleton + "/contracts/v1/call", exact)).data.error.code, "contract_mismatch");
+    assert.equal(providerDispatches, dispatches);
+    assert.deepEqual([edge, gateway].map(receipts), [0, 0]);
+
+    const replay = (key: string) => gateway.request("POST", gatewaySingleton + "/contracts/v1/call", {
+      operation: "filesystem.uploads.commit", arguments: { rootId: "rw", transferId: "fixture" }, idempotencyKey: key,
+    });
+    advertised = {};
+    sendCatalog("4", [{ ...entries[0], contractAuthRevision: "current-binding" } as typeof entries[number], ...entries.slice(1)]);
+    await until(() => frames.some(frame => frame.type === "catalog.accepted" && frame.version === "4"));
+    const knownBinding = await replay("legacy-known");
+    assert.deepEqual(knownBinding, { status: 200, data: { status: "accepted", resourceId: "legacy-receipt" } });
+    originAuthPaused = true;
+    const beforeReplay = [providerDispatches, providerIntents];
+    assert.deepEqual(await replay("legacy-known"), { status: 202, data: { status: "uncertain" } });
+    assert.deepEqual([providerDispatches, providerIntents], beforeReplay);
+    originAuthPaused = false;
+    sendCatalog("5");
+    await until(() => frames.some(frame => frame.type === "catalog.accepted" && frame.version === "5"));
+    assert.deepEqual(await replay("legacy-known"), { status: 202, data: { status: "uncertain" } });
+    assert.deepEqual([providerDispatches, providerIntents], beforeReplay);
+    assert.deepEqual(await replay("legacy-missing"), knownBinding);
+    assert.deepEqual(await replay("legacy-missing"), { status: 202, data: { status: "uncertain" } });
+    for (const host of [edge, gateway]) {
+      assert.equal(receipts(host), 2);
+      assert.equal(sql(host, db => (db.prepare("SELECT count(*) AS n FROM contract_receipt_bindings").get() as any).n), 1);
+      assert.equal(sql(host, db => (db.prepare("SELECT count(*) AS n FROM contract_receipts WHERE json_extract(result,'$.resourceId')='legacy-receipt'").get() as any).n), 2);
+    }
+
+    const replacement = new WebSocket(edge.url.replace("http:", "ws:") + "/api/peers/connect", {
+      headers: { authorization: "Bearer " + incoming.data.token, "x-switchboard-peer-protocol": "3" },
+    });
+    try {
+      const replacementFrames: any[] = [];
+      replacement.on("message", raw => replacementFrames.push(JSON.parse(String(raw))));
+      await until(() => replacementFrames.some(frame => frame.type === "welcome"));
+      const previousSession = await edge.request("POST", singleton + "/contracts/v1/call", mutation);
+      assert.equal(previousSession.status, 501);
+      assert.equal(previousSession.data.error.code, "contract_peer_upgrade_required");
+      assert.equal(replacementFrames.some(frame => frame.type === "request"), false);
+      assert.deepEqual([edge, gateway].map(receipts), [2, 2]);
+    } finally { replacement.terminate(); }
   } finally { socket.terminate(); }
 });
