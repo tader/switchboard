@@ -157,7 +157,7 @@ function filesystemScope(access: WebSocketAccess, connection: string, forwardedS
     access.peerId ? forwardedScope : undefined]));
 }
 function bindingPin(view: OperationView, contract: ContractSelector, route: string[]): BindingPin {
-  return { contract, legacyOnly: view.legacyOnly === true, route, bindingRevision: view.bindingRevision! };
+  return { contract, legacyOnly: view.legacyOnly === true, route, ...(view.bindingRevision ? { bindingRevision: view.bindingRevision } : {}) };
 }
 function assertBinding(expected: unknown, pin: BindingPin) {
   if (expected !== undefined && !isDeepStrictEqual(expected, pin))
@@ -242,23 +242,31 @@ export async function callContract(
     const prior = durable ? store.intent(row.id, key, {
       operation: input.operation,
       arguments: args,
-    }, sha256(JSON.stringify([
+    }, pin.bindingRevision ? sha256(JSON.stringify([
       pin.contract, pin.route, pin.bindingRevision, row.peer_id, row.remote_connection_id, descriptor.policy,
-    ]))) : null;
-    if (prior) {
+    ])) : undefined) : null;
+    if (prior?.kind === "existing") {
+      prepared.check();
+      // Legacy describe and authorize do not attest current mutation authentication.
+      if (pin.legacyOnly || !prior.proven)
+        return { status: 202, result: { status: "uncertain" } };
+      const outcome = prior.outcome;
+      if (!outcome || typeof outcome !== "object" || Array.isArray(outcome))
+        return { status: 202, result: { status: "uncertain" } };
+      const previous = outcome as Record<string, unknown>;
       if (filesystem) {
         await checkAccess();
-        if (prior.httpStatus) {
-          const rejection = filesystemRejection({ ...prior, definitive: true });
-          if (prior.status === "rejected" && rejection?.httpStatus === prior.httpStatus)
+        if (previous.httpStatus) {
+          const rejection = filesystemRejection({ ...previous, definitive: true });
+          if (previous.status === "rejected" && rejection?.httpStatus === previous.httpStatus)
             throw rejectionError(rejection!);
           return { status: 202, result: { status: "uncertain" } };
         }
       }
       prepared.check();
-      if (prior.status === "uncertain") return { status: filesystem || input.contract !== undefined || prior.unproven ? 202 : 200, result: { status: "uncertain" } };
+      if (previous.status === "uncertain") return { status: filesystem || input.contract !== undefined ? 202 : 200, result: { status: "uncertain" } };
       try {
-        const result = receipt(prior);
+        const result = receipt(previous);
         validate(descriptor.outputSchema, result, true);
         if (prepared.local) {
           const handler = bindLegacyOperation(prepared.local.definition, input.operation)!.handler;

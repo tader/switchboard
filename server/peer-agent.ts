@@ -1,7 +1,7 @@
 import { checkResponseTransport, streamingPolicy } from './public-transport.ts';
 import { contractAuthRevision } from './contracts/auth-revision.ts';
 import { config } from './config.ts';
-import { HTTP_TRANSPORT_FEATURE, CONTRACT_PEER_FEATURE, CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE } from './peer-protocol.ts';
+import { HTTP_TRANSPORT_FEATURE, CONTRACT_PEER_FEATURE, CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE, contractPeerOperation } from './peer-protocol.ts';
 import { provideCredentials } from './credential-providers.ts';
 import { one } from './db.ts';
 import { executeWebSocket } from './websocket.ts';
@@ -55,6 +55,7 @@ function peerCaller(peerId: string, peerUserId: string, raw: any): Caller {
 export async function handleSharedRequest(peerId: string, peerUserId: string, operation: string, payload: any, signal?: AbortSignal, features: readonly string[] = []) {
   if (!PEER_OPERATIONS.has(operation)) throw new HttpError(403, 'Peers may only execute explicitly shared connections');
   if (!payload || typeof payload.connection !== 'string') throw new HttpError(400, 'A shared connection id is required');
+  const contractOperation = operation === "contracts" ? contractPeerOperation(payload, features) : undefined;
   const row = sharedConnection(peerId, payload.connection);
   const user = getUser(row.user_id)!;
   const caller = peerCaller(peerId, peerUserId, payload.caller);
@@ -64,7 +65,7 @@ export async function handleSharedRequest(peerId: string, peerUserId: string, op
   }
   if (operation === 'contracts') {
     const { handleContractPeer } = await import('./contracts/peer.ts');
-    return handleContractPeer(peerWebsocketAccess(user, peerId, peerUserId, caller.tokenId!), row.id, payload, signal ?? new AbortController().signal, caller, features);
+    return handleContractPeer(peerWebsocketAccess(user, peerId, peerUserId, caller.tokenId!), row.id, payload, signal ?? new AbortController().signal, caller, features, contractOperation);
   }
   if (operation === 'websocket') return executeWebSocket(peerWebsocketAccess(user, peerId, peerUserId, caller.tokenId!), row.id, payload.input, signal, caller);
   if (operation === 'mcp') return executeMcp(user, row.id, payload.input, signal, caller);

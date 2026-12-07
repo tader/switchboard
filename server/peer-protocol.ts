@@ -29,8 +29,19 @@ export function forwardingRoute(timeoutMs: number): PeerRoute {
 }
 
 export const FILESYSTEM_PEER_FEATURE = 'contracts.filesystem.v1';
-export function filesystemPeerRequest(payload: any): boolean {
-  return typeof (payload?.input?.operation ?? payload?.operation) === 'string' && (payload?.input?.operation ?? payload?.operation).startsWith('filesystem.');
+export function contractPeerOperation(payload: any, features: readonly string[]): string | undefined {
+  const action = payload?.action;
+  const call = action === 'call';
+  const describe = action === 'describe';
+  const authorize = action === 'authorize';
+  const operation = call ? payload.input?.operation : payload?.operation;
+  if ((call && payload.operation !== undefined) || (!call && payload?.input !== undefined) ||
+      (!(call || describe || authorize) && operation !== undefined) ||
+      ((call || authorize || operation !== undefined) && (typeof operation !== 'string' || !operation)))
+    throw new HttpError(400, 'invalid_request');
+  if (operation?.startsWith('filesystem.') && !features.includes(FILESYSTEM_PEER_FEATURE))
+    throw new HttpError(501, 'contract_peer_upgrade_required');
+  return operation;
 }
 export const CONTRACT_PEER_FEATURE = 'contracts.v1';
 export const CONTRACT_BINDINGS_FEATURE = 'contracts.bindings.v1';

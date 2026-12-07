@@ -264,18 +264,16 @@ export class ContractStore {
       const old = this.db.prepare(
         "SELECT hash,result FROM contract_receipts WHERE connection=? AND key=?",
       ).get(connection, key) as { hash: string; result: string } | undefined;
-      let result = null;
+      let result: { kind: "reserved" } | { kind: "existing"; outcome: unknown; proven: boolean } = { kind: "reserved" };
       if (old) {
         if (old.hash !== hash) throw Error("idempotency_conflict");
         const scope = binding && this.db.prepare(
           "SELECT binding FROM contract_receipt_bindings WHERE connection=? AND key=?",
         ).get(connection, key);
         if (scope && scope.binding !== binding) throw Error("idempotency_conflict");
-        if (binding && !scope) result = { status: "uncertain", unproven: true };
-        else {
-          try { result = JSON.parse(old.result) ?? { status: "uncertain" }; }
-          catch { result = { status: "uncertain" }; }
-        }
+        let outcome: unknown;
+        try { outcome = JSON.parse(old.result); } catch { outcome = undefined; }
+        result = { kind: "existing", outcome, proven: Boolean(scope) };
       } else {
         this.db.prepare("INSERT INTO contract_receipts VALUES(?,?,?,?)")
           .run(connection, key, hash, JSON.stringify({ status: "uncertain" }));

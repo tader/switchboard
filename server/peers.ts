@@ -1,5 +1,5 @@
 import { config } from './config.ts';
-import { HTTP_TRANSPORT_FEATURE, CONTRACT_PEER_FEATURE, CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE, filesystemPeerRequest, peerFeatures } from './peer-protocol.ts';
+import { HTTP_TRANSPORT_FEATURE, CONTRACT_PEER_FEATURE, CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE, contractPeerOperation, peerFeatures } from './peer-protocol.ts';
 import { peerDisconnected } from './peer-events.ts';
 import { configuredPeerLinks, onPeersChanged, peersChanged, peerStatuses, peerToken, sharedConnection, validPeerName, validPeerUrl, type PeerStatus } from './peer-settings.ts';
 import type { Server } from 'node:http';
@@ -331,7 +331,6 @@ function registerSession(socket: WebSocket, peerId: string, remote?: string, fea
     const controller = new AbortController(); session.inFlight.set(message.requestId, { controller, connection: message.payload?.connection });
     try {
       if (message.operation === 'contracts' && (!config.sharedContracts || !session.contractCatalog || !session.features.includes(CONTRACT_PEER_FEATURE))) throw new HttpError(501, 'contract_peer_upgrade_required');
-      if (message.operation === 'contracts' && filesystemPeerRequest(message.payload) && !session.features.includes(FILESYSTEM_PEER_FEATURE)) throw new HttpError(501, 'contract_peer_upgrade_required');
       const route = acceptRoute(message.route, message.deadline);
       if (route.path.at(-1) !== session.remoteInstance) throw new HttpError(403, 'Request route does not match authenticated peer');
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(Math.max(1, route.deadline - now()))]);
@@ -428,7 +427,7 @@ export async function requestPeer<T>(peerId: string, userId: string, operation: 
     throw error;
   }
   if (operation === 'contracts' && (!config.sharedContracts || !session.features.includes(CONTRACT_PEER_FEATURE))) throw new HttpError(501, 'contract_peer_upgrade_required');
-  if (operation === 'contracts' && filesystemPeerRequest(payload) && !session.features.includes(FILESYSTEM_PEER_FEATURE)) throw new HttpError(501, 'contract_peer_upgrade_required');
+  if (operation === 'contracts') contractPeerOperation(payload, session.features);
   if (operation === 'call' && (payload as any)?.transport?.sse === false && !session.features.includes(HTTP_TRANSPORT_FEATURE)) throw Object.assign(new HttpError(501, 'Update the peer to use Instant Link; use Stable Link or local access'), { code: 'peer_transport_upgrade_required' });
   if (session.pending.size >= 100) throw new HttpError(429, 'Too many pending peer requests');
   const requestId = randomId('pr');

@@ -261,6 +261,15 @@ test("a contracts.v1 peer without filesystem negotiation gets a stable upgrade e
     socket.send(JSON.stringify({ protocol: 3, type: "request", requestId: "old-filesystem", userId: "fixture", operation: "contracts", route: ["legacy-fixture"], deadline: Date.now() + 10000, payload: { connection: "not-shared", action: "call", input: { operation: "filesystem.uploads.chunk", arguments: {} } } }));
     await until(() => messages.some(m => m.requestId === "old-filesystem"));
     const r = messages.find(m => m.requestId === "old-filesystem"); assert.equal(r.status, 501); assert.equal(r.error, "contract_peer_upgrade_required");
+    for (const action of ["describe", "authorize", "call"]) {
+      const requestId = "ambiguous-" + action;
+      socket.send(JSON.stringify({ protocol: 3, type: "request", requestId, userId: "fixture", operation: "contracts",
+        route: ["legacy-fixture"], deadline: Date.now() + 10000, payload: { connection: "not-shared",
+          action, operation: "filesystem.roots.list", input: { operation: "email.mailboxes.list" } } }));
+      await until(() => messages.some(m => m.requestId === requestId));
+      assert.equal(messages.find(m => m.requestId === requestId).status, 400);
+      assert.equal(messages.find(m => m.requestId === requestId).error, "invalid_request");
+    }
     let local: any;
     await until(async () => { local = (await server.request("GET", "/api/connections")).data.find((c: any) => c.name === "legacy-storage"); return local; });
     const outbound = await server.request("POST", `/api/connections/${local.id}/contracts/v1/call`, { operation: "filesystem.roots.list", arguments: {} });
@@ -283,6 +292,7 @@ test("legacy compatibility is limited to a proved singleton and survives an upgr
     inputSchema: op.inputSchema, outputSchema: op.outputSchema, inputConstraints: op.inputSchema,
   }));
   let providerDispatches = 0;
+  let originAuthPaused = false;
   let providerIntents = 0;
   let mutationForwards = 0;
   let advertised: Record<string, unknown> = {};
@@ -308,7 +318,13 @@ test("legacy compatibility is limited to a proved singleton and survives an upgr
       if (connection !== "singleton") mutationForwards++;
       providerDispatches++;
       if (input?.idempotencyKey) providerIntents++;
-      result = { status: 200, result: { items: [], coverage: { complete: true } } };
+      if (input?.idempotencyKey && originAuthPaused) {
+        socket.send(JSON.stringify({ protocol: 3, type: "error", requestId: frame.requestId, status: 409, code: "authentication_required" }));
+        return;
+      }
+      result = { status: 200, result: input?.idempotencyKey
+        ? { status: "accepted", resourceId: "legacy-receipt" }
+        : { items: [], coverage: { complete: true } } };
     }
     socket.send(JSON.stringify({ protocol: 3, type: "result", requestId: frame.requestId, result }));
   });
@@ -409,6 +425,31 @@ test("legacy compatibility is limited to a proved singleton and survives an upgr
     assert.equal(providerDispatches, dispatches);
     assert.deepEqual([edge, gateway].map(receipts), [0, 0]);
 
+    const replay = (key: string) => gateway.request("POST", gatewaySingleton + "/contracts/v1/call", {
+      operation: "filesystem.uploads.commit", arguments: { rootId: "rw", transferId: "fixture" }, idempotencyKey: key,
+    });
+    advertised = {};
+    sendCatalog("4", [{ ...entries[0], contractAuthRevision: "current-binding" } as typeof entries[number], ...entries.slice(1)]);
+    await until(() => frames.some(frame => frame.type === "catalog.accepted" && frame.version === "4"));
+    const knownBinding = await replay("legacy-known");
+    assert.deepEqual(knownBinding, { status: 200, data: { status: "accepted", resourceId: "legacy-receipt" } });
+    originAuthPaused = true;
+    const beforeReplay = [providerDispatches, providerIntents];
+    assert.deepEqual(await replay("legacy-known"), { status: 202, data: { status: "uncertain" } });
+    assert.deepEqual([providerDispatches, providerIntents], beforeReplay);
+    originAuthPaused = false;
+    sendCatalog("5");
+    await until(() => frames.some(frame => frame.type === "catalog.accepted" && frame.version === "5"));
+    assert.deepEqual(await replay("legacy-known"), { status: 202, data: { status: "uncertain" } });
+    assert.deepEqual([providerDispatches, providerIntents], beforeReplay);
+    assert.deepEqual(await replay("legacy-missing"), knownBinding);
+    assert.deepEqual(await replay("legacy-missing"), { status: 202, data: { status: "uncertain" } });
+    for (const host of [edge, gateway]) {
+      assert.equal(receipts(host), 2);
+      assert.equal(sql(host, db => (db.prepare("SELECT count(*) AS n FROM contract_receipt_bindings").get() as any).n), 1);
+      assert.equal(sql(host, db => (db.prepare("SELECT count(*) AS n FROM contract_receipts WHERE json_extract(result,'$.resourceId')='legacy-receipt'").get() as any).n), 2);
+    }
+
     const replacement = new WebSocket(edge.url.replace("http:", "ws:") + "/api/peers/connect", {
       headers: { authorization: "Bearer " + incoming.data.token, "x-switchboard-peer-protocol": "3" },
     });
@@ -420,7 +461,7 @@ test("legacy compatibility is limited to a proved singleton and survives an upgr
       assert.equal(previousSession.status, 501);
       assert.equal(previousSession.data.error.code, "contract_peer_upgrade_required");
       assert.equal(replacementFrames.some(frame => frame.type === "request"), false);
-      assert.deepEqual([edge, gateway].map(receipts), [0, 0]);
+      assert.deepEqual([edge, gateway].map(receipts), [2, 2]);
     } finally { replacement.terminate(); }
   } finally { socket.terminate(); }
 });

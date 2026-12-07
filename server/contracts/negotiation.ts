@@ -14,7 +14,7 @@ export interface BindingPin {
   contract: ContractSelector;
   legacyOnly: boolean;
   route: string[];
-  bindingRevision: string;
+  bindingRevision?: string;
 }
 
 export function selectOperation(operation: string, selector: unknown) {
@@ -46,9 +46,10 @@ function operationProof(op: OperationView, upgraded: boolean): boolean {
       !isDeepStrictEqual(op.outputSchema, binding.operation.outputSchema) ||
       !op.inputConstraints || typeof op.inputConstraints !== "object" || Array.isArray(op.inputConstraints))
     return false;
-  return !upgraded || (typeof op.bindingRevision === "string" && /^[a-f0-9]{64}$/.test(op.bindingRevision) && (op.legacyOnly === true
-    ? op.contract === undefined
-    : op.legacyOnly === undefined && isDeepStrictEqual(op.contract, binding.contract.selector)));
+  const hasRevision = typeof op.bindingRevision === "string" && /^[a-f0-9]{64}$/.test(op.bindingRevision);
+  return !upgraded || (op.legacyOnly === true
+    ? op.contract === undefined && (op.bindingRevision === undefined || hasRevision)
+    : op.legacyOnly === undefined && hasRevision && isDeepStrictEqual(op.contract, binding.contract.selector));
 }
 
 export async function negotiatePeer(
@@ -114,11 +115,11 @@ export async function negotiatePeer(
   const operations = upgraded ? eligible : (await Promise.all(eligible.map(async op => {
     const proof = proofs.has(op.name) ? proofs.get(op.name) : await legacyProof(op.name);
     if (!proof) return;
-    const { contract: _, ...legacy } = proof;
+    const { contract: _, bindingRevision: _revision, ...legacy } = proof;
     return {
       ...legacy,
       legacyOnly: true as const,
-      bindingRevision: sha256(JSON.stringify([row.peer_id, row.remote_connection_id, route, peer.entry.contractAuthRevision])),
+      ...(peer.entry.contractAuthRevision ? { bindingRevision: sha256(JSON.stringify([row.peer_id, row.remote_connection_id, route, peer.entry.contractAuthRevision])) } : {}),
     };
   }))).filter(op => op !== undefined);
   check();

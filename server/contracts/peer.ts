@@ -37,6 +37,7 @@ export async function handleContractPeer(
   signal: AbortSignal,
   caller: Caller,
   features: readonly string[],
+  operationName: string | undefined,
 ) {
   if (!config.sharedContracts)
     throw new HttpError(501, "contract_peer_upgrade_required");
@@ -51,7 +52,7 @@ export async function handleContractPeer(
       throw new HttpError(409, "contract_missing");
     switch (payload.action) {
       case "authorize":
-        await authorizeFilesystem(access, connection, payload.operation, payload.arguments, signal, payload.callerScope, payload.contract, payload.binding);
+        await authorizeFilesystem(access, connection, operationName!, payload.arguments, signal, payload.callerScope, payload.contract, payload.binding);
         return { authorized: true, binding: payload.binding };
       case "describe": {
         const view = await describeContract(
@@ -59,11 +60,11 @@ export async function handleContractPeer(
           connection,
           signal,
           caller,
-          payload.operation,
+          operationName,
           payload.contract,
           payload.bindingRoute,
         );
-        const operation = typeof payload.operation === "string" && legacyOperation(payload.operation)?.operation;
+        const operation = typeof operationName === "string" && legacyOperation(operationName)?.operation;
         if (operation && operation.effect !== "read" && collectors().state(connection).status === "auth_required")
           throw new HttpError(409, "authentication_required");
         if (upgraded) return view;
@@ -80,7 +81,7 @@ export async function handleContractPeer(
           const r = await callContract(
             access,
             connection,
-            payload.input,
+            { ...payload.input, operation: operationName },
             signal,
             caller,
             collectors(),
