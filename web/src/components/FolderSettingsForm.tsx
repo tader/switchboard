@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
-import { ApiError, api, type Connection, type Service } from '../api';
+import { ApiError, api, folderMutationReceipt, type Connection, type FolderAccessChange, type Service } from '../api';
 import { Alert, Button, Checkbox, FormField, Input, useConfirm } from './ui';
 
 interface Draft {
@@ -18,10 +18,7 @@ interface Page {
   nextCursor?: string;
 }
 
-type AccessChange = 'pending' | 'confirmed';
-type SaveResult = { status: 'connected'; connection: Connection; revision: string; accessChange?: AccessChange };
-type Receipt = { state: 'unknown' | 'uncommitted' }
-  | { state: 'committed'; connectionId: string; revision: string; accessChange?: AccessChange };
+type SaveResult = { status: 'connected'; connection: Connection; revision: string; accessChange?: FolderAccessChange['status'] };
 
 const draftEndpoint = '/connection-folder-drafts';
 const draftPath = (draft: Draft) => `${draftEndpoint}/${encodeURIComponent(draft.draftId)}`;
@@ -30,12 +27,13 @@ const errorCode = (error: unknown) => error instanceof ApiError ? error.code ?? 
 const expired = (error: unknown) => ['folder_draft_expired', 'folder_draft_exhausted'].includes(errorCode(error) ?? '');
 const invalidSelection = (error: unknown) => ['folder_selection_unavailable', 'Invalid folder selection'].includes(errorCode(error) ?? '');
 
-export function FolderSettingsForm({ service, methodId, connection, onBack, onConnected }: {
+export function FolderSettingsForm({ service, methodId, connection, onBack, onConnected, onAccessChange }: {
   service: Service;
   methodId: string;
   connection?: Connection;
   onBack(): void;
   onConnected(connection: Connection): void;
+  onAccessChange?(connection: Connection, change: FolderAccessChange): void;
 }) {
   const confirm = useConfirm();
   const [draft, setDraft] = useState<Draft>();
@@ -47,7 +45,7 @@ export function FolderSettingsForm({ service, methodId, connection, onBack, onCo
   const [name, setName] = useState(connection?.name ?? 'Folder');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const [pending, setPending] = useState<SaveResult>();
+  const [pending, setPending] = useState(false);
   const [outcome, setOutcome] = useState<'unknown' | 'uncommitted'>();
   const intent = useRef<object | undefined>(undefined);
   const active = useRef(false);
@@ -55,6 +53,7 @@ export function FolderSettingsForm({ service, methodId, connection, onBack, onCo
   const liveDraft = useRef<Draft | undefined>(undefined);
   const choose = useRef<HTMLButtonElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
+  const pendingHeading = useRef<HTMLHeadingElement>(null);
   const nameId = useId();
   const errorId = useId();
 
@@ -70,6 +69,10 @@ export function FolderSettingsForm({ service, methodId, connection, onBack, onCo
   useEffect(() => {
     if (picker) heading.current?.focus();
   }, [picker, location]);
+
+  useEffect(() => {
+    if (pending) pendingHeading.current?.focus();
+  }, [pending]);
 
   async function run(action: () => Promise<void>) {
     if (inFlight.current) return;
@@ -154,16 +157,17 @@ export function FolderSettingsForm({ service, methodId, connection, onBack, onCo
     requestAnimationFrame(() => choose.current?.focus());
   }
 
-  function applyResult(result: SaveResult) {
+  function applyResult(result: SaveResult, mutationId: string) {
     liveDraft.current = undefined;
     intent.current = undefined;
     setOutcome(undefined);
-    if (result.accessChange === 'pending') setPending(result);
-    else onConnected(result.connection);
+    if (result.accessChange) onAccessChange?.(result.connection, { mutationId, status: result.accessChange });
+    if (result.accessChange === 'pending') setPending(true);
+    else if (!pending || result.accessChange === 'confirmed') onConnected(result.connection);
   }
 
   async function reconcile(mutationId: string) {
-    const receipt = await api<Receipt>(`/connection-folder-mutations/${encodeURIComponent(mutationId)}`);
+    const receipt = await folderMutationReceipt(mutationId);
     if (!active.current) return;
     if (receipt.state !== 'committed') {
       if (!pending) setOutcome(receipt.state);
@@ -172,7 +176,7 @@ export function FolderSettingsForm({ service, methodId, connection, onBack, onCo
     const result = await api<Connection>(`/connections/${encodeURIComponent(receipt.connectionId)}`);
     if (active.current) applyResult({
       status: 'connected', connection: result, revision: receipt.revision, accessChange: receipt.accessChange,
-    });
+    }, mutationId);
   }
 
   async function renewMutation(current: Draft) {
@@ -189,7 +193,7 @@ export function FolderSettingsForm({ service, methodId, connection, onBack, onCo
     const endpoint = connection ? `/connections/${encodeURIComponent(connection.id)}/reconnect` : '/connections';
     try {
       const result = await api<SaveResult>(endpoint, { body });
-      if (active.current) applyResult(result);
+      if (active.current) applyResult(result, current.mutationId);
     } catch (failure) {
       if (!active.current) return;
       if (failure instanceof ApiError && failure.status < 500 && errorCode(failure) !== 'folder_draft_busy') {
@@ -284,7 +288,7 @@ export function FolderSettingsForm({ service, methodId, connection, onBack, onCo
     {error && <div id={errorId} role="alert"><Alert>{error}</Alert></div>}
     {outcome === 'unknown' && <p role="status">The save could not be confirmed.</p>}
     {outcome === 'uncommitted' && <p role="status">The settings were not saved.</p>}
-    {pending && <p role="status">Access change pending</p>}
+    {pending && <h3 ref={pendingHeading} tabIndex={-1} className="font-medium">Access change pending</h3>}
     {(outcome === 'unknown' || pending) && draft && <Button disabled={busy}
       onClick={() => void run(() => reconcile(draft.mutationId))}>{pending ? 'Check access status' : 'Check save status'}</Button>}
     {outcome === 'uncommitted' && draft && <div className="flex flex-wrap gap-2">
@@ -295,7 +299,7 @@ export function FolderSettingsForm({ service, methodId, connection, onBack, onCo
       <Button disabled={busy} onClick={() => void run(() => renewMutation(draft))}>Edit settings</Button>
     </div>}
     <div className="flex flex-wrap justify-between gap-2">
-      <Button variant="ghost" disabled={busy} onClick={onBack}>{connection ? 'Cancel' : 'Back'}</Button>
+      <Button variant="ghost" disabled={busy} onClick={onBack}>{pending ? 'Close' : connection ? 'Cancel' : 'Back'}</Button>
       <Button variant="primary" type="submit" disabled={locked || (!selection && !draft?.saved) || !name.trim()}>
         {busy && !outcome && !pending ? 'Working…' : connection ? 'Save changes' : 'Connect'}
       </Button>

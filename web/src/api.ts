@@ -35,6 +35,18 @@ export async function api<T = any>(path: string, opts: { method?: string; body?:
   return data as T;
 }
 
+export interface FolderAccessChange {
+  mutationId: string;
+  status: 'pending' | 'confirmed';
+}
+
+export type FolderMutationReceipt = { state: 'unknown' | 'uncommitted' }
+  | { state: 'committed'; connectionId: string; revision: string; accessChange?: FolderAccessChange['status'] };
+
+export function folderMutationReceipt(mutationId: string) {
+  return api<FolderMutationReceipt>(`/connection-folder-mutations/${encodeURIComponent(mutationId)}`);
+}
+
 export interface User {
   id: string;
   username: string;

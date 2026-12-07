@@ -63,6 +63,18 @@ window.fetch = async (input, init) => {
   if (path === '/api/services') return json([service, ordinary]);
   if (path === '/api/browser-profiles') return json([]);
   if (path === '/api/connections' && request.method === 'GET') return json([...connections.values()]);
+  if (request.method === 'DELETE' && path.startsWith('/api/connections/')) {
+    const id = path.split('/').at(-1)!;
+    const row = connections.get(id);
+    if (!row) return json({ error: 'Connection not found' }, 404);
+    connections.delete(id);
+    settings.delete(id);
+    if (!pendRevocation) return json({ ok: true });
+    pendRevocation = false;
+    const mutationId = `mutation-${++sequence}`;
+    receipts.set(mutationId, { status: 'connected', connection: row, revision: 'r1', accessChange: 'pending' });
+    return json({ status: 'pending', mutationId });
+  }
   if (request.method === 'GET' && path.startsWith('/api/connections/')) {
     const row = connections.get(path.split('/').at(-1)!);
     return row ? json(row) : json({ error: 'Connection not found' }, 404);
