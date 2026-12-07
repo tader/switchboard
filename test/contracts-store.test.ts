@@ -105,15 +105,14 @@ test("expired events require resync even after restart", () => {
 test("uncertain intent survives recreation and canonical retry cannot resend", () => {
   const { db, store: s } = fixture();
   try {
-    assert.equal(s.intent("c", "key", { b: 2, a: 1 }), null);
+    assert.deepEqual(s.intent("c", "key", { b: 2, a: 1 }), { kind: "reserved" });
     assert.deepEqual(new ContractStore(db).intent("c", "key", { a: 1, b: 2 }), {
-      status: "uncertain",
+      kind: "existing", outcome: { status: "uncertain" }, proven: false,
     });
     assert.throws(() => s.intent("c", "key", { a: 2 }), /idempotency_conflict/);
     s.receipt("c", "key", { status: "accepted", resourceId: "m" });
     assert.deepEqual(s.intent("c", "key", { a: 1, b: 2 }), {
-      status: "accepted",
-      resourceId: "m",
+      kind: "existing", outcome: { status: "accepted", resourceId: "m" }, proven: false,
     });
   } finally {
     db.close();

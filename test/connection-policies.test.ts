@@ -288,7 +288,7 @@ test('additive migration starts legacy rows disabled; repeated startup preserves
   // Rehearse the schema before connection policies on this isolated synthetic database.
   const version = one('PRAGMA user_version').user_version;
   run('INSERT INTO plugins(id,settings_enc) VALUES(?,?)', 'fixture-plugin', encrypt({ legacyWrites: true }));
-  database.db.exec(`DROP TABLE active_contract_generation; DROP TABLE contract_generations; DROP TABLE connection_policy_notices; DROP TRIGGER connection_binding_revision; DROP TABLE connection_policies; ALTER TABLE connections DROP COLUMN binding_revision; ALTER TABLE connections DROP COLUMN policy_identity_enc; PRAGMA user_version = ${version - 3}`);
+  database.db.exec(`DROP TABLE contract_receipt_bindings; DROP TABLE active_contract_generation; DROP TABLE contract_generations; DROP TABLE connection_policy_notices; DROP TRIGGER connection_binding_revision; DROP TABLE connection_policies; ALTER TABLE connections DROP COLUMN binding_revision; ALTER TABLE connections DROP COLUMN policy_identity_enc; PRAGMA user_version = ${version - 4}`);
   database.db.close(); initDb();
   const rows = all('SELECT * FROM connections');
   for (const item of rows) { assert.ok(item.binding_revision); assert.equal(enabled(item.id), false); }

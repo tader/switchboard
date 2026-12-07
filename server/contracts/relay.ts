@@ -5,10 +5,11 @@ import { getPeer, requestPeer } from "../peers.ts";
 import { peerRoute } from "../peer-protocol.ts";
 import { sha256 } from "../crypto.ts";
 import { HttpError } from "../http.ts";
+import type { WebSocketAccess } from "../websocket-access.ts";
 import type { Caller } from "../audit.ts";
 import type { PushSource } from "./push.ts";
 import { ContractStore } from "./store.ts";
-import type { ContractView } from "./engine.ts";
+import { negotiatePeer } from "./negotiation.ts";
 interface Lease {
   user: any;
   activeForMs: number;
@@ -66,6 +67,7 @@ export function peerContractSource(
         const owner = getPeer(row.peer_id).remoteInstanceId;
         if (typeof owner !== "string") throw new HttpError(503, "peer_offline");
         const rpc = (action: string, data: any = {}, abort = signal) => {
+          checkBinding();
           const current = lease();
           return requestPeer<any>(
             row.peer_id,
@@ -81,7 +83,9 @@ export function peerContractSource(
             abort,
           );
         };
-        const description = (await rpc("describe")) as ContractView;
+        const { view: description, check: checkBinding } = await negotiatePeer({
+          user: relayUser, check: () => { lease(); },
+        }, row, signal, caller(connection));
         const categories = peerEventCategories(description);
         if (
           !categories.length ||
@@ -138,6 +142,7 @@ export function peerContractSource(
                 id: state!.id,
                 cursor: state!.cursor,
               });
+              checkBinding();
               if (
                 !Array.isArray(page.events) ||
                 !Number.isSafeInteger(page.cursor) ||
@@ -209,7 +214,7 @@ export function peerContractSource(
 export async function refreshPeerContract(
   connection: string,
   row: any,
-  user: any,
+  access: Pick<WebSocketAccess, "user" | "check">,
   signal: AbortSignal,
 ) {
   const identity = {
@@ -219,7 +224,7 @@ export async function refreshPeerContract(
   const rpc = (action: string, input: any = {}, abort = signal) =>
     requestPeer<any>(
       row.peer_id,
-      user.id,
+      access.user.id,
       "contracts",
       {
         connection: row.remote_connection_id,
@@ -230,14 +235,16 @@ export async function refreshPeerContract(
       120000,
       abort,
     );
-  const descriptor = (await rpc("describe")) as ContractView;
+  const { view: descriptor, check } = await negotiatePeer(access, row, signal, identity);
   const categories = peerEventCategories(descriptor);
   if (descriptor.changes.reconciliation !== true || !categories.length)
     throw new HttpError(501, "collector_not_supported");
+  check();
   const sub = await rpc("open", { clientKey: "refresh:" + randomUUID() });
   try {
     await rpc("activity", { id: sub.id, activeForMs: 0, pollForMs: 30000 });
     const result = await rpc("refresh", { id: sub.id });
+    check();
     if (result.status === "completed") {
       const id = "peer-refresh:" + randomUUID();
       new ContractStore(db).append(
