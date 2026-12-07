@@ -1,0 +1,213 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
+import { workerProcessRetired } from '../server/plugins/worker-process.ts';
+
+const provider = process.env.SWITCHBOARD_DARWIN_FIXTURE_PROVIDER;
+const addon = process.env.SWITCHBOARD_DARWIN_FIXTURE_ADDON;
+
+test('an installed Darwin fixture recovers a lost native reply after exact core retirement', {
+  timeout: 45000,
+  skip: process.platform !== 'darwin' || !provider || !addon ? 'Requires the pinned provider source and a compiled Darwin addon' : false,
+}, async t => {
+  const base = await mkdtemp(path.join(await realpath(tmpdir()), 'switchboard-darwin-core-'));
+  const stopChildren: (() => Promise<unknown>)[] = [];
+  t.after(async () => {
+    await Promise.all(stopChildren.map(stop => stop()));
+    await rm(base, { recursive: true, force: true });
+  });
+  const data = path.join(base, 'data');
+  const root = path.join(base, 'managed');
+  const stage = path.join(base, 'staging');
+  const published = path.join(base, 'publication-marker');
+  const pluginId = 'darwin-recovery-fixture';
+  const installed = path.join(data, 'plugins', pluginId);
+  const moduleName = 'modules/fixture.node';
+  await mkdir(installed, { recursive: true });
+  await mkdir(stage, { mode: 0o700 });
+  await mkdir(root);
+  await cp(path.join(provider!, 'native'), path.join(installed, 'native'), { recursive: true });
+  await mkdir(path.join(installed, 'native', 'modules'), { recursive: true });
+  const binary = await readFile(addon!);
+  await writeFile(path.join(installed, 'native', moduleName), binary);
+  await writeFile(path.join(installed, 'native', 'manifest.json'), JSON.stringify({
+    protocolVersion: 1,
+    targets: [{ platform: 'darwin', arch: process.arch, runtime: 'darwin', napiVersion: 8,
+      module: moduleName, sha256: createHash('sha256').update(binary).digest('hex') }],
+  }));
+  await writeFile(path.join(installed, 'plugin.json'), JSON.stringify({
+    id: pluginId, name: 'Native recovery fixture', version: '1.0.0', retirementMustSucceed: true, nativeWorkerThreadsOnly: true,
+  }));
+  await writeFile(path.join(installed, 'filesystem-v1.json'), await readFile(new URL('../server/contracts/filesystem-v1.json', import.meta.url)));
+  await writeFile(path.join(installed, 'index.js'), `
+    import { appendFile } from 'node:fs/promises';
+    import { spawnNativeFolderWorker } from './native/client.ts';
+    import { nativeFolderSettings } from './native/folder-settings.ts';
+    import { publishInline } from './native/darwin/publication.ts';
+    import { folderPublicationRecovery } from './native/publication-recovery.ts';
+    import spec from './filesystem-v1.json' with { type: 'json' };
+    const options = ${JSON.stringify({ roots: [root], privatePaths: [stage], stagingPath: stage })};
+    export default async function setup() {
+      const worker = await spawnNativeFolderWorker(options);
+      const operation = 'filesystem.files.create';
+      const schema = spec.operations[operation];
+      return {
+        dispose: () => worker.close(),
+        reconcileFolderPublication: folderPublicationRecovery(options),
+        services: [{
+          id: ${JSON.stringify(pluginId)}, name: 'Native recovery fixture',
+          authMethods: [{ id: 'folder', name: 'Folder', folderSettings: nativeFolderSettings(worker),
+            folderDataPlane: true, connect() { throw Error('Use folder settings'); }, authorize() {} }],
+          contracts: {
+            version: 1, available: () => [operation],
+            operations: { [operation]: {
+              category: 'filesystem', readOnly: false,
+              inputSchema: { ...schema.input, definitions: spec.definitions },
+              outputSchema: { ...schema.output, definitions: spec.definitions },
+              authorize() {},
+              async invoke(args, context) {
+                await publishInline(worker, 'create', args, context);
+                await appendFile(${JSON.stringify(published)}, context.publicationId + '\\n');
+                return new Promise(() => {});
+              },
+            } },
+          },
+        }],
+      };
+    }
+  `);
+
+  const reserve = createServer().listen(0, '127.0.0.1');
+  await once(reserve, 'listening');
+  const address = reserve.address();
+  assert.ok(address && typeof address === 'object');
+  const { port } = address;
+  await new Promise<void>(resolve => reserve.close(() => resolve()));
+  const origin = `http://127.0.0.1:${port}`;
+  const env = {
+    ...process.env, SWITCHBOARD_DATA_DIR: data, SWITCHBOARD_PUBLIC_URL: origin,
+    SWITCHBOARD_PORT: String(port), SWITCHBOARD_HOST: '127.0.0.1', SWITCHBOARD_SHARED_CONTRACTS: '1',
+    SWITCHBOARD_WATCH_PLUGINS: 'false', SWITCHBOARD_UPDATE_CHECKS: 'false',
+    SWITCHBOARD_BUILTIN_PLUGINS_DIR: path.join(base, 'no-builtins'),
+  };
+  Object.assign(process.env, env);
+  const database = await import('../server/db.ts');
+  (await import('../server/crypto.ts')).initKey();
+  database.initDb();
+  const { createUser, createSession, setPassword } = await import('../server/users.ts');
+  const owner = createUser('fixture-owner', 'admin');
+  setPassword(owner.id, 'fixture-password');
+  const session = createSession(owner.id);
+  database.db.close();
+
+  async function start() {
+    const child = spawn(process.execPath, [fileURLToPath(new URL('../server/main.ts', import.meta.url))], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const exited = once(child, 'exit');
+    let log = '';
+    child.stdout.on('data', value => { log += value; });
+    child.stderr.on('data', value => { log += value; });
+    const stop = async (signal: NodeJS.Signals = 'SIGTERM') => {
+      if (child.exitCode === null && child.signalCode === null) child.kill(signal);
+      return exited;
+    };
+    stopChildren.push(() => stop('SIGKILL'));
+    for (let count = 0; count < 200; count++) {
+      if (child.exitCode !== null || child.signalCode !== null) assert.fail(log);
+      try {
+        if ((await fetch(origin + '/readyz', { signal: AbortSignal.timeout(250) })).ok) return { child, stop };
+      } catch { /* Wait for the process to listen. */ }
+      await delay(40);
+    }
+    assert.fail('Core startup timed out: ' + log);
+  }
+
+  async function call(url: string, method: string, body?: unknown) {
+    const response = await fetch(origin + '/api' + url, {
+      method, signal: AbortSignal.timeout(10000), headers: {
+        origin, 'sec-fetch-site': 'same-origin', 'content-type': 'application/json',
+        cookie: 'switchboard_session=' + session,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const json = await response.json() as any;
+    assert.ok(response.ok, `${method} ${url} returned ${response.status}: ${JSON.stringify(json)}`);
+    return json;
+  }
+
+  function query(sql: string, ...args: string[]) {
+    const db = new DatabaseSync(path.join(data, 'switchboard.db'));
+    try { return db.prepare(sql).get(...args); }
+    finally { db.close(); }
+  }
+
+  function setIdentity(generation: string, identity: string) {
+    const db = new DatabaseSync(path.join(data, 'switchboard.db'));
+    try { db.prepare('UPDATE plugin_retirement_fences SET worker_process = ? WHERE plugin_id = ? AND generation = ?')
+      .run(identity, pluginId, generation); }
+    finally { db.close(); }
+  }
+
+  const first = await start();
+  const drafts = '/connection-folder-drafts';
+  const draft = await call(drafts, 'POST', { serviceId: pluginId, methodId: 'folder' });
+  const browse = (location: string) => call(`${drafts}/${draft.draftId}/browse`, 'POST', { location });
+  const places = await browse(draft.location);
+  const selected = await browse(places.children[0].location);
+  const saved = await call('/connections', 'POST', { name: 'Project files', service: pluginId, method: 'folder',
+    folderSettings: { draftId: draft.draftId, mutationId: draft.mutationId, selection: selected.selection, allowWrite: true },
+  });
+  const id = saved.connection.id;
+  const rootId = query('SELECT root_id FROM folder_connection_settings WHERE connection_id = ?', id)?.root_id;
+  assert.equal(typeof rootId, 'string');
+  const request = call(`/connections/${id}/contracts/v1/call`, 'POST', {
+    operation: 'filesystem.files.create', arguments: { rootId, path: ['published.txt'], data: Buffer.from('published once').toString('base64') },
+    idempotencyKey: 'fixture-publication',
+  }).then(() => false, () => true);
+  let publicationId: string | undefined;
+  for (let count = 0; count < 150 && !publicationId; count++) {
+    publicationId = (await readFile(published, 'utf8').catch(() => '')).trim() || undefined;
+    if (!publicationId) await delay(40);
+  }
+  assert.match(publicationId ?? '', /^[a-f0-9]{64}$/);
+  const visible = path.join(root, 'published.txt');
+  const visibleBefore = await stat(visible, { bigint: true });
+  const pending = (await call(`/connections/${id}`, 'DELETE')).accessChange;
+  const confirm = () => call(`/connection-folder-access-changes/${pending.id}/confirm`, 'POST', { affectedRevision: pending.affectedRevision });
+  assert.equal((await confirm()).state, 'pending');
+
+  const fence = query('SELECT generation,worker_process FROM plugin_retirement_fences WHERE plugin_id = ?', pluginId);
+  const identity = fence?.worker_process as string;
+  const generation = fence?.generation as string;
+  assert.equal(JSON.parse(identity).pid, first.child.pid);
+  assert.equal(workerProcessRetired(identity), false);
+  assert.deepEqual(await first.stop('SIGKILL'), [null, 'SIGKILL']);
+  assert.equal(await request, true);
+  assert.equal(workerProcessRetired(identity), true);
+
+  const unverifiable = JSON.stringify({ ...JSON.parse(identity), boot: '00000000-0000-0000-0000-000000000000' });
+  setIdentity(generation, unverifiable);
+  const blocked = await start();
+  assert.equal((await confirm()).state, 'pending');
+  assert.equal(query('SELECT worker_process FROM plugin_retirement_fences WHERE generation = ?', generation)?.worker_process, unverifiable);
+  await blocked.stop();
+  setIdentity(generation, identity);
+
+  await start();
+  assert.equal((await confirm()).state, 'confirmed');
+  assert.equal((await confirm()).state, 'confirmed');
+  assert.equal(query('SELECT state FROM folder_publication_settlements WHERE id = ?', publicationId!)?.state, 'completed');
+  assert.equal(query('SELECT id FROM folder_publication_admissions WHERE id = ?', publicationId!), undefined);
+  assert.equal(query('SELECT generation FROM plugin_retirement_fences WHERE generation = ?', generation), undefined);
+  assert.equal((await stat(visible, { bigint: true })).ino, visibleBefore.ino);
+  assert.equal(await readFile(visible, 'utf8'), 'published once');
+  assert.equal((await readFile(published, 'utf8')).trim(), publicationId);
+});

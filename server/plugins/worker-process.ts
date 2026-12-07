@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { readFileSync, readlinkSync } from 'node:fs';
 
 function linuxContext() {
@@ -19,7 +20,26 @@ function startTime(pid: number) {
   return tick;
 }
 
+function darwinBootSession() {
+  if (process.platform !== 'darwin') return;
+  try {
+    const boot = execFileSync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'], {
+      encoding: 'utf8', timeout: 1000, stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(boot)) return boot.toLowerCase();
+  } catch { /* No comparable boot session. */ }
+}
+
+function processAbsent(pid: number) {
+  try { process.kill(pid, 0); return false; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH'; }
+}
+
 export function workerProcessIdentity() {
+  if (process.platform === 'darwin') {
+    const boot = darwinBootSession();
+    return boot && JSON.stringify({ platform: 'darwin', boot, pid: process.pid });
+  }
   const context = linuxContext();
   if (!context) return;
   try { return JSON.stringify({ ...context, pid: process.pid, start: startTime(process.pid) }); }
@@ -27,6 +47,17 @@ export function workerProcessIdentity() {
 }
 
 export function workerProcessRetired(value: string) {
+  if (process.platform === 'darwin') {
+    const boot = darwinBootSession();
+    if (!boot) return false;
+    try {
+      const previous = JSON.parse(value);
+      // Darwin's kernel reports ESRCH for absence and EPERM for a live but
+      // inaccessible process. A present or recycled PID keeps the fence.
+      return previous?.platform === 'darwin' && previous.boot === boot &&
+        Number.isSafeInteger(previous.pid) && previous.pid > 0 && processAbsent(previous.pid);
+    } catch { return false; }
+  }
   const context = linuxContext();
   if (!context) return false;
   try {
@@ -39,8 +70,7 @@ export function workerProcessRetired(value: string) {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false;
       // procfs can hide live processes. Distinguish absence from visibility denial.
-      try { process.kill(previous.pid, 0); return false; }
-      catch (probe) { return (probe as NodeJS.ErrnoException).code === 'ESRCH'; }
+      return processAbsent(previous.pid);
     }
   } catch { return false; }
 }
