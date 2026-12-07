@@ -32,7 +32,7 @@ type Generation = {
   id: string; mode: 'instant' | 'stable'; listener: Listener; sockets: Set<Duplex>;
   controller: AbortController; stopUpgrade: () => void; upgrade: Server;
   origin?: string; challenge?: string; response?: string; expires: number;
-  expiry?: NodeJS.Timeout; verified: boolean;
+  expiry?: NodeJS.Timeout; verified: boolean; proofRequestSeen?: boolean;
 };
 type FetchApp = (request: Request) => Response | Promise<Response>;
 
@@ -65,8 +65,12 @@ export class PublicIngress {
     if (input.operation === 'stop') return this.retireAll();
     if (input.operation === 'revoke') {
       const g = this.find(input.generation);
-      if (g === this.active) return this.retireAll(); // Stop also invalidates a staged rotation.
-      this.close(g); return this.status();
+      // A diagnostic only: snapshot before retirement clears the challenge.
+      const seen = g.mode === 'stable' && g.expires > Date.now() ? g.proofRequestSeen : undefined;
+      let status: SharingStatus;
+      if (g === this.active) status = this.retireAll(); // Also invalidates a staged rotation.
+      else { this.close(g); status = this.status(); }
+      return { ...status, ...(seen === undefined ? {} : { proofRequestSeen: seen }) };
     }
     if (this.stopped || !this.ready()) throw Error('Sharing unavailable until local sign-in and readiness');
     if (input.operation === 'prepare') return this.prepare(input);
@@ -99,10 +103,10 @@ export class PublicIngress {
     return g;
   }
   private clearProof(g: Generation) {
-    clearTimeout(g.expiry); g.expiry = undefined; g.challenge = undefined; g.response = undefined;
+    clearTimeout(g.expiry); g.expiry = undefined; g.challenge = undefined; g.response = undefined; g.proofRequestSeen = undefined;
   }
   private issueProof(g: Generation) {
-    this.clearProof(g); g.challenge = random(); g.response = random(); g.expires = Date.now() + 60_000;
+    this.clearProof(g); if (g.mode === 'stable') g.proofRequestSeen = false; g.challenge = random(); g.response = random(); g.expires = Date.now() + 60_000;
     g.expiry = setTimeout(() => { if (this.staged === g) this.close(g); else this.clearProof(g); }, 60_000); g.expiry.unref();
     return { generation: g.id, probeUrl: `${g.origin}${PROBE_PATH}?challenge=${g.challenge}`, expectedResponse: g.response, expiresAt: g.expires };
   }
@@ -212,8 +216,10 @@ export class PublicIngress {
     const url = new URL(request.url);
     if (!g.origin || request.headers.get('host') !== new URL(g.origin).host || url.host !== new URL(g.origin).host) return error('public_authority_mismatch', 421);
     if (!g.verified && g.challenge && !g.controller.signal.aborted && g.expires > Date.now()) {
-      if (request.method === 'GET' && url.pathname === PROBE_PATH && url.search === `?challenge=${g.challenge}`)
+      if (request.method === 'GET' && url.pathname === PROBE_PATH && url.search === `?challenge=${g.challenge}`) {
+        if (g.mode === 'stable') g.proofRequestSeen = true;
         return new Response(g.response, { headers: { 'cache-control': 'no-store', 'content-type': 'text/plain' } });
+      }
       return error('public_ingress_not_verified', 503);
     }
     if (this.active === g && !g.verified) return error('public_ingress_not_verified', 503);

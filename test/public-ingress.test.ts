@@ -400,3 +400,56 @@ test('Stable metadata: invalid existing values and creation races preserve exact
     assert.deepEqual(fs.readFileSync(file), formatted); await command('revoke', { generation: restarted.generation });
   } finally { fs.writeFileSync(file, original); }
 });
+
+test('Stable proof receipt distinguishes an upstream 404 from a replaced proof response', async () => {
+  await command('stop');
+  const host = 'stable.example.com';
+  for (const forward of [false, true]) {
+    const g = await prepare('stable'); const proof = await stage(g, 'https://' + host);
+    const route = new URL(proof.probeUrl).pathname + new URL(proof.probeUrl).search;
+    const proxy = https.createServer({ cert, key }, (req, res) => {
+      void (async () => {
+        if (forward) assert.equal((await request(g, req.url!, { host })).text, proof.expectedResponse);
+        res.writeHead(404); res.end('synthetic intermediary');
+      })().catch(error => { res.destroy(error); });
+    });
+    try {
+      await new Promise<void>(resolve => proxy.listen(0, '127.0.0.1', resolve));
+      const ingressUrl = 'https://127.0.0.1:' + (proxy.address() as import('node:net').AddressInfo).port;
+      assert.equal((await request({ ingressUrl }, route, { host })).status, 404);
+      const retired = await command('revoke', { generation: g.generation });
+      assert.equal(retired.proofRequestSeen, forward);
+      assert.equal(retired.state, 'off'); assert.equal(retired.urls, undefined);
+    } finally { await new Promise<void>(resolve => proxy.close(() => resolve())); }
+  }
+});
+
+test('Stable receipt requires exact proof and cannot survive retirement, expiry or commit', async () => {
+  const host = 'stable.example.com'; await command('stop');
+  let g = await prepare('stable'); let proof = await stage(g, 'https://' + host);
+  let route = new URL(proof.probeUrl).pathname + new URL(proof.probeUrl).search;
+  for (const options of [{ host: 'wrong.example.com' }, { host, method: 'POST' }])
+    assert.notEqual((await request(g, route, options)).status, 200);
+  assert.equal((await request(g, route + '-wrong', { host })).status, 503);
+  assert.equal((await command('revoke', { generation: g.generation })).proofRequestSeen, false);
+
+  g = await prepare('stable'); proof = await stage(g, 'https://' + host);
+  route = new URL(proof.probeUrl).pathname + new URL(proof.probeUrl).search;
+  assert.equal((await request(g, route, { host })).text, proof.expectedResponse);
+  await command('stop'); await assert.rejects(command('revoke', { generation: g.generation }), /Stale/);
+  g = await prepare('stable'); proof = await stage(g, 'https://' + host);
+  assert.equal((await command('revoke', { generation: g.generation })).proofRequestSeen, false);
+
+  g = await prepare('stable'); proof = await stage(g, 'https://' + host);
+  const now = Date.now;
+  try {
+    Date.now = () => proof.expiresAt + 1;
+    assert.equal((await command('revoke', { generation: g.generation })).proofRequestSeen, undefined);
+  } finally { Date.now = now; }
+
+  g = await prepare('stable'); proof = await stage(g, 'https://' + host);
+  route = new URL(proof.probeUrl).pathname + new URL(proof.probeUrl).search;
+  assert.equal((await request(g, route, { host })).text, proof.expectedResponse);
+  assert.equal((await commit(g, proof)).state, 'online');
+  assert.equal((await command('revoke', { generation: g.generation })).proofRequestSeen, undefined);
+});

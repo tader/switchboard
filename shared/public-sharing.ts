@@ -46,3 +46,6 @@ export interface SharingStaged {
   expectedResponse: string;
   expiresAt: number;
 }
+
+/** Optional observation on this generation's revoke reply, never an activation proof. */
+export interface SharingRevoked extends SharingStatus { proofRequestSeen?: boolean }
