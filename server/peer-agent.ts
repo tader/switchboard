@@ -18,7 +18,7 @@ import { sharedConnection } from './peer-settings.ts';
 import { peerConnection, type PeerConnection } from './peers.ts';
 import { instanceId, MAX_PEER_HOPS, PEER_OPERATIONS, peerRoute } from './peer-protocol.ts';
 import { HttpError } from './http.ts';
-import { hasFolderPeerGrant, managedFolder } from './folder-root-access.ts';
+import { folderPeerGrantRevision, managedFolder } from './folder-root-access.ts';
 
 const auditSources = new Set<AuditSource>(['proxy', 'call', 'saved-call', 'console', 'token', 'mcp', 'plugin']);
 export function sharedCatalogue(peerId: string, targetInstance?: string, targetFeatures: readonly string[] = []) {
@@ -35,10 +35,12 @@ export function sharedCatalogue(peerId: string, targetInstance?: string, targetF
       ? peerConnection(row.user_id, row.peer_id, row.remote_connection_id).ownerFolderGrant === true
       : !!managedFolder(row.id);
     if (managed) {
-      const approved = !row.peer_id && targetFeatures.includes(OWNER_FOLDER_GRANTS_FEATURE) &&
-        targetFeatures.includes(CONTRACT_BINDINGS_FEATURE) && hasFolderPeerGrant(row.id, peerId);
+      const revision = !row.peer_id && targetFeatures.includes(OWNER_FOLDER_GRANTS_FEATURE) &&
+        targetFeatures.includes(CONTRACT_BINDINGS_FEATURE) ? folderPeerGrantRevision(row.id, peerId) : undefined;
+      const approved = !!revision;
       return [{ id: row.id, name: approved ? c.displayLabel ?? 'Local folder' : 'Local folder',
         ...(approved && c.displayLabel ? { displayLabel: c.displayLabel } : {}),
+        ...(revision ? { ownerFolderRevision: revision } : {}),
         serviceId: c.serviceId, serviceName: 'Local folders', kind: c.kind, route, ownerFolderGrant: true, hasOpenapi: false,
         hasContracts: approved && config.sharedContracts && !!plugins.service(c.serviceId)?.contracts,
         status: approved ? c.status : 'unavailable' }];

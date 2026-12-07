@@ -1,3 +1,4 @@
+import { workerProcessIdentity, workerProcessRetired } from './worker-process.ts';
 import { admitContract, fenceContracts, retainUploadBinding } from '../contracts/admission.ts';
 import { browserProfileOwner, pluginBrowserProfiles, registerServiceProfiles, stopBrowserProfiles } from '../browser-profiles.ts';
 import { pluginConnectionPolicies } from '../connection-policies.ts';
@@ -231,6 +232,12 @@ class PluginManager {
     const p = this.plugins.get(id);
     if (!p) return;
     p.error = undefined;
+    for (const fence of all<{ generation: string; worker_process: string | null }>(
+      'SELECT generation,worker_process FROM plugin_retirement_fences WHERE plugin_id = ?', id)) {
+      if (fence.worker_process && workerProcessRetired(fence.worker_process))
+        run('DELETE FROM plugin_retirement_fences WHERE plugin_id = ? AND generation = ? AND worker_process = ?',
+          id, fence.generation, fence.worker_process);
+    }
     if (one('SELECT 1 FROM plugin_retirement_fences WHERE plugin_id = ?', id)) {
       return this.block(p, 'Previous native generation retirement was not confirmed');
     }
@@ -283,7 +290,8 @@ class PluginManager {
       const copy = path.join(runtimeDir(), `${id}-${++this.loadCounter}`);
       fs.cpSync(p.dir, copy, { recursive: true, filter: (src) => !src.split(path.sep).includes('.git') });
       const generation = p.manifest.retirementMustSucceed === true ? randomToken() : undefined;
-      if (generation) run('INSERT INTO plugin_retirement_fences(plugin_id,generation) VALUES(?,?)', id, generation);
+      if (generation) run('INSERT INTO plugin_retirement_fences(plugin_id,generation,worker_process) VALUES(?,?,?)',
+        id, generation, p.manifest.nativeWorkerThreadsOnly === true ? workerProcessIdentity() ?? null : null);
       const mod = await import(pathToFileURL(path.join(copy, path.relative(p.dir, entry))).href);
       const setup = typeof mod.default === 'function' ? mod.default : mod.default?.setup ?? mod.setup;
       if (typeof setup !== 'function') throw new Error('The entry module must export a setup function as default');

@@ -1,3 +1,4 @@
+import { receivedFolderReadIncarnation } from "../received-folder-grants.ts";
 import { isDeepStrictEqual } from "node:util";
 import { sha256 } from "../crypto.ts";
 import { HttpError } from "../http.ts";
@@ -65,15 +66,19 @@ export async function negotiatePeer(
   if (operation?.startsWith("filesystem.") && !filesystem)
     throw new HttpError(501, "contract_peer_upgrade_required");
 
+  const currentIncarnation = () => receivedFolderReadIncarnation(row.id, access.principal, peer.entry.ownerFolderRevision);
+  const localIncarnation = peer.entry.ownerFolderGrant ? currentIncarnation() : undefined;
   if (peer.entry.ownerFolderGrant) {
     if (!upgraded || !peer.features.includes(OWNER_FOLDER_GRANTS_FEATURE) || route.length !== 1)
       throw new HttpError(501, "contract_peer_upgrade_required");
-    if (access.peerId || !access.principal?.startsWith("session:"))
+    if (access.peerId || !localIncarnation)
       throw new HttpError(403, "operation_not_available");
   }
   const check = () => {
     access.check(row.id);
     peer.assertCurrent();
+    if (peer.entry.ownerFolderGrant && currentIncarnation() !== localIncarnation)
+      throw new HttpError(403, "operation_not_available");
     if (signal.aborted) throw new HttpError(499, "request_cancelled");
   };
   const rpc = (name?: string, contract?: ContractSelector) => requestPeer<ContractView>(
@@ -92,13 +97,14 @@ export async function negotiatePeer(
     return view;
   };
   const view = await description(upgraded ? operation : undefined, selector);
-  if (peer.entry.ownerFolderGrant && view.ownerFolderGrant !== true)
+  if (peer.entry.ownerFolderGrant !== view.ownerFolderGrant)
     throw new HttpError(502, "invalid_contract_response");
   if (view.ownerFolderGrant === true) {
+    if (view.ownerFolderRevision !== peer.entry.ownerFolderRevision)
+      throw new HttpError(409, "contract_mismatch");
     if (!upgraded || !peer.features.includes(OWNER_FOLDER_GRANTS_FEATURE) || route.length !== 1)
       throw new HttpError(501, "contract_peer_upgrade_required");
-    // A receiving peer needs a separate local ceiling before granting its tokens access.
-    if (access.peerId || !access.principal?.startsWith("session:"))
+    if (access.peerId || !localIncarnation)
       throw new HttpError(403, "operation_not_available");
   }
   const fsEvidence = (proof: ContractView) => proof.filesystem?.version === 1 && proof.filesystem.revision === 1;

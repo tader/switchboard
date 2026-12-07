@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { decrypt, randomToken } from './crypto.ts';
+import { decrypt, randomToken, sha256 } from './crypto.ts';
 import { all, db, now, one, run } from './db.ts';
 import { assertFolderConnected, recordFolderAccessChange } from './folder-access-changes.ts';
 import { peersChanged } from './peer-settings.ts';
@@ -84,9 +84,11 @@ export function approveFolderPeer(userId: string, connectionId: string, peerId: 
   return { mode };
 }
 
-export function hasFolderPeerGrant(connectionId: string, peerId: string) {
-  return !!one(`SELECT 1 FROM folder_root_peer_grants g JOIN folder_connection_settings f
-    ON f.connection_id = g.connection_id AND f.root_id = g.root_id WHERE g.connection_id = ? AND g.peer_id = ?`, connectionId, peerId);
+export function folderPeerGrantRevision(connectionId: string, peerId: string) {
+  const grant = one<{ root_id: string; read_incarnation: string }>(`SELECT g.root_id,g.read_incarnation FROM folder_root_peer_grants g
+    JOIN folder_connection_settings f ON f.connection_id = g.connection_id AND f.root_id = g.root_id
+    WHERE g.connection_id = ? AND g.peer_id = ?`, connectionId, peerId);
+  return grant && sha256(JSON.stringify([grant.root_id, grant.read_incarnation]));
 }
 
 export function proveFolderAccess(access: WebSocketAccess, connectionId: string, root: unknown, write: boolean, listing = false) {
@@ -138,25 +140,29 @@ export function beginFolderPublication(connectionId: string, proof: ReturnType<t
 }
 
 export async function recoverFolderAccessChange(userId: string, changeId: string, affectedRevision: string, assertLive: () => void) {
-  const change = one<{ affected_revision: string | null; direct_only: number }>(
-    'SELECT affected_revision,direct_only FROM folder_access_changes WHERE id = ? AND user_id = ?', changeId, userId);
+  const change = one<{ affected_revision: string | null; direct_only: number; recovery_after: string | null }>(
+    'SELECT affected_revision,direct_only,recovery_after FROM folder_access_changes WHERE id = ? AND user_id = ?', changeId, userId);
   if (!change) throw notFound('Access change not found');
   if (change.affected_revision !== affectedRevision) throw new HttpError(409, 'folder_settings_conflict');
   if (!change.direct_only) throw new HttpError(409, 'folder_confirmation_unavailable');
   const pending = all<{ id: string; provider_id: string; provider_generation: string; binding_enc: string }>(
     `SELECT a.id, a.provider_id, a.provider_generation, a.binding_enc FROM folder_publication_admissions a
      JOIN folder_access_change_admissions link ON link.admission_id = a.id
-     WHERE link.change_id = ? AND a.provider_generation IS NOT NULL AND a.binding_enc IS NOT NULL
-     ORDER BY a.id LIMIT 32`, changeId);
+     WHERE link.change_id = ? AND a.id > ? AND a.provider_generation IS NOT NULL AND a.binding_enc IS NOT NULL
+     ORDER BY a.id LIMIT 32`, changeId, change.recovery_after ?? '');
   for (const admission of pending) {
     assertLive();
     let currentBinding: unknown;
     try { currentBinding = decrypt(admission.binding_enc); }
-    catch { continue; }
+    catch {
+      run('UPDATE folder_access_changes SET recovery_after = ? WHERE id = ?', admission.id, changeId);
+      continue;
+    }
     const evidence = await plugins.recoverFolderPublication(admission.provider_id, admission.provider_generation, {
       publicationId: admission.id, currentBinding,
     });
     assertLive();
+    run('UPDATE folder_access_changes SET recovery_after = ? WHERE id = ?', admission.id, changeId);
     if (!evidence) continue;
     // Native proof settles the drain. Keep the existing used key and receipt.
     db.exec('BEGIN IMMEDIATE');
@@ -170,6 +176,7 @@ export async function recoverFolderAccessChange(userId: string, changeId: string
     }
   }
   assertLive();
+  if (pending.length < 32) run('UPDATE folder_access_changes SET recovery_after = NULL WHERE id = ?', changeId);
   return confirmFolderAccessChange(userId, changeId, affectedRevision);
 }
 

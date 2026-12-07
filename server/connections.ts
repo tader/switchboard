@@ -1,3 +1,4 @@
+import { receivedFolderReadIncarnation } from './received-folder-grants.ts';
 import { assertOriginActive, originKey, requestOrigin } from './request-origin.ts';
 import { bindConnectionPolicies, effectiveConnectionPolicies } from './connection-policies.ts';
 import { authenticationFailed, authenticationRecovered } from './attention.ts';
@@ -13,7 +14,7 @@ import { HttpError, badRequest, notFound } from './http.ts';
 import type { AuthMethod, ConnectArgs, ConnectStep, Connected, Connection, DeviceAuthorization, Field, ServiceDefinition } from './plugins/api.ts';
 import { plugins } from './plugins/manager.ts';
 import type { User } from './users.ts';
-import { getPeer, parseRemoteServiceId, peerConnection, syncPeerConnections } from './peers.ts';
+import { getPeer, parseRemoteServiceId, peerConnection, pinContractPeer, syncPeerConnections } from './peers.ts';
 
 import { beginFolderDisconnect, reserveFolderDisconnect } from './folder-access-changes.ts';
 import { retireConnectionFolderDrafts } from './connection-folder-settings.ts';
@@ -95,13 +96,24 @@ function connectionService(row: { id: string; service_id: string }) {
   return installed?.service;
 }
 
-export function toView(r: any): ConnectionView {
+export function toView(r: any, principal?: string): ConnectionView {
   const conn = rowToConnection(r);
   if (r.peer_id) {
     let peer: any; let remote: any;
     try { peer = getPeer(r.peer_id); remote = peerConnection(r.user_id, r.peer_id, r.remote_connection_id); } catch {}
+    let hideFolder = remote?.ownerFolderGrant === true;
+    if (hideFolder) {
+      try {
+        const { entry } = pinContractPeer(r.user_id, r.peer_id, r.remote_connection_id);
+        if (entry.ownerFolderGrant && receivedFolderReadIncarnation(r.id, principal, entry.ownerFolderRevision)) {
+          remote = entry;
+          hideFolder = false;
+        }
+      } catch { /* Offline or a catalog grant has not been negotiated on this socket. */ }
+    }
+    if (hideFolder) remote = { ...remote, name: 'Local folder', displayLabel: undefined, status: 'unavailable' };
     const unavailable = !peer?.online || !remote || remote.status !== 'ok';
-    return { kind: r.kind ?? 'http', readOnly: true, canRemove: !remote, id: conn.id, name: remote?.ownerFolderGrant && !remote.hasContracts ? 'Local folder' : conn.name, serviceId: conn.serviceId,
+    return { kind: r.kind ?? 'http', readOnly: true, canRemove: !remote, id: conn.id, name: hideFolder ? 'Local folder' : conn.name, serviceId: conn.serviceId,
       ...(remote?.displayLabel ? { displayLabel: remote.displayLabel } : {}),
       icon: remote?.icon, connectionPolicyLabels: remote?.connectionPolicyLabels, serviceName: remote?.serviceName ?? conn.serviceId.split('/').at(-1)!.split('-').map(part => part.charAt(0).toUpperCase() + part.slice(1)).join(' '), methodId: 'shared', methodName: 'Shared connection', account: null, config: {},
       status: unavailable ? 'unavailable' : 'ok', statusMessage: !remote ? 'This connection is no longer shared with you' : !peer?.online ? `${peer.name} is offline` : remote.status !== 'ok' ? 'The connection is unavailable on its peer' : null,
@@ -151,11 +163,11 @@ export function toView(r: any): ConnectionView {
   };
 }
 
-export function listConnections(userId: string, only?: string[] | null): ConnectionView[] {
+export function listConnections(userId: string, only?: string[] | null, principal?: string): ConnectionView[] {
   syncPeerConnections(userId);
   return all('SELECT * FROM connections WHERE user_id = ? ORDER BY service_id, name COLLATE NOCASE', userId)
     .filter((r) => !only || only.includes(r.id))
-    .map(row => { const view = toView(row); if (only) delete view.browserProfile; return view; });
+    .map(row => { const view = toView(row, principal); if (only) delete view.browserProfile; return view; });
 }
 
 /** Looks a connection up by id or name. */

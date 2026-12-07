@@ -477,6 +477,15 @@ const migrations: string[] = [
    INSERT OR IGNORE INTO folder_access_change_admissions(change_id,admission_id)
      SELECT c.id, a.id FROM folder_access_changes c JOIN folder_publication_admissions a ON a.connection_id = c.connection_id
      WHERE c.kind = 'disconnect' AND c.confirmed_at IS NULL AND c.direct_only = 1;`,
+  `ALTER TABLE folder_access_changes ADD COLUMN recovery_after TEXT;
+   ALTER TABLE plugin_retirement_fences ADD COLUMN worker_process TEXT;
+   CREATE TABLE received_folder_token_grants (
+     connection_id TEXT NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
+     token_id TEXT NOT NULL REFERENCES api_tokens(id) ON DELETE CASCADE,
+     upstream_revision TEXT NOT NULL,
+     incarnation TEXT NOT NULL,
+     PRIMARY KEY(connection_id, token_id)
+   );`,
 ];
 
 export function initDb() {

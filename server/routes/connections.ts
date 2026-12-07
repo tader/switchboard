@@ -1,3 +1,4 @@
+import { approveReceivedFolderToken } from '../received-folder-grants.ts';
 import { approveFolderPeer, approveFolderToken, recoverFolderAccessChange } from '../folder-root-access.ts';
 import { getFolderAccessChange, listFolderAccessChanges } from '../folder-access-changes.ts';
 import {
@@ -58,12 +59,12 @@ api.put('/connections/:ref/shares', requireFullAccess, async (c) => c.json(setCo
 api.get('/browser-profiles', requireFullAccess, c => { listConnections(c.get('user').id); return c.json(listBrowserProfiles(c.get('user').id)); });
 api.patch('/browser-profiles/:id', requireFullAccess, async c => c.json(renameBrowserProfile(c.get('user').id, c.req.param('id'), (await c.req.json()).name)));
 
-api.get('/connections', (c) => c.json(listConnections(c.get('user').id, c.get('token')?.connectionIds).map(view => c.get('token')?.connectionIds && view.credential ? { ...view, credential: null, reusable: false, canIssueToken: false } : view)));
+api.get('/connections', (c) => c.json(listConnections(c.get('user').id, c.get('token')?.connectionIds, websocketAccess(c).principal).map(view => c.get('token')?.connectionIds && view.credential ? { ...view, credential: null, reusable: false, canIssueToken: false } : view)));
 
 api.get('/connections/:ref', (c) => {
   const row = getConnectionRow(c.get('user').id, c.req.param('ref'));
   assertConnectionAccess(c, row.id);
-  const view = listConnections(c.get('user').id, c.get('token')?.connectionIds).find(view => view.id === row.id)!;
+  const view = listConnections(c.get('user').id, c.get('token')?.connectionIds, websocketAccess(c).principal).find(view => view.id === row.id)!;
   return c.json(c.get('token')?.connectionIds && view.credential ? { ...view, credential: null, reusable: false, canIssueToken: false } : view);
 });
 
@@ -181,6 +182,12 @@ api.put('/connections/:ref/folder-peer-grants/:peerId', requireFullAccess, async
   const actor = folderSettingsActor(c);
   const target = getConnectionRow(actor.userId, c.req.param('ref'));
   return c.json(approveFolderPeer(actor.userId, target.id, c.req.param('peerId'), request?.mode));
+});
+api.put('/connections/:ref/folder-received-token-grants/:tokenId', requireFullAccess, async c => {
+  const request = await c.req.json<{ mode?: string | null }>();
+  const actor = folderSettingsActor(c);
+  const target = getConnectionRow(actor.userId, c.req.param('ref'));
+  return c.json(approveReceivedFolderToken(actor.userId, target, c.req.param('tokenId'), request?.mode));
 });
 api.put('/connections/:ref/folder-token-grants/:tokenId', requireFullAccess, async c => {
   const request = await c.req.json<{ mode?: string | null }>();

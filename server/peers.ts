@@ -20,6 +20,7 @@ export interface PeerConnection {
   id: string; name: string; displayLabel?: string; serviceId: string; serviceName: string; kind: 'http' | 'mcp';
   hasContracts?: boolean;
   ownerFolderGrant?: true;
+  ownerFolderRevision?: string;
   contractAuthRevision?: string;
   credentialProvider?: { format: string };
   icon?: string; hasOpenapi: boolean; hasWebSocket?: boolean; status: 'ok' | 'error' | 'unavailable'; route: string[];
@@ -227,7 +228,9 @@ export function validatePeerCatalog(value: any): { instanceId: string; connectio
         ? { displayLabel: c.displayLabel } : {}), serviceId: c.serviceId, serviceName: c.serviceName.slice(0, 100), kind: c.kind, status: c.status,
       connectionPolicyLabels: Array.isArray(c.connectionPolicyLabels) ? c.connectionPolicyLabels.slice(0, 16).filter((p: any) => p && typeof p.key === 'string' && /^[a-zA-Z][a-zA-Z0-9._-]{0,99}$/.test(p.key) && typeof p.label === 'string' && p.label.length <= 200).map((p: any) => ({ key: p.key, label: p.label })) : undefined,
       credentialProvider: c.credentialProvider && c.route.length === 1 && typeof c.credentialProvider.format === 'string' && /^[a-zA-Z0-9/._-]{1,100}$/.test(c.credentialProvider.format) ? { format: c.credentialProvider.format } : undefined,
-      ...(c.ownerFolderGrant === true ? { ownerFolderGrant: true as const } : {}),
+      ...(c.ownerFolderGrant === true ? { ownerFolderGrant: true as const,
+        ...(typeof c.ownerFolderRevision === 'string' && /^[a-f0-9]{64}$/.test(c.ownerFolderRevision)
+          ? { ownerFolderRevision: c.ownerFolderRevision } : {}) } : {}),
       hasContracts: c.hasContracts === true && features.includes(CONTRACT_PEER_FEATURE) &&
         (c.ownerFolderGrant !== true || (features.includes(OWNER_FOLDER_GRANTS_FEATURE) && c.route.length === 1)),
       contractAuthRevision: typeof c.contractAuthRevision === 'string' && /^[a-zA-Z0-9_-]{1,100}$/.test(c.contractAuthRevision) ? c.contractAuthRevision : undefined,

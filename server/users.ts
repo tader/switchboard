@@ -276,7 +276,11 @@ export function updateToken(userId: string, id: string, patch: { name?: string; 
   try {
     if (patch.name !== undefined) run('UPDATE api_tokens SET name = ? WHERE id = ?', patch.name.trim(), id);
     if (patch.connectionIds !== undefined) {
-      if (patch.connectionIds !== null) retireTokenFolderGrants(userId, id, patch.connectionIds);
+      if (patch.connectionIds !== null) {
+        retireTokenFolderGrants(userId, id, patch.connectionIds);
+        run(`DELETE FROM received_folder_token_grants WHERE token_id = ?
+          AND connection_id NOT IN (SELECT value FROM json_each(?))`, id, JSON.stringify(patch.connectionIds));
+      }
       run('UPDATE api_tokens SET connection_ids = ? WHERE id = ?', patch.connectionIds ? JSON.stringify(patch.connectionIds) : null, id);
     }
     db.exec('COMMIT');

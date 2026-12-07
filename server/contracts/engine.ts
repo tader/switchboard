@@ -1,4 +1,4 @@
-import { beginFolderPublication, managedFolder, proveFolderAccess } from '../folder-root-access.ts';
+import { beginFolderPublication, folderPeerGrantRevision, managedFolder, proveFolderAccess } from '../folder-root-access.ts';
 import { plugins } from "../plugins/manager.ts";
 import { isDeepStrictEqual } from "node:util";
 import { negotiatePeer, selectOperation, type BindingPin } from "./negotiation.ts";
@@ -45,6 +45,7 @@ export interface OperationView {
 }
 export interface ContractView {
   ownerFolderGrant?: true;
+  ownerFolderRevision?: string;
   version: 1;
   changes: { native: boolean; reconciliation: boolean };
   filesystem?: { version: 1; revision: number };
@@ -133,7 +134,8 @@ async function prepareBinding(
   const filesystemRevision = filesystem?.contract.selector.revision;
   const view: ContractView = {
     version: 1,
-    ...(folderProof && access.peerId ? { ownerFolderGrant: true as const } : {}),
+    ...(folderProof && access.peerId ? { ownerFolderGrant: true as const,
+      ownerFolderRevision: folderPeerGrantRevision(row.id, access.peerId) } : {}),
     ...(filesystemRevision !== undefined ? { filesystem: { version: 1 as const, revision: filesystemRevision } } : {}),
     changes: {
       native: reads && typeof definition.watch === "function",

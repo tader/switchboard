@@ -1,3 +1,5 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -20,7 +22,10 @@ test('native plugin reload requires definitive retirement of its previous genera
   const version = database.one('PRAGMA user_version').user_version;
   database.db.exec(`DROP TABLE folder_publication_settlements;
     ALTER TABLE folder_publication_admissions DROP COLUMN provider_generation;
-    PRAGMA user_version = ${version - 1}`);
+    DROP TABLE received_folder_token_grants;
+    ALTER TABLE folder_access_changes DROP COLUMN recovery_after;
+    ALTER TABLE plugin_retirement_fences DROP COLUMN worker_process;
+    PRAGMA user_version = ${version - 2}`);
   database.run(`INSERT INTO folder_access_changes(id,user_id,connection_id,label,kind,created_at,affected_revision,direct_only)
     VALUES('historical',?,'previous-folder','Folder','disconnect',0,'previous-revision',0),
       ('unknown',?,'unknown-folder','Folder','disconnect',0,'previous-revision',0)`, ownerId, ownerId);
@@ -38,8 +43,9 @@ test('native plugin reload requires definitive retirement of its previous genera
   await mkdir(pluginDir, { recursive: true });
   await writeFile(path.join(pluginDir, 'plugin.json'), JSON.stringify({ id, name: 'Native fixture', version: '1.0.0', retirementMustSucceed: true }));
   let recoveries = 0;
-  const recovery = (request: unknown) => {
-    assert.deepEqual(request, { publicationId: 'original-admission', currentBinding: { identity: 'original-folder' } });
+  const recovery = (request: { publicationId: string; currentBinding: unknown }) => {
+    if (request.publicationId.startsWith('blocked-')) return 'unresolved';
+    assert.deepEqual(request.currentBinding, { identity: 'original-folder' });
     recoveries++;
     return 'completed';
   };
@@ -73,6 +79,24 @@ test('native plugin reload requires definitive retirement of its previous genera
   assert.equal(database.one("SELECT 1 FROM folder_publication_admissions WHERE id = 'original-admission'"), undefined);
   assert.deepEqual(await confirm(), { state: 'confirmed' });
   assert.equal(recoveries, 1);
+  database.run(`INSERT INTO folder_access_changes(id,user_id,connection_id,label,kind,created_at,affected_revision,direct_only)
+    VALUES('paged',?,'paged-folder','Folder','disconnect',0,'revision',1)`, ownerId);
+  for (const publicationId of [...Array.from({ length: 32 }, (_, i) => 'blocked-' + i), 'later-admission']) {
+    database.run(`INSERT INTO folder_publication_admissions(id,connection_id,revision,provider_id,provider_generation,binding_enc)
+      VALUES(?,'paged-folder','revision',?,?,?)`, publicationId, id, publishingGeneration, encrypt({ identity: 'original-folder' }));
+    database.run("INSERT INTO folder_access_change_admissions VALUES('paged',?)", publicationId);
+  }
+  const confirmPage = () => recoverFolderAccessChange(ownerId, 'paged', 'revision', () => {});
+  assert.deepEqual(await confirmPage(), { state: 'pending' });
+  assert.equal(recoveries, 1);
+  database.db.close();
+  database.initDb();
+  assert.deepEqual(await confirmPage(), { state: 'pending' });
+  assert.equal(recoveries, 2);
+  assert.equal(database.one("SELECT state FROM folder_publication_settlements WHERE id = 'later-admission'").state, 'completed');
+  assert.deepEqual(await confirmPage(), { state: 'pending' });
+  assert.equal(recoveries, 2);
+
   const unconfirmedGeneration = plugins.folderGeneration(id)!;
   await writeFile(path.join(pluginDir, 'index.js'), source(false));
   await plugins.reload([id]);
@@ -85,8 +109,59 @@ test('native plugin reload requires definitive retirement of its previous genera
   assert.equal(await plugins.recoverFolderPublication(id, unconfirmedGeneration, {
     publicationId: 'original-admission', currentBinding: { identity: 'original-folder' },
   }), undefined);
-  assert.equal(recoveries, 1);
+  assert.equal(recoveries, 2);
   assert.ok(database.one('SELECT 1 FROM plugin_retirement_fences WHERE plugin_id = ? AND generation = ?', id, unconfirmedGeneration));
+
+  if (process.platform === 'linux') {
+    const { workerProcessIdentity } = await import('../server/plugins/worker-process.ts');
+    if (workerProcessIdentity()) {
+      // The exact worker-thread host publishes its identity and exits abruptly.
+      const childSource = `import { workerProcessIdentity } from ${JSON.stringify(new URL('../server/plugins/worker-process.ts', import.meta.url).href)};
+        import { Worker } from 'node:worker_threads';
+        const worker = new Worker('setInterval(() => {}, 1000)', { eval: true });
+        worker.once('online', () => console.log(workerProcessIdentity()));`;
+      const child = spawn(process.execPath, ['--input-type=module', '-e', childSource]);
+      const exited = once(child, 'exit');
+      try {
+        const [raw] = await Promise.race([
+          once(child.stdout, 'data'),
+          exited.then(() => { throw Error('Crash fixture exited before worker startup'); }),
+        ]);
+        const identity = String(raw).trim();
+        assert.equal(JSON.parse(identity).pid, child.pid);
+        const crashId = 'crash-fixture';
+        const crashDir = path.join(dir, 'plugins', crashId);
+        await mkdir(crashDir);
+        await writeFile(path.join(crashDir, 'plugin.json'), JSON.stringify({
+          id: crashId, name: 'Crash fixture', version: '1.0.0', retirementMustSucceed: true, nativeWorkerThreadsOnly: true,
+        }));
+        await writeFile(path.join(crashDir, 'index.js'), source(false).replaceAll(id, crashId));
+        database.run('INSERT INTO plugin_retirement_fences(plugin_id,generation,worker_process) VALUES(?,?,?)', crashId, 'crashed', identity);
+        database.run(`INSERT INTO folder_access_changes(id,user_id,connection_id,label,kind,created_at,affected_revision,direct_only)
+          VALUES('crash-change',?,'crash-folder','Folder','disconnect',0,'revision',1)`, ownerId);
+        database.run(`INSERT INTO folder_publication_admissions(id,connection_id,revision,provider_id,provider_generation,binding_enc)
+          VALUES('crash-admission','crash-folder','revision',?,'crashed',?)`, crashId, encrypt({ identity: 'original-folder' }));
+        database.run("INSERT INTO folder_access_change_admissions VALUES('crash-change','crash-admission')");
+        const confirmCrash = () => recoverFolderAccessChange(ownerId, 'crash-change', 'revision', () => {});
+        await plugins.reload([crashId]);
+        assert.match(plugins.plugins.get(crashId)?.error ?? '', /retirement was not confirmed/);
+        assert.deepEqual(await confirmCrash(), { state: 'pending' });
+        child.kill('SIGKILL');
+        await exited;
+        database.db.close();
+        database.initDb();
+        await plugins.reload([crashId]);
+        assert.equal(plugins.plugins.get(crashId)?.status, 'active');
+        assert.equal(database.one('SELECT 1 FROM plugin_retirement_fences WHERE plugin_id = ? AND generation = ?', crashId, 'crashed'), undefined);
+        assert.ok(database.one('SELECT 1 FROM plugin_retirement_fences WHERE plugin_id = ?', crashId));
+        assert.deepEqual(await confirmCrash(), { state: 'confirmed' });
+        assert.equal(database.one("SELECT state FROM folder_publication_settlements WHERE id = 'crash-admission'").state, 'completed');
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill();
+        await exited;
+      }
+    }
+  }
 
   const lateId = 'fixture-native-late';
   const lateDir = path.join(dir, 'plugins', lateId);

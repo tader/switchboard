@@ -24,6 +24,8 @@ export interface PluginManifest {
   description?: string;
   /** Reserve a generation before startup and require definitive disposal before replacement. */
   retirementMustSucceed?: true;
+  /** All native effectful workers are threads in core's process. No detached helpers. */
+  nativeWorkerThreadsOnly?: true;
   /** Entry module relative to the plugin directory. Defaults to index.ts, then index.js. */
   main?: string;
   /** Ids of plugins whose exports this plugin uses via ctx.require(). */
