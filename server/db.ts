@@ -493,6 +493,8 @@ const migrations: string[] = [
      incarnation TEXT NOT NULL,
      PRIMARY KEY(connection_id, peer_id)
    );`,
+  `ALTER TABLE folder_publication_admissions ADD COLUMN dispatch_authorized INTEGER
+     CHECK(dispatch_authorized IN (0,1));`,
 ];
 
 export function initDb() {

@@ -411,11 +411,10 @@ async function callContractOnBinding(
       prepared.check();
       const upload = input.operation.startsWith("filesystem.uploads.");
       if (upload) plugins.retainUploadBinding(row.service_id);
-      let publicationId: string | undefined;
+      let publication: ReturnType<typeof beginFolderPublication> | undefined;
       if (prepared.folderProof && !readOnly) {
         const live = proveFolderAccess(access, row.id, args.rootId, true);
-        const publication = beginFolderPublication(row.id, live, access.principal, input.operation, durable ? key : undefined);
-        publicationId = publication.id;
+        publication = beginFolderPublication(row.id, live, access.principal, input.operation, durable ? key : undefined);
         finishPublication = publication.finish;
       }
       try {
@@ -423,11 +422,12 @@ async function callContractOnBinding(
           connection: conn,
           signal,
           idempotencyKey: durable ? key : undefined,
-          ...(publicationId ? { publicationId } : {}),
+          ...(publication ? { publicationId: publication.id } : {}),
           ...(filesystem ? { callerScope: scope } : {}),
           checkAccess: async () => {
             if (filesystem) await checkAccess();
             prepared.check();
+            if (!publicationAuthorized) publication?.authorizeDispatch();
             publicationAuthorized = true;
           },
           request: async (request) => {

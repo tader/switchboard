@@ -21,12 +21,13 @@ test('native plugin reload requires definitive retirement of its previous genera
   const ownerId = createUser('folder-owner', 'user').id;
   const version = database.one('PRAGMA user_version').user_version;
   database.db.exec(`DROP TABLE folder_publication_settlements;
+    ALTER TABLE folder_publication_admissions DROP COLUMN dispatch_authorized;
     ALTER TABLE folder_publication_admissions DROP COLUMN provider_generation;
     DROP TABLE received_folder_peer_grants;
     DROP TABLE received_folder_token_grants;
     ALTER TABLE folder_access_changes DROP COLUMN recovery_after;
     ALTER TABLE plugin_retirement_fences DROP COLUMN worker_process;
-    PRAGMA user_version = ${version - 3}`);
+    PRAGMA user_version = ${version - 4}`);
   database.run(`INSERT INTO folder_access_changes(id,user_id,connection_id,label,kind,created_at,affected_revision,direct_only)
     VALUES('historical',?,'previous-folder','Folder','disconnect',0,'previous-revision',0),
       ('unknown',?,'unknown-folder','Folder','disconnect',0,'previous-revision',0)`, ownerId, ownerId);

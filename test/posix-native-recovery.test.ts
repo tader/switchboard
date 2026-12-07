@@ -15,8 +15,11 @@ const platform = process.platform;
 const prefix = platform === 'linux' ? 'SWITCHBOARD_LINUX_FIXTURE_' : 'SWITCHBOARD_DARWIN_FIXTURE_';
 const provider = process.env[prefix + 'PROVIDER'];
 const addon = process.env[prefix + 'ADDON'];
+const phase = process.env[prefix + 'PHASE'] ?? 'published';
+assert.ok(['published', 'before-dispatch', 'preparing'].includes(phase));
+const publishedBeforeExit = phase === 'published';
 
-test(`an installed ${platform} fixture recovers a lost native reply after exact core retirement`, {
+test(`an installed ${platform} fixture settles ${phase} after exact core retirement`, {
   timeout: 45000,
   skip: !['darwin', 'linux'].includes(platform) || !provider || !addon
     ? 'Requires the pinned provider source and a compiled Linux or Darwin addon' : false,
@@ -77,8 +80,22 @@ test(`an installed ${platform} fixture recovers a lost native reply after exact 
               outputSchema: { ...schema.output, definitions: spec.definitions },
               authorize() {},
               async invoke(args, context) {
-                await publishInline(worker, 'create', args, context);
-                await appendFile(${JSON.stringify(published)}, context.publicationId + '\\n');
+                const phase = ${JSON.stringify(phase)};
+                const mark = () => appendFile(${JSON.stringify(published)}, context.publicationId + '\\n');
+                if (phase === 'before-dispatch') {
+                  await mark();
+                  return new Promise(() => {});
+                }
+                const publishing = phase === 'preparing' ? { ...worker, async invoke(operation, input) {
+                  const value = await worker.invoke(operation, input);
+                  if (operation === 'publication.prepare') {
+                    await mark();
+                    return new Promise(() => {});
+                  }
+                  return value;
+                }} : worker;
+                await publishInline(publishing, 'create', args, context);
+                await mark();
                 return new Promise(() => {});
               },
             } },
@@ -187,10 +204,13 @@ test(`an installed ${platform} fixture recovers a lost native reply after exact 
     if (!publicationId) await delay(40);
   }
   assert.match(publicationId ?? '', /^[a-f0-9]{64}$/);
-  const durableKey = query('SELECT receipt_key FROM folder_publication_admissions WHERE id = ?', publicationId!)?.receipt_key;
+  const admission = query('SELECT receipt_key,dispatch_authorized FROM folder_publication_admissions WHERE id = ?', publicationId!);
+  const durableKey = admission?.receipt_key;
   assert.equal(typeof durableKey, 'string');
+  assert.equal(admission?.dispatch_authorized, publishedBeforeExit ? 1 : 0);
   const visible = path.join(root, 'published.txt');
-  const visibleBefore = await stat(visible, { bigint: true });
+  const visibleBefore = publishedBeforeExit ? await stat(visible, { bigint: true }) : undefined;
+  if (!publishedBeforeExit) await assert.rejects(stat(visible), { code: 'ENOENT' });
   const pending = (await call(`/connections/${id}`, 'DELETE')).accessChange;
   const confirm = () => call(`/connection-folder-access-changes/${pending.id}/confirm`, 'POST', { affectedRevision: pending.affectedRevision });
   assert.equal((await confirm()).state, 'pending');
@@ -215,11 +235,19 @@ test(`an installed ${platform} fixture recovers a lost native reply after exact 
   await start();
   assert.equal((await confirm()).state, 'confirmed');
   assert.equal((await confirm()).state, 'confirmed');
-  assert.equal(query('SELECT state FROM folder_publication_settlements WHERE id = ?', publicationId!)?.state, 'completed');
+  assert.equal(query('SELECT state FROM folder_publication_settlements WHERE id = ?', publicationId!)?.state, publishedBeforeExit ? 'completed' : 'fenced');
   assert.equal(query('SELECT id FROM folder_publication_admissions WHERE id = ?', publicationId!), undefined);
-  assert.ok(query('SELECT 1 FROM contract_receipts WHERE connection = ? AND key = ?', id, String(durableKey)));
+  const receipt = query('SELECT result FROM contract_receipts WHERE connection = ? AND key = ?', id, String(durableKey));
+  assert.ok(receipt);
   assert.equal(query('SELECT generation FROM plugin_retirement_fences WHERE generation = ?', generation), undefined);
-  assert.equal((await stat(visible, { bigint: true })).ino, visibleBefore.ino);
-  assert.equal(await readFile(visible, 'utf8'), 'published once');
+  if (visibleBefore) {
+    assert.equal((await stat(visible, { bigint: true })).ino, visibleBefore.ino);
+    assert.equal(await readFile(visible, 'utf8'), 'published once');
+  } else {
+    assert.equal(JSON.parse(String(receipt.result)).status, 'rejected');
+    await assert.rejects(stat(visible), { code: 'ENOENT' });
+    await assert.rejects(stat(path.join(stage, 'stage-' + publicationId)), { code: 'ENOENT' });
+    await assert.rejects(stat(path.join(stage, 'fenced-' + publicationId)), { code: 'ENOENT' });
+  }
   assert.equal((await readFile(published, 'utf8')).trim(), publicationId);
 });

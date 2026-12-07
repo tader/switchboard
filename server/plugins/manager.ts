@@ -507,7 +507,7 @@ class PluginManager {
     return instance ? this.nativeGenerations.get(instance) : undefined;
   }
 
-  async recoverFolderPublication(id: string, previous: string, request: { publicationId: string; currentBinding: unknown }) {
+  async recoverFolderPublication(id: string, previous: string, request: { publicationId: string; currentBinding: unknown }, neverDispatched = false) {
     const p = this.plugins.get(id);
     const instance = p?.instance;
     const generation = this.folderGeneration(id);
@@ -518,7 +518,12 @@ class PluginManager {
       release = admitContract(id);
       this.checkContractAuthority(id);
       const result = await instance.reconcileFolderPublication(request);
-      if (p.instance === instance && p.status === 'active' && (result === 'completed' || result === 'fenced')) return result;
+      if (p.instance !== instance || p.status !== 'active') return;
+      if (result === 'completed') return neverDispatched ? undefined : result;
+      if (result === 'fenced') return result;
+      // The retired generation could not have reached native publication
+      // unless core first persisted the successful final dispatch check.
+      if (neverDispatched) return 'fenced';
     } catch { /* Missing or unverifiable evidence leaves the admission pending. */ }
     finally { release?.(); }
   }

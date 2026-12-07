@@ -1,3 +1,4 @@
+import { filesystemRejection } from './contracts/filesystem-schema.ts';
 import { randomBytes } from 'node:crypto';
 import { decrypt, randomToken, sha256 } from './crypto.ts';
 import { all, db, now, one, run } from './db.ts';
@@ -130,13 +131,20 @@ export function beginFolderPublication(connectionId: string, proof: ReturnType<t
   const folder = managedFolder(connectionId);
   const generation = folder?.provider_id ? plugins.folderGeneration(folder.provider_id) : undefined;
   const inserted = run(`INSERT INTO folder_publication_admissions
-      (id,connection_id,revision,principal,operation,receipt_key,root_id,incarnation,provider_id,binding_enc,provider_generation)
-    SELECT ?, c.id, f.revision, ?, ?, ?, f.root_id, ?, f.provider_id, c.credentials_enc, ?
+      (id,connection_id,revision,principal,operation,receipt_key,root_id,incarnation,provider_id,binding_enc,provider_generation,dispatch_authorized)
+    SELECT ?, c.id, f.revision, ?, ?, ?, f.root_id, ?, f.provider_id, c.credentials_enc, ?, 0
     FROM connections c JOIN folder_connection_settings f ON f.connection_id = c.id
     WHERE c.id = ? AND f.root_id = ? AND f.revision = ?`,
     id, principal, operation, receiptKey ?? null, proof.incarnation, generation ?? null, connectionId, proof.rootId, proof.revision);
   if (!inserted.changes) throw new HttpError(409, 'folder_settings_conflict');
-  return { id, finish: () => run('DELETE FROM folder_publication_admissions WHERE id = ?', id) };
+  return {
+    id,
+    authorizeDispatch: () => {
+      if (!run('UPDATE folder_publication_admissions SET dispatch_authorized = 1 WHERE id = ?', id).changes)
+        throw new HttpError(409, 'folder_settings_conflict');
+    },
+    finish: () => run('DELETE FROM folder_publication_admissions WHERE id = ?', id),
+  };
 }
 
 export async function recoverFolderAccessChange(userId: string, changeId: string, affectedRevision: string, assertLive: () => void) {
@@ -145,8 +153,8 @@ export async function recoverFolderAccessChange(userId: string, changeId: string
   if (!change) throw notFound('Access change not found');
   if (change.affected_revision !== affectedRevision) throw new HttpError(409, 'folder_settings_conflict');
   if (!change.direct_only) throw new HttpError(409, 'folder_confirmation_unavailable');
-  const pending = all<{ id: string; provider_id: string; provider_generation: string; binding_enc: string }>(
-    `SELECT a.id, a.provider_id, a.provider_generation, a.binding_enc FROM folder_publication_admissions a
+  const pending = all<{ id: string; provider_id: string; provider_generation: string; binding_enc: string; dispatch_authorized: number | null; connection_id: string; receipt_key: string | null }>(
+    `SELECT a.id, a.provider_id, a.provider_generation, a.binding_enc, a.dispatch_authorized, a.connection_id, a.receipt_key FROM folder_publication_admissions a
      JOIN folder_access_change_admissions link ON link.admission_id = a.id
      WHERE link.change_id = ? AND a.id > ? AND a.provider_generation IS NOT NULL AND a.binding_enc IS NOT NULL
      ORDER BY a.id LIMIT 32`, changeId, change.recovery_after ?? '');
@@ -160,15 +168,23 @@ export async function recoverFolderAccessChange(userId: string, changeId: string
     }
     const evidence = await plugins.recoverFolderPublication(admission.provider_id, admission.provider_generation, {
       publicationId: admission.id, currentBinding,
-    });
+    }, admission.dispatch_authorized === 0);
     assertLive();
     run('UPDATE folder_access_changes SET recovery_after = ? WHERE id = ?', admission.id, changeId);
     if (!evidence) continue;
-    // Native proof settles the drain. Keep the existing used key and receipt.
+    // Keep the used key. A proven fence can replace its uncertain result.
+    // Completion may depend on provider-specific fields, so do not synthesize it.
     db.exec('BEGIN IMMEDIATE');
     try {
       const removed = run('DELETE FROM folder_publication_admissions WHERE id = ? AND provider_generation = ?', admission.id, admission.provider_generation);
-      if (removed.changes) run('INSERT INTO folder_publication_settlements(id,state,settled_at) VALUES(?,?,?)', admission.id, evidence, now());
+      if (removed.changes) {
+        run('INSERT INTO folder_publication_settlements(id,state,settled_at) VALUES(?,?,?)', admission.id, evidence, now());
+        if (evidence === 'fenced' && admission.receipt_key) {
+          const rejection = filesystemRejection({ definitive: true, code: 'source_unavailable' });
+          run('UPDATE contract_receipts SET result = ? WHERE connection = ? AND key = ? AND result = ?',
+            JSON.stringify(rejection), admission.connection_id, admission.receipt_key, JSON.stringify({ status: 'uncertain' }));
+        }
+      }
       db.exec('COMMIT');
     } catch (error) {
       db.exec('ROLLBACK');
