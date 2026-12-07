@@ -108,15 +108,18 @@ export function legacyOperation(name: string) {
 }
 
 let packages = new Map<string, ContractDescriptor<string>>();
+let refreshPackages: (() => void) | undefined;
 
 /** Publish only a fully verified generation. Legacy aliases retain their frozen binding. */
-export function publishContractPackages(descriptors: readonly ContractDescriptor<string>[]) {
+export function publishContractPackages(descriptors: readonly ContractDescriptor<string>[], refresh?: () => void) {
+  refreshPackages = refresh;
   packages = new Map(descriptors.map((descriptor) => [
     JSON.stringify([descriptor.selector.id, descriptor.selector.major]), freeze(descriptor),
   ]));
 }
 
 export function resolveContract(selector: ContractSelector) {
+  refreshPackages?.();
   const builtin = contractDescriptor(selector.id);
   const descriptor = builtin?.selector.major === selector.major
     ? builtin : packages.get(JSON.stringify([selector.id, selector.major]));

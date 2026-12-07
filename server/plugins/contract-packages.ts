@@ -175,6 +175,60 @@ export function approvedContractSources(edges: readonly ContractRequirement[]) {
   }).map(entry => entry.release);
 }
 
+function matchesReleaseSource(source: GithubSource, release: Pick<SignedRelease, 'repo' | 'commit' | 'path'>) {
+  return typeof release.repo === 'string' && release.repo.toLowerCase() === source.repo.toLowerCase() &&
+    release.commit === source.commit && release.path === source.path;
+}
+
+export function isSignedContractSource(source: GithubSource) {
+  const authority = trust();
+  return authority.releases.some(entry => {
+    const release = entry?.release;
+    if (!release || !matchesReleaseSource(source, release)) return false;
+    const owner = authority.publishers.find(p => p.id === release.publisher);
+    return !!owner && signedBy(entry, owner.key);
+  }) || currentLocks().some(lock => matchesReleaseSource(source, lock.source));
+}
+
+const schemaValueKeywords = new Set([
+  'type', 'title', 'description', 'required', 'enum', 'const', 'minLength', 'maxLength',
+  'minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf',
+  'minItems', 'maxItems', 'minProperties', 'maxProperties', 'additionalProperties',
+]);
+
+function boundedSchemas(schemas: Record<string, unknown>[]) {
+  let remaining = 1200;
+  for (const root of schemas) {
+    const visit = (value: unknown, depth: number, container: 'schema' | 'properties' | 'alternatives' | 'value'): void => {
+      if (--remaining < 0 || depth > 12)
+        return fail('contract_descriptor_invalid', 'Contract schema exceeds its bounded dialect budget');
+      if (Array.isArray(value)) {
+        if (value.length > (container === 'alternatives' ? 8 : 64))
+          return fail('contract_descriptor_invalid', 'Contract schema array exceeds its limit');
+        for (const child of value) visit(child, depth + 1, container === 'alternatives' ? 'schema' : 'value');
+        return;
+      }
+      if (!record(value)) return;
+      for (const [key, child] of Object.entries(value)) {
+        if (container === 'properties') visit(child, depth + 1, 'schema');
+        else if (container === 'value') visit(child, depth + 1, 'value');
+        else if (key === 'properties' || (key === 'definitions' && value === root)) visit(child, depth + 1, 'properties');
+        else if (key === 'items' || key === 'additionalProperties') visit(child, depth + 1, 'schema');
+        else if (key === 'anyOf' || key === 'oneOf' || key === 'allOf') visit(child, depth + 1, 'alternatives');
+        else if (key === '$schema' && child === 'http://json-schema.org/draft-07/schema#' && value === root) continue;
+        else if (key === '$ref') {
+          const ref = typeof child === 'string' && /^#\/definitions\/([a-zA-Z0-9_-]+)$/.exec(child);
+          if (!ref || !record(root.definitions) || !Object.hasOwn(root.definitions, ref[1]))
+            return fail('contract_descriptor_invalid', 'Expected a local contract schema definition');
+          visit(root.definitions[ref[1]], depth + 1, 'schema');
+        } else if (schemaValueKeywords.has(key)) visit(child, depth + 1, 'value');
+        else return fail('contract_descriptor_invalid', `Unsupported contract schema keyword ${key}`);
+      }
+    };
+    visit(root, 0, 'schema');
+  }
+}
+
 function verifyPackage(lock: Lock, authority: Trust): VerifiedPackage {
   const manifest = parseManifest(lock.manifestBytes);
   if (!config.sharedContracts)
@@ -189,9 +243,10 @@ function verifyPackage(lock: Lock, authority: Trust): VerifiedPackage {
   };
   if (!/^[a-f0-9]{40}$/.test(release.commit) || sha(lock.descriptorBytes) !== digest)
     return fail('contract_digest_mismatch', `Contract bytes or source have changed for ${manifest.id}`);
-  const payload = canonical(release);
   const signed = authority.releases.some(entry =>
-    entry && record(entry.release) && canonical(entry.release) === payload && signedBy(entry, publisher.key));
+    entry && record(entry.release) && matchesReleaseSource(lock.source, entry.release) &&
+    canonical(entry.release) === canonical({ ...release, repo: entry.release.repo }) &&
+    signedBy(entry, publisher.key));
   if (!signed) return fail('contract_signature_invalid', `No trusted signed release for ${manifest.id} at ${release.commit}`);
   if (builtin?.selector.major === major) {
     if (builtin.selector.revision !== revision || builtin.selector.digest !== digest)
@@ -206,7 +261,7 @@ function verifyPackage(lock: Lock, authority: Trust): VerifiedPackage {
       !descriptor.operations.length || descriptor.operations.length > 64)
     return fail('contract_descriptor_invalid', `Invalid descriptor identity or operations for ${manifest.id}`);
   const names = new Set<string>();
-  const ajv = new Ajv({ strict: true });
+  const schemas: Record<string, unknown>[] = [];
   for (const operation of descriptor.operations) {
     if (!record(operation) || !ownKeys(operation, ['name', 'category', 'effect', 'policy', 'inputSchema', 'outputSchema']) ||
         typeof operation.name !== 'string' || !operation.name.startsWith(id + '.') ||
@@ -216,12 +271,13 @@ function verifyPackage(lock: Lock, authority: Trust): VerifiedPackage {
     if (operation.policy !== 'standard-v1' || (operation.effect !== 'read' && operation.effect !== 'durable'))
       return fail('core_upgrade_required', `Unsupported contract effect or policy in ${operation.name}`);
     names.add(operation.name);
-    try {
-      ajv.compile(operation.inputSchema);
-      ajv.compile(operation.outputSchema);
-    } catch {
-      return fail('contract_descriptor_invalid', `Invalid JSON schema for ${operation.name}`);
-    }
+    schemas.push(operation.inputSchema, operation.outputSchema);
+  }
+  boundedSchemas(schemas);
+  const ajv = new Ajv({ strict: true });
+  for (const schema of schemas) {
+    try { ajv.compile(schema); }
+    catch { return fail('contract_descriptor_invalid', `Invalid JSON schema in ${manifest.id}`); }
   }
   return { lock, manifest, descriptor: { selector: manifest.contract, operations: descriptor.operations, changeEvents: descriptor.changeEvents } };
 }
@@ -287,7 +343,8 @@ function validateGeneration(locks: Lock[], dependants: Iterable<Dependant>, prev
     for (const req of p.manifest.contractDependencies ?? []) {
       const old = previous?.get(req.packageId);
       const next = packages.get(req.packageId);
-      if (old && next?.descriptor.selector.digest !== old.contract.digest)
+      const effective = builtinSatisfies(req) ? contractDescriptor(req.id)?.selector.digest : next?.descriptor.selector.digest;
+      if (old && effective !== old.contract.digest)
         return fail('contract_dependency_conflict', `Disable dependant ${p.manifest.id} before changing its pinned definition`);
     }
   }
@@ -319,8 +376,8 @@ export function preflightContracts(locks: Lock[], dependants: Iterable<Dependant
         if (old.id === manifest.id && (old.publisher !== manifest.publisher ||
             old.contract.id !== selector.id || old.contract.major !== selector.major ||
             (old.version === manifest.version && (pkg.lock.manifestBytes !== lock.manifestBytes ||
-              canonical([pkg.lock.source.repo, pkg.lock.source.path, pkg.lock.source.commit]) !==
-              canonical([lock.source.repo, lock.source.path, lock.source.commit])))))
+              canonical([pkg.lock.source.repo.toLowerCase(), pkg.lock.source.path, pkg.lock.source.commit]) !==
+              canonical([lock.source.repo.toLowerCase(), lock.source.path, lock.source.commit])))))
           return fail('contract_release_conflict', `Contract release identity changed for ${manifest.id}`);
         if (old.contract.id === selector.id && old.contract.major === selector.major &&
             old.contract.revision === selector.revision && old.contract.digest !== selector.digest)
@@ -332,30 +389,74 @@ export function preflightContracts(locks: Lock[], dependants: Iterable<Dependant
 }
 
 let active = new Map<string, VerifiedPackage>();
-export const activeContractPackages = () => active;
-let recoveryError: string | undefined;
-export function contractInventory() {
-  return currentLocks().map(lock => ({ lock, manifest: parseManifest(lock.manifestBytes), error: recoveryError }));
-}
+let recoveryErrors = new Map<string, string>();
+let trustStamp: string | undefined;
 
-function publish(next: Map<string, VerifiedPackage>) {
-  publishContractPackages([...next.values()].filter(pkg => pkg.lock.enabled).map(pkg => pkg.descriptor));
-  active = next;
-  recoveryError = undefined;
-}
-
-export function recoverContracts() {
-  publish(new Map());
-  if (!currentLocks().length) return;
+function authorityStamp() {
   try {
-    publish(validateGeneration(currentLocks(), []));
+    const stat = fs.lstatSync(path.join(config.dataDir, contractTrustFilename), { bigint: true });
+    return `${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`;
   } catch (error) {
-    recoveryError = (error as Error).message;
-    console.error(`[contracts] Committed packages unavailable: ${recoveryError}`);
+    return (error as NodeJS.ErrnoException).code ?? 'unavailable';
   }
 }
 
+export function activeContractPackages() {
+  if ((active.size || recoveryErrors.size) && authorityStamp() !== trustStamp) recoverContracts();
+  return active;
+}
+
+export function contractInventory() {
+  activeContractPackages();
+  return currentLocks().map(lock => {
+    const manifest = parseManifest(lock.manifestBytes);
+    return { lock, manifest, error: recoveryErrors.get(manifest.id) };
+  });
+}
+
+function publish(next: Map<string, VerifiedPackage>, errors = new Map<string, string>()) {
+  publishContractPackages([...next.values()].filter(pkg => pkg.lock.enabled).map(pkg => pkg.descriptor), activeContractPackages);
+  active = next;
+  recoveryErrors = errors;
+}
+
+export function recoverContracts() {
+  trustStamp = authorityStamp();
+  const locks = currentLocks();
+  const next = new Map<string, VerifiedPackage>();
+  const errors = new Map<string, string>();
+  let authority: Trust | undefined;
+  let trustError: unknown;
+  try { authority = locks.length ? trust() : emptyTrust; }
+  catch (error) { trustError = error; }
+  for (const lock of locks) {
+    const id = parseManifest(lock.manifestBytes).id;
+    try {
+      if (!authority) throw trustError;
+      const verified = verifyPackage(lock, authority);
+      next.set(id, verified);
+    } catch (error) {
+      errors.set(id, (error as Error).message);
+    }
+  }
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [id, pkg] of next) {
+      if (!pkg.lock.enabled) continue;
+      try { requireContractDependencies(pkg.manifest, next); }
+      catch (error) {
+        next.delete(id);
+        errors.set(id, (error as Error).message);
+        changed = true;
+      }
+    }
+  }
+  publish(next, errors);
+}
+
 export function commitContracts(expected: number, locks: Lock[], dependants: Iterable<Dependant>) {
+  const verifiedStamp = authorityStamp();
   db.exec('BEGIN IMMEDIATE');
   let next: Map<string, VerifiedPackage>;
   try {
@@ -367,6 +468,8 @@ export function commitContracts(expected: number, locks: Lock[], dependants: Ite
       run('INSERT INTO contract_generations(packages) VALUES (?)', bytes);
       run('UPDATE active_contract_generation SET generation = last_insert_rowid() WHERE singleton = 1');
     }
+    if (authorityStamp() !== verifiedStamp)
+      return fail('plugin_plan_stale', 'Contract authority changed. Review a new preview.');
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
@@ -374,6 +477,7 @@ export function commitContracts(expected: number, locks: Lock[], dependants: Ite
   }
   // Contracts are data. The synchronous publication has no setup or await
   // window, and preflight refuses to invalidate any enabled provider's pin.
+  trustStamp = verifiedStamp;
   publish(next);
 }
 

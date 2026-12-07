@@ -502,7 +502,10 @@ The descriptor uses the manifest's `id` (contract ID), `major` and `revision`,
 a `changeEvents` boolean, and an `operations` array. Each operation has a name
 prefixed with the contract ID and a dot, the contract ID as its `category`,
 an `inputSchema` and `outputSchema`, a `policy` and an `effect`.
-New packages use `standard-v1` with `read` or `durable`. Schemas are inline.
+New packages use `standard-v1` with `read` or `durable`. Schemas are inline
+and use a bounded subset of JSON Schema Draft 7. References may point to
+nonrecursive definitions in the same schema. Schema nesting, expanded references,
+and alternatives count toward the compilation budget.
 
 The instance operator provisions `contract-trust.json` in the data directory.
 `publishers` contains records with `id`, `key` (an Ed25519 public key in
@@ -528,3 +531,8 @@ enabled dependants before disabling, uninstalling or rolling back a package.
 An instance administrator can restore the previous package release with
 `POST /api/admin/plugins/{id}/rollback`. Rollback rechecks trust and dependency
 locks.
+
+Provider lifecycle actions can return `contract_binding_busy` while a call
+owns the binding. For providers that cannot enumerate resumable uploads, the
+host keeps the binding through 30 minutes of inactivity after the most recent
+upload operation. Retry the lifecycle action after the binding becomes idle.

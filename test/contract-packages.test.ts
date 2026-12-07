@@ -12,18 +12,19 @@ process.env.SWITCHBOARD_DATA_DIR = root;
 process.env.SWITCHBOARD_SHARED_CONTRACTS = '1';
 process.env.SWITCHBOARD_WATCH_PLUGINS = 'false';
 
-const { initDb } = await import('../server/db.ts');
-const { initKey } = await import('../server/crypto.ts');
+const { initDb, run } = await import('../server/db.ts');
+const { initKey, encrypt } = await import('../server/crypto.ts');
 const { canonical } = await import('../server/contracts/store.ts');
-const { resolveContract } = await import('../server/contracts/registry.ts');
+const { contractDescriptor, resolveContract } = await import('../server/contracts/registry.ts');
 const { plugins } = await import('../server/plugins/manager.ts');
 const { activeGeneration } = await import('../server/plugins/contract-packages.ts');
-const { applyPlan, install, previewInstall, previewInstalls, rollbackContract, uninstall } = await import('../server/plugins/github.ts');
+const { applyPlan, install, previewInstall, previewInstalls, rollbackContract, uninstall, update } = await import('../server/plugins/github.ts');
 
 const key = generateKeyPairSync('ed25519');
 const publishers = [{ id: 'example', prefixes: ['example'], key: key.publicKey.export({ type: 'spki', format: 'pem' }) }];
 const releases: { release: object; signature: string }[] = [];
 const archives = new Map<string, Buffer>();
+const deniedCommits = new Set<string>();
 const sha = (bytes: string) => createHash('sha256').update(bytes).digest('hex');
 const trustFile = path.join(root, 'contract-trust.json');
 const repo = 'example/contracts';
@@ -33,6 +34,8 @@ const saveTrust = (trusted = releases, authority = publishers) =>
 async function fixture(sequence: number, options: {
   id?: string; revision?: number; version?: string; manifest?: object;
   operation?: object; descriptor?: object; alter?: boolean; executable?: boolean;
+  builtin?: NonNullable<ReturnType<typeof contractDescriptor>>;
+  replaceWithExecutable?: boolean;
 } = {}) {
   const id = options.id ?? 'example-notes';
   const major = 1;
@@ -43,23 +46,28 @@ async function fixture(sequence: number, options: {
     name: id + '.notes.list', category: id, policy: 'standard-v1', effect: 'read',
     inputSchema: { type: 'object' }, outputSchema: { type: 'object' }, ...options.operation,
   }];
-  const descriptor = JSON.stringify({ id, major, revision, operations, changeEvents: false, ...options.descriptor });
+  const builtin = options.builtin;
+  const descriptor = builtin ? JSON.stringify({
+    id: builtin.selector.id, major, revision, operations: builtin.operations, changeEvents: builtin.changeEvents,
+  }) : JSON.stringify({ id, major, revision, operations, changeEvents: false, ...options.descriptor });
   const digest = sha(descriptor);
-  const selector = { id, major, revision, digest };
+  const selector = { id: builtin?.selector.id ?? id, major, revision, digest };
+  const publisher = builtin ? 'switchboard' : 'example';
   const manifest = JSON.stringify({
-    kind: 'contract', format: 1, id, name: id, version, publisher: 'example',
+    kind: 'contract', format: 1, id, name: id, version, publisher,
     contract: selector, descriptor: 'descriptor.json', requiresFeatures: ['shared-contracts-v1'], ...options.manifest,
   });
   const release = {
-    publisher: 'example', packageId: id, version, repo, commit, path: '',
+    publisher, packageId: id, version, repo, commit, path: '',
     manifestDigest: sha(manifest), descriptorDigest: digest,
   };
   releases.push({ release, signature: sign(null, Buffer.from(canonical(release)), key.privateKey).toString('base64') });
   const folder = path.join(root, commit);
   fs.mkdirSync(folder);
-  fs.writeFileSync(path.join(folder, 'plugin.json'), manifest);
+  fs.writeFileSync(path.join(folder, 'plugin.json'), options.replaceWithExecutable
+    ? JSON.stringify({ id, version, name: id }) : manifest);
   fs.writeFileSync(path.join(folder, 'descriptor.json'), options.alter ? descriptor + '\n' : descriptor);
-  if (options.executable) fs.writeFileSync(path.join(folder, 'index.ts'), 'throw Error("executed data package");');
+  if (options.executable || options.replaceWithExecutable) fs.writeFileSync(path.join(folder, 'index.ts'), 'throw Error("executed data package");');
   const archive = folder + '.tgz';
   await tar.c({ cwd: root, gzip: true, file: archive }, [commit]);
   archives.set(commit, fs.readFileSync(archive));
@@ -71,7 +79,7 @@ const fetchBefore = globalThis.fetch;
 before(async () => {
   globalThis.fetch = async (input) => {
     const match = /^https:\/\/api\.github\.com\/repos\/example\/contracts\/(commits|tarball)\/([a-f0-9]{40})$/.exec(String(input));
-    if (!match || !archives.has(match[2])) return new Response('Not found', { status: 404 });
+    if (!match || !archives.has(match[2]) || (match[1] === 'commits' && deniedCommits.has(match[2]))) return new Response('Not found', { status: 404 });
     return new Response(match[1] === 'commits' ? match[2] : new Uint8Array(archives.get(match[2])!));
   };
   initKey();
@@ -231,6 +239,222 @@ test('provider preflight checks typed dependencies before importing an executabl
   assert.equal(fs.readFileSync(marker, 'utf8'), 'started');
   await assert.rejects(uninstall(requirement.packageId), { code: 'contract_dependency_missing' });
   await uninstall(providerId);
+});
+
+test('late transitive ranges reconsider automatic releases but preserve explicit pins', async () => {
+  const lower = await fixture(23, { id: 'example-leaf', version: '1.0.0' });
+  const upper = await fixture(24, { id: lower.id, version: '1.1.0' });
+  const edge = { packageId: lower.id, id: lower.id, major: 1, range: '^1.0.0', digests: [lower.selector.digest] };
+  const branch = await fixture(25, { id: 'example-branch', manifest: { contractDependencies: [{ ...edge, range: '<1.1.0' }] } });
+  const root = await fixture(26, { id: 'example-tree', manifest: { contractDependencies: [
+    edge, { ...edge, packageId: branch.id, id: branch.id, digests: [branch.selector.digest] },
+  ] } });
+  await assert.rejects(previewInstalls([
+    { ...root.request, expectedId: root.id }, { ...upper.request, expectedId: upper.id },
+  ]), { code: 'contract_dependency_conflict' });
+  const plan = await previewInstall(root.request);
+  assert.equal(plan.changes.find(change => change.id === lower.id)?.version, '1.0.0');
+  await applyPlan(plan.planId);
+  for (const item of [root, branch, lower]) await uninstall(item.id);
+});
+
+test('trust coordinates prevent an altered contract archive from reaching executable setup', async () => {
+  const item = await fixture(27, { id: 'example-kind', replaceWithExecutable: true });
+  await assert.rejects(install(item.request), { code: 'contract_package_invalid' });
+  const active = plugins.get('example-notes');
+  const dir = path.join(root, 'plugins', active.id);
+  fs.mkdirSync(dir);
+  const marker = path.join(root, 'collision-started');
+  fs.writeFileSync(path.join(dir, 'plugin.json'), JSON.stringify({ id: active.id, name: active.id, version: '1.0.0' }));
+  fs.writeFileSync(path.join(dir, 'index.ts'),
+    `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(marker)}, 'started'); export default () => ({});`);
+  const bootRoot = path.join(root, 'collision-boot');
+  fs.mkdirSync(bootRoot);
+  run('VACUUM INTO ?', path.join(bootRoot, 'switchboard.db'));
+  fs.cpSync(path.join(root, 'plugins'), path.join(bootRoot, 'plugins'), { recursive: true });
+  fs.copyFileSync(trustFile, path.join(bootRoot, 'contract-trust.json'));
+  const boot = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { initDb } from './server/db.ts';
+    import { initKey } from './server/crypto.ts';
+    import { plugins } from './server/plugins/manager.ts';
+    initDb(); initKey();
+    await plugins.start();
+    if (plugins.plugins.get(${JSON.stringify(active.id)})?.status !== 'blocked' ||
+        plugins.list().filter(plugin => plugin.id === ${JSON.stringify(active.id)}).length !== 1) process.exitCode = 1;
+    await plugins.stop();
+  `], { env: { ...process.env, SWITCHBOARD_DATA_DIR: bootRoot }, encoding: 'utf8' });
+  assert.equal(boot.status, 0, boot.stdout + boot.stderr);
+  assert.equal(fs.existsSync(marker), false);
+  await plugins.reload([active.id]);
+  assert.equal(fs.existsSync(marker), false);
+  assert.equal(plugins.plugins.get(active.id)?.status, 'blocked');
+  assert.equal(plugins.get(active.id).manifest.kind, 'contract');
+  fs.rmSync(dir, { recursive: true });
+  await plugins.reload([active.id]);
+});
+
+test('apply rechecks repository access at the exact commit and bounds schema compilation', async () => {
+  const ordinary = await fixture(28, { id: 'example-access' });
+  const plan = await previewInstall(ordinary.request);
+  deniedCommits.add(ordinary.request.ref);
+  await assert.rejects(applyPlan(plan.planId), /inaccessible/);
+  deniedCommits.delete(ordinary.request.ref);
+  const before = activeGeneration();
+  let nested: object = { type: 'string' };
+  for (let i = 0; i < 13; i++) nested = { type: 'object', properties: { sub: nested } };
+  const excessive = await fixture(29, { id: 'example-deep', operation: { inputSchema: nested } });
+  await assert.rejects(install(excessive.request), { code: 'contract_descriptor_invalid' });
+  assert.deepEqual(activeGeneration(), before);
+
+  await install(ordinary.request);
+  const updated = await fixture(33, { id: ordinary.id, revision: 2 });
+  await install(updated.request);
+  deniedCommits.add(ordinary.request.ref);
+  await assert.rejects(rollbackContract(ordinary.id, {}), /inaccessible/);
+  assert.equal(plugins.get(ordinary.id).manifest.version, '1.0.2');
+  deniedCommits.delete(ordinary.request.ref);
+  await rollbackContract(ordinary.id, {});
+  await uninstall(ordinary.id);
+});
+
+test('a provider can keep the exact trusted built-in when a coalesced package is removed', async () => {
+  const builtin = contractDescriptor('messaging')!;
+  const pkg = await fixture(30, { id: 'contract-messaging-v1', builtin, version: '1.0.0' });
+  publishers.push({ ...publishers[0], id: 'switchboard', prefixes: ['messaging'] });
+  saveTrust();
+  await install(pkg.request);
+  assert.equal(resolveContract(pkg.selector), builtin);
+
+  const id = 'example-fallback';
+  const commit = 'd'.repeat(40);
+  const dir = path.join(root, commit);
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, 'plugin.json'), JSON.stringify({
+    id, name: id, version: '1.0.0', contractDependencies: [{
+      packageId: pkg.id, id: 'messaging', major: 1, range: '^1.0.0', digests: [pkg.selector.digest],
+    }],
+  }));
+  fs.writeFileSync(path.join(dir, 'index.ts'), 'export default () => ({});');
+  const archive = dir + '.tgz';
+  await tar.c({ cwd: root, gzip: true, file: archive }, [commit]);
+  archives.set(commit, fs.readFileSync(archive));
+  await install({ repo, ref: commit, channel: 'branch' });
+  const instance = plugins.get(id).instance;
+  await uninstall(pkg.id);
+  assert.equal(plugins.get(id).instance, instance);
+  assert.equal(resolveContract(pkg.selector), builtin);
+  await uninstall(id);
+});
+
+function gate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+test('a live write fences provider disposal and trust revocation stops a pending effect or replay', async () => {
+  const { callContract } = await import('../server/contracts/engine.ts');
+  const { createUser } = await import('../server/users.ts');
+  const user = createUser('admission-fixture', 'admin');
+  const dependency = await fixture(31, { id: 'example-lease' });
+  const independent = await fixture(32, { id: 'example-independent' });
+  await install(dependency.request);
+  await install(independent.request);
+  const provider = 'example-live';
+  const hooks = { writes: 0, disposed: 0, before: async () => {}, invoke: async () => {} };
+  const globals = globalThis as typeof globalThis & { switchboardAdmissionFixture?: typeof hooks };
+  globals.switchboardAdmissionFixture = hooks;
+  const commit = 'f'.repeat(40);
+  const dir = path.join(root, commit);
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, 'plugin.json'), JSON.stringify({
+    id: provider, name: provider, version: '1.0.0', contractDependencies: [{
+      packageId: dependency.id, id: dependency.id, major: 1, range: '^1.0', digests: [dependency.selector.digest],
+    }],
+  }));
+  fs.writeFileSync(path.join(dir, 'index.ts'), `
+    const hooks = globalThis.switchboardAdmissionFixture;
+    export default () => ({
+      dispose: () => { hooks.disposed++; },
+      services: [{ id: '${provider}', name: 'Admission fixture', baseUrl: 'https://fixture.invalid',
+        authMethods: [{ id: 'fixture', connect() {}, authorize() {} }],
+        contracts: {
+          version: 1,
+          async available() { await hooks.before(); return ['messaging.messages.send']; },
+          operations: { 'messaging.messages.send': {
+            category: 'messaging', readOnly: false, inputSchema: {}, outputSchema: {},
+            async invoke() { await hooks.invoke(); hooks.writes++; return { status: 'accepted', resourceId: 'message' }; },
+          } },
+        },
+      }],
+    });
+  `);
+  const archive = dir + '.tgz';
+  await tar.c({ cwd: root, gzip: true, file: archive }, [commit]);
+  archives.set(commit, fs.readFileSync(archive));
+  const request = { repo, ref: commit, channel: 'branch' as const };
+  await install(request);
+  run(`INSERT INTO connections(id,user_id,service_id,method_id,name,config_enc,credentials_enc,status,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?)`, provider, user.id, provider, 'fixture', provider, encrypt({}), encrypt({}), 'ok', Date.now(), Date.now());
+  const call = (idempotencyKey: string) => callContract(
+    { user, principal: 'fixture', check() {} }, provider,
+    { operation: 'messaging.messages.send', arguments: { conversationId: 'fixture', text: 'hello' }, idempotencyKey },
+    new AbortController().signal, undefined,
+    { state: () => ({ status: 'idle', lastSuccess: null, nextAllowed: 0 }), pauseAuthentication() {} },
+  );
+
+  const entered = gate();
+  const finish = gate();
+  hooks.invoke = async () => { entered.resolve(); await finish.promise; };
+  const pending = call('first');
+  await Promise.race([entered.promise, pending]);
+  const original = plugins.service(provider);
+  const busy = { code: 'contract_binding_busy' };
+  await assert.rejects(plugins.setEnabled(provider, false), busy);
+  await assert.rejects(plugins.reload([provider]), busy);
+  await assert.rejects(update(provider, { ref: commit }), busy);
+  await assert.rejects(uninstall(provider), busy);
+  assert.equal(plugins.service(provider), original);
+  assert.equal(hooks.disposed, 0);
+  finish.resolve();
+  assert.equal((await pending).result.status, 'accepted');
+  await plugins.reload([provider]);
+  assert.equal(hooks.disposed, 1);
+  assert.equal((await call('first')).result.status, 'accepted');
+  assert.equal(hooks.writes, 1);
+
+  const awaitingAuthority = gate();
+  const resume = gate();
+  let checks = 0;
+  hooks.before = async () => {
+    if (++checks === 2) { awaitingAuthority.resolve(); await resume.promise; }
+  };
+  const revoked = call('blocked');
+  await Promise.race([awaitingAuthority.promise, revoked]);
+  saveTrust(releases.filter(entry => (entry.release as { packageId: string }).packageId !== dependency.id));
+  resume.resolve();
+  await assert.rejects(revoked, /contract_binding_unavailable/);
+  await assert.rejects(call('first'), /contract_binding_unavailable/);
+  assert.equal(resolveContract(dependency.selector), undefined);
+  assert.ok(resolveContract(independent.selector));
+  assert.equal(hooks.writes, 1);
+
+  saveTrust();
+  hooks.before = async () => {};
+  assert.equal((await call('first')).result.status, 'accepted');
+  await uninstall(provider);
+  await uninstall(dependency.id);
+  await uninstall(independent.id);
+  delete globals.switchboardAdmissionFixture;
+});
+
+test('a legacy upload retains its provider through the idle window between calls', async t => {
+  const { fenceContracts, retainUploadBinding } = await import('../server/contracts/admission.ts');
+  const clock = t.mock.method(Date, 'now', () => 10_000);
+  retainUploadBinding('upload-fixture');
+  await assert.rejects(fenceContracts(['upload-fixture'], async () => {}), { code: 'contract_binding_busy' });
+  clock.mock.mockImplementation(() => 10_000 + 30 * 60_000);
+  await fenceContracts(['upload-fixture'], async () => {});
 });
 
 test('process interruption on either side of the active pointer commit recovers a complete generation', () => {

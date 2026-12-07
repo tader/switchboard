@@ -1,3 +1,4 @@
+import { plugins } from '../plugins/manager.ts';
 import { normalizePeerContract } from "./peer-view.ts";
 import { ContractValidators } from "./validation.ts";
 import { db } from "../db.ts";
@@ -42,6 +43,25 @@ export interface ContractView {
   filesystem?: { version: 1; revision: number };
   operations: OperationView[];
 }
+async function withContractBinding<T>(
+  row: ReturnType<typeof getConnectionRow>,
+  fn: (check: () => void) => Promise<T>,
+): Promise<T> {
+  if (row.peer_id) return fn(() => {});
+  const release = plugins.admitServiceContract(row.service_id);
+  try {
+    const original = plugins.service(row.service_id);
+    const check = () => {
+      if (!original || plugins.service(row.service_id) !== original)
+        throw new HttpError(403, "contract_binding_unavailable");
+    };
+    check();
+    const result = await fn(check);
+    check();
+    return result;
+  } finally { release(); }
+}
+
 export async function describeContract(
   access: WebSocketAccess,
   ref: string,
@@ -51,6 +71,14 @@ export async function describeContract(
 ): Promise<ContractView> {
   const row = getConnectionRow(access.user.id, ref);
   access.check(row.id);
+  return withContractBinding(row, check =>
+    describeContractOnBinding(access, row, signal, caller, operation, check));
+}
+
+async function describeContractOnBinding(
+  access: WebSocketAccess, row: ReturnType<typeof getConnectionRow>,
+  signal: AbortSignal, caller: Caller | undefined, operation: string | undefined, checkBinding: () => void,
+) {
   if (row.peer_id) {
     const view = await requestPeer<ContractView>(
       row.peer_id,
@@ -74,6 +102,7 @@ export async function describeContract(
   const names = (await definition.available(conn)).filter((n) =>
     bindLegacyOperation(definition, n) !== undefined,
   );
+  checkBinding();
   if (operation && !names.includes(operation))
     throw new HttpError(403, "operation_not_available");
   access.check(row.id);
@@ -138,6 +167,14 @@ function filesystemScope(access: WebSocketAccess, connection: string, forwardedS
 export async function authorizeFilesystem(access: WebSocketAccess, ref: string, operation: string, args: any, signal: AbortSignal, forwardedScope?: string) {
   const row = getConnectionRow(access.user.id, ref);
   access.check(row.id);
+  return withContractBinding(row, check =>
+    authorizeFilesystemOnBinding(access, row, operation, args, signal, forwardedScope, check));
+}
+
+async function authorizeFilesystemOnBinding(
+  access: WebSocketAccess, row: ReturnType<typeof getConnectionRow>, operation: string,
+  args: any, signal: AbortSignal, forwardedScope: string | undefined, checkBinding: () => void,
+) {
   if (signal.aborted) throw new HttpError(499, "request_cancelled");
   const descriptor = legacyOperation(operation)?.operation;
   if (descriptor?.policy !== "filesystem-v1") throw new HttpError(400, "invalid_contract_arguments");
@@ -154,6 +191,7 @@ export async function authorizeFilesystem(access: WebSocketAccess, ref: string, 
     if (!op?.authorize) throw new HttpError(502, "invalid_contract_response");
     validate(op.inputSchema, args);
     if (op.inputConstraints) validate(await op.inputConstraints(conn), args);
+    checkBinding();
     await op.authorize(args, { connection: conn, signal, callerScope });
   }
   access.check(row.id);
@@ -169,6 +207,15 @@ export async function callContract(
 ): Promise<{ status: 200 | 202; result: any }> {
   const row = getConnectionRow(access.user.id, ref);
   access.check(row.id);
+  return withContractBinding(row, check =>
+    callContractOnBinding(access, row, input, signal, caller, auth, forwardedScope, check));
+}
+
+async function callContractOnBinding(
+  access: WebSocketAccess, row: ReturnType<typeof getConnectionRow>, input: any, signal: AbortSignal,
+  caller: Caller | undefined, auth: Pick<ContractCollectors, "state" | "pauseAuthentication">,
+  forwardedScope: string | undefined, checkBinding: () => void,
+): Promise<{ status: 200 | 202; result: any }> {
   const binding = typeof input?.operation === "string" && legacyOperation(input.operation);
   if (!binding) throw badRequest("Operation required");
   const descriptor = binding.operation;
@@ -197,6 +244,7 @@ export async function callContract(
   const checkAccess = () => authorizeFilesystem(access, row.id, input.operation, args, signal, forwardedScope);
   if (filesystem) await checkAccess();
   access.check(row.id);
+  checkBinding();
   const store = new ContractStore(db);
   if (!readOnly) {
     if (auth.state(row.id).status === "auth_required")
@@ -214,6 +262,7 @@ export async function callContract(
         await checkAccess();
         if (prior.httpStatus) throw rejectionError(prior);
       }
+      checkBinding();
       return { status: filesystem && prior.status === "uncertain" ? 202 : 200, result: prior };
     }
   }
@@ -263,16 +312,24 @@ export async function callContract(
       const handler = live.handler;
       providerOutputSchema = handler.outputSchema;
       access.check(row.id);
-      result = await handler.invoke(args, {
-        connection: conn,
-        signal,
-        idempotencyKey: durable ? key : undefined,
-        ...(filesystem ? { callerScope: scope, checkAccess } : {}),
-        request: async (request) => {
-          access.check(row.id);
-          return (await execute(access.user, row.id, request, signal)).response;
-        },
-      });
+      checkBinding();
+      const upload = input.operation.startsWith("filesystem.uploads.");
+      if (upload) plugins.retainUploadBinding(row.service_id);
+      try {
+        result = await handler.invoke(args, {
+          connection: conn,
+          signal,
+          idempotencyKey: durable ? key : undefined,
+          ...(filesystem ? { callerScope: scope, checkAccess } : {}),
+          request: async (request) => {
+            checkBinding();
+            access.check(row.id);
+            return (await execute(access.user, row.id, request, signal)).response;
+          },
+        });
+      } finally {
+        if (upload) plugins.retainUploadBinding(row.service_id);
+      }
     }
     completed = true;
     if (durable) result = receipt(result);
@@ -286,6 +343,7 @@ export async function callContract(
     if (durable) store.receipt(row.id, key, result);
     return { status, result };
   } catch (error: any) {
+    checkBinding();
     if (terminalAuthenticationError(error) || error?.status === 401)
       auth.pauseAuthentication(row.id);
     if (filesystem) {

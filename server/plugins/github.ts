@@ -12,7 +12,7 @@ import { type GithubSource, installedDir, plugins, upsertRow, validateManifest }
 import { communityCatalog, type PluginCatalog } from './catalog.ts';
 import { connectionOption, githubConnection, parseRepo, repositoryArchive, releaseChannel, releaseRef, resolveCommit, type GithubContext, type RepoRef, type RepositoryArchive } from './github-access.ts';
 
-import { activeGeneration, approvedContractSources, builtinSatisfies, commitContracts, currentLocks, preflightContracts, previousLocks, readContractPackage, replaceLock, requireContractDependencies } from './contract-packages.ts';
+import { activeGeneration, approvedContractSources, builtinSatisfies, commitContracts, currentLocks, isSignedContractSource, preflightContracts, previousLocks, readContractPackage, replaceLock, requireContractDependencies } from './contract-packages.ts';
 
 export { parseRepo, resolveCommit };
 export type { RepoRef, GithubContext };
@@ -87,17 +87,21 @@ function pluginFolders(root: string): string[] {
   return out;
 }
 
+function archiveSource(archive: RepositoryArchive, input: RepoRef, rel: string): GithubSource {
+  return { type: 'github', repo: input.repo, ref: input.ref, channel: releaseChannel(input),
+    path: rel.split(path.sep).join('/'), commit: archive.commit, githubConnectionId: archive.githubConnectionId };
+}
+
 function candidate(archive: RepositoryArchive, input: RepoRef, rel: string, explicit: boolean, expectedId?: string): Candidate {
+  const source = archiveSource(archive, input, rel);
+  const expectedContract = isSignedContractSource(source);
   let manifest: PluginManifest;
   try {
     manifest = JSON.parse(fs.readFileSync(path.join(archive.dir, rel, 'plugin.json'), 'utf8'));
-    validateManifest(manifest);
   } catch (e: any) { throw badRequest(`${input.repo}/${rel || 'plugin.json'}: ${e.message}`); }
+  if (expectedContract || manifest?.kind === 'contract') readContractPackage(path.join(archive.dir, rel), source);
+  validateManifest(manifest);
   if (expectedId && manifest.id !== expectedId) throw badRequest(`The plugin at ${input.repo}/${rel} now has id "${manifest.id}"; expected "${expectedId}"`);
-  const source: GithubSource = { type: 'github', repo: input.repo, ref: input.ref,
-    channel: releaseChannel(input), path: rel.split(path.sep).join('/'), commit: archive.commit,
-    githubConnectionId: archive.githubConnectionId };
-  if (manifest.kind === 'contract') readContractPackage(path.join(archive.dir, rel), source);
   return { manifest, archive, rel, explicit, source };
 }
 
@@ -123,6 +127,7 @@ function verifiedCandidates(candidates: Candidate[]) {
   }
   const packages = preflightContracts(currentLocks(), []);
   for (const c of candidates) {
+    if (isSignedContractSource(c.source)) throw stale();
     if (packages.has(c.manifest.id)) throw badRequest(`Plugin id ${c.manifest.id} belongs to a contract package`);
     const file = path.join(c.archive.dir, c.rel, 'plugin.json');
     if (JSON.stringify(JSON.parse(fs.readFileSync(file, 'utf8'))) !== JSON.stringify(c.manifest)) throw stale();
@@ -192,7 +197,8 @@ async function buildPlanNow(installations: { input: RepoRef; expectedId?: string
   try {
     for (const { input, expectedId } of installations ?? []) {
       const a = await fetchArchive(input);
-      const rels = findPlugins(a.dir, input.path);
+      const source = archiveSource(a, resolvedInputs.get(a)!, input.path ?? '');
+      const rels = isSignedContractSource(source) ? [source.path] : findPlugins(a.dir, input.path);
       if (expectedId && rels.length !== 1) throw badRequest('A community listing must identify one plugin folder');
       for (const rel of rels) add(candidate(a, resolvedInputs.get(a)!, rel, true, expectedId));
     }
@@ -282,14 +288,13 @@ async function buildPlanNow(installations: { input: RepoRef; expectedId?: string
       }
     }
     if (selected.size && [...selected.values()].every(c => c.manifest.kind === 'contract')) {
-      const inventory = plugins.list();
-      // Only fetch missing packages. Existing locks and explicit selections are
-      // pins, including disabled ones. Final preflight checks the complete graph.
-      for (const parent of selected.values()) {
+      const inventory = new Map(plugins.list().map(p => [p.id, p]));
+      let attempts = 0;
+      const solve = async (choices: Map<string, Candidate>): Promise<Map<string, Candidate> | undefined> => {
         const edges = new Map<string, ContractRequirement[]>();
         for (const manifest of [
-          ...inventory.filter(p => p.enabled && !selected.has(p.id)).map(p => p.manifest),
-          ...[...selected.values()].filter(c => inventory.find(p => p.id === c.manifest.id)?.enabled !== false).map(c => c.manifest),
+          ...[...inventory.values()].filter(p => p.enabled && !choices.has(p.id)).map(p => p.manifest),
+          ...[...choices.values()].filter(c => inventory.get(c.manifest.id)?.enabled !== false).map(c => c.manifest),
         ]) {
           for (const edge of manifest.contractDependencies ?? []) {
             if (builtinSatisfies(edge)) continue;
@@ -298,25 +303,37 @@ async function buildPlanNow(installations: { input: RepoRef; expectedId?: string
             edges.set(edge.packageId, requirements);
           }
         }
-        for (const request of parent.manifest.contractDependencies ?? []) {
-          const requirements = edges.get(request.packageId);
-          if (!requirements || selected.has(request.packageId) || inventory.some(p => p.id === request.packageId)) continue;
-          const sources = approvedContractSources(requirements).sort((a, b) => rcompare(a.version, b.version));
-          const source = sources[0];
-          if (!source) continue;
+        let missing: ContractRequirement[] | undefined;
+        for (const [id, requirements] of edges) {
+          const chosen = choices.get(id);
+          if (chosen && !chosen.explicit) {
+            const selector = (chosen.manifest as PluginManifest & { contract: ContractSelector }).contract;
+            if (requirements.some(edge => selector.id !== edge.id || selector.major !== edge.major ||
+                !edge.digests.includes(selector.digest) || !satisfies(chosen.manifest.version, edge.range))) return;
+          }
+          if (!chosen && !inventory.has(id)) missing ??= requirements;
+        }
+        if (!missing) return choices;
+        const sources = approvedContractSources(missing).sort((a, b) => rcompare(a.version, b.version));
+        for (const source of sources) {
           if (sources.some(other => other !== source && other.version === source.version &&
               (other.commit !== source.commit || other.path !== source.path || other.repo !== source.repo)))
             throw badRequest(`Multiple signed sources claim ${source.packageId} ${source.version}`);
-          if (selected.size >= 32) throw badRequest('Too many contract dependencies');
+          if (++attempts > 64 || choices.size >= 32) throw badRequest('Contract dependency resolution exceeds its search limit');
           const input = { ...parseRepo(source.repo, source.commit, source.path || undefined), channel: 'branch' as const };
           if ((input.path ?? '') !== source.path || input.repo !== source.repo) throw badRequest('Invalid signed contract source');
-          const archive = await fetchArchive(input, parent.archive.access);
+          const archive = await fetchArchive(input, ctx);
           if (archive.commit !== source.commit) throw stale();
-          const dep = candidate(archive, resolvedInputs.get(archive)!, source.path, false, request.packageId);
-          if (dep.manifest.kind !== 'contract') throw badRequest(`Signed source must provide a contract package for ${request.packageId}`);
-          add(dep);
+          const dep = candidate(archive, resolvedInputs.get(archive)!, source.path, false, source.packageId);
+          if (dep.manifest.kind !== 'contract') throw badRequest(`Signed source must provide a contract package for ${source.packageId}`);
+          const solution = await solve(new Map(choices).set(dep.manifest.id, dep));
+          if (solution) return solution;
         }
-      }
+      };
+      const solution = await solve(selected);
+      if (solution) for (const choice of solution.values()) add(choice);
+      // The final authoritative preflight reports the failing edge when no
+      // complete solution satisfies the selected and installed pins.
     }
     for (const c of selected.values()) final.set(c.manifest.id, c.manifest);
     const changed = new Set(selected.keys());
@@ -395,43 +412,51 @@ async function applyPlanNow(planId: string, ctx: GithubContext, reload: (ids: st
   let placed = false;
   try {
     // Recheck explicit/successful saved connections before code can be installed.
-    for (const c of plan.candidates) if (c.source.githubConnectionId) {
-      if (!ctx.user) throw badRequest('The GitHub connection is no longer accessible');
-      githubConnection(ctx.user.id, c.source.githubConnectionId);
+    for (const c of plan.candidates) {
+      if (c.source.githubConnectionId) {
+        if (!ctx.user) throw badRequest('The GitHub connection is no longer accessible');
+        githubConnection(ctx.user.id, c.source.githubConnectionId);
+      }
+      if (c.manifest.kind === 'contract') await recheckContractSource(c.source, ctx);
     }
+    if (snapshot() !== plan.snapshot) throw stale();
     const locks = verifiedCandidates(plan.candidates);
     if (locks) {
       if (contractFingerprint(locks) !== plan.contractFingerprint) throw stale();
       commitContracts(plan.contractGeneration, locks, plugins.plugins.values());
       return { ids, changes };
     }
-    for (const id of ids) {
-      const dest = path.join(installedDir(), id);
-      const backup = path.join(installedDir(), `.${id}.previous-${randomToken(8)}`);
-      const existed = fs.existsSync(dest);
-      backups.push({ id, backup, existed, row: one('SELECT * FROM plugins WHERE id = ?', id) });
-      if (existed) fs.cpSync(dest, backup, { recursive: true });
-    }
-    placed = true;
-    for (const c of plan.candidates) place(c);
-    await reload(ids);
-    for (const id of new Set([...ids, ...activeBefore])) {
-      const p = plugins.get(id);
-      if (p.status === 'error' || (p.enabled && p.status !== 'active')) throw badRequest(`Could not activate ${id}: ${p.error ?? p.status}`);
-    }
-    return { ids, changes };
-  } catch (e) {
-    if (placed) {
-      for (const b of backups) {
-        plugins.quiet(b.id, 10_000);
-        fs.rmSync(path.join(installedDir(), b.id), { recursive: true, force: true });
-        if (b.existed) fs.renameSync(b.backup, path.join(installedDir(), b.id));
-        if (b.row) run('UPDATE plugins SET enabled = ?, source = ?, settings_enc = ?, installed_at = ?, updated_at = ? WHERE id = ?', b.row.enabled, b.row.source, b.row.settings_enc, b.row.installed_at, b.row.updated_at, b.id);
-        else run('DELETE FROM plugins WHERE id = ?', b.id);
+    return await plugins.fenceLifecycle(ids, async () => {
+      try {
+        for (const id of ids) {
+          const dest = path.join(installedDir(), id);
+          const backup = path.join(installedDir(), `.${id}.previous-${randomToken(8)}`);
+          const existed = fs.existsSync(dest);
+          backups.push({ id, backup, existed, row: one('SELECT * FROM plugins WHERE id = ?', id) });
+          if (existed) fs.cpSync(dest, backup, { recursive: true });
+        }
+        placed = true;
+        for (const c of plan.candidates) place(c);
+        await reload(ids);
+        for (const id of new Set([...ids, ...activeBefore])) {
+          const p = plugins.get(id);
+          if (p.status === 'error' || (p.enabled && p.status !== 'active')) throw badRequest(`Could not activate ${id}: ${p.error ?? p.status}`);
+        }
+        return { ids, changes };
+      } catch (e) {
+        if (placed) {
+          for (const b of backups) {
+            plugins.quiet(b.id, 10_000);
+            fs.rmSync(path.join(installedDir(), b.id), { recursive: true, force: true });
+            if (b.existed) fs.renameSync(b.backup, path.join(installedDir(), b.id));
+            if (b.row) run('UPDATE plugins SET enabled = ?, source = ?, settings_enc = ?, installed_at = ?, updated_at = ? WHERE id = ?', b.row.enabled, b.row.source, b.row.settings_enc, b.row.installed_at, b.row.updated_at, b.id);
+            else run('DELETE FROM plugins WHERE id = ?', b.id);
+          }
+          await reload(ids);
+        }
+        throw e;
       }
-      await reload(ids);
-    }
-    throw e;
+    });
   } finally {
     for (const b of backups) fs.rmSync(b.backup, { recursive: true, force: true });
     cleanup(plan);
@@ -493,21 +518,27 @@ export async function uninstall(id: string) {
       return;
     }
     if (p.origin !== 'installed') throw badRequest('Built-in plugins cannot be removed; disable them instead');
-    plugins.quiet(id);
-    fs.rmSync(p.dir, { recursive: true, force: true });
-    run('UPDATE plugins SET source = NULL, installed_at = NULL, updated_at = NULL WHERE id = ?', id);
-    await reload([id]);
+    await plugins.fenceLifecycle([id], async () => {
+      plugins.quiet(id);
+      fs.rmSync(p.dir, { recursive: true, force: true });
+      run('UPDATE plugins SET source = NULL, installed_at = NULL, updated_at = NULL WHERE id = ?', id);
+      await reload([id]);
+    });
   });
+}
+
+async function recheckContractSource(source: GithubSource, ctx: GithubContext) {
+  const commit = await resolveCommit(source.repo, source.commit, { ...ctx, githubConnectionId: source.githubConnectionId });
+  if (commit !== source.commit) throw stale();
 }
 
 export function rollbackContract(id: string, ctx: GithubContext) {
   return plugins.serial(async () => {
     const target = previousLocks(id).find(lock => JSON.parse(lock.manifestBytes).id === id);
-    const connection = target?.source.githubConnectionId;
-    if (connection) {
-      if (!ctx.user) throw badRequest('The GitHub connection is no longer accessible');
-      githubConnection(ctx.user.id, connection);
-    }
+    if (!target) throw badRequest('No previous contract release');
+    if (target.source.githubConnectionId && !ctx.user)
+      throw badRequest('The GitHub connection is no longer accessible');
+    await recheckContractSource(target.source, ctx);
     plugins.changeContract(id, 'rollback');
   });
 }
