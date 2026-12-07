@@ -287,6 +287,8 @@ export interface AuthMethod {
   fields?: Field[];
   /** When set, the method is shown but cannot be used (e.g. "Not configured by an administrator"). */
   unavailable?: string;
+  /** Reserve setup and connection mutations for the private owner console. */
+  privateManagement?: boolean;
   /** Keep existing connections usable without offering this legacy method in setup. */
   hidden?: boolean;
   connect(args: ConnectArgs): Promise<ConnectStep> | ConnectStep;

@@ -34,14 +34,14 @@ test('owner bootstrap stops at Connect without a profile, flow, connection or up
         async connect() { await fetch('https://resource.invalid'); },
       };
       return { services: [{ id: 'fixture', name: 'Fixture', baseUrl: 'https://resource.invalid',
-        authMethods: [legacy, browser, bootstrap, { ...bootstrap, id: 'no-fresh-profile', browserProfile: {} }],
+        authMethods: [{ ...legacy, id: 'private', privateManagement: true }, legacy, browser, bootstrap, { ...bootstrap, id: 'no-fresh-profile', browserProfile: {} }],
       }] };
     };
   `);
   const fetch = t.mock.method(globalThis, 'fetch', () => { throw Error('Outbound networking disabled'); });
   const { initKey } = await import('../server/crypto.ts');
   const database = await import('../server/db.ts');
-  const { initDb, all } = database;
+  const { initDb, all, run } = database;
   const { createUser, createSession, createToken } = await import('../server/users.ts');
   const { plugins } = await import('../server/plugins/manager.ts');
   const { api } = await import('../server/routes/connections.ts');
@@ -66,16 +66,17 @@ test('owner bootstrap stops at Connect without a profile, flow, connection or up
   assert.ok(address && typeof address === 'object');
   const port = address.port;
   const body = { service: 'fixture', method: 'bootstrap', config: { acknowledged: true } };
-  function connect(input: object = body, headers = {}, route = '/api/connections') {
+  function connect(input: object = body, headers = {}, route = '/api/connections', method = 'POST') {
+    const payload = JSON.stringify(input);
     return new Promise<{ status: number; data: any }>((resolve, reject) => {
-      const req = request({ hostname: '127.0.0.1', port, path: route, method: 'POST',
-        headers: { cookie, 'sec-fetch-site': 'same-origin', 'content-type': 'application/json', ...headers } }, res => {
+      const req = request({ hostname: '127.0.0.1', port, path: route, method,
+        headers: { cookie, 'sec-fetch-site': 'same-origin', 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload), ...headers } }, res => {
         let data = '';
         res.setEncoding('utf8').on('data', chunk => { data += chunk; });
         res.on('end', () => resolve({ status: res.statusCode!, data: JSON.parse(data) }));
         res.on('error', reject);
       });
-      req.on('error', reject).end(JSON.stringify(input));
+      req.on('error', reject).end(payload);
     });
   }
 
@@ -103,6 +104,31 @@ test('owner bootstrap stops at Connect without a profile, flow, connection or up
   for (const table of ['browser_profiles', 'connect_flows', 'connections']) assert.deepEqual(all('SELECT id FROM ' + table), []);
   assert.equal(fetch.mock.callCount(), 0);
 
+  const forbidden = { status: 403, data: { error: 'Manage this connection in the private owner console' } };
+  const privateSetup = { service: 'fixture', method: 'private', privateManagement: true };
+  for (const headers of [{}, { authorization: bearer }]) {
+    assert.deepEqual(await connect(privateSetup, headers), forbidden);
+  }
+  assert.equal((await connect(privateSetup, { cookie: '', authorization: 'Bearer ' + peer.token })).status, 401);
+  const publicPrivateSetup = await requestOrigin.run(publicOrigin, () => app.request('http://127.0.0.1/api/connections', {
+    method: 'POST',
+    headers: { cookie: publicCookie, 'sec-fetch-site': 'same-origin', 'content-type': 'application/json' },
+    body: JSON.stringify(privateSetup),
+  }));
+  assert.equal(publicPrivateSetup.status, forbidden.status);
+  assert.deepEqual(await publicPrivateSetup.json(), forbidden.data);
+  const ordinary = await connect({ service: 'fixture' }, { authorization: bearer });
+  assert.equal(ordinary.data.connection.methodId, 'legacy');
+  const id = ordinary.data.connection.id;
+  run('UPDATE connections SET method_id = ? WHERE id = ?', 'private', id);
+  const target = '/api/connections/' + id;
+  assert.deepEqual(await connect({ method: 'legacy' }, {}, target + '/reconnect'), forbidden);
+  assert.deepEqual(await connect({ name: 'changed' }, {}, target, 'PATCH'), forbidden);
+  assert.deepEqual(await connect({}, {}, target, 'DELETE'), forbidden);
+  const otherAdmin = createUser('other-admin', 'admin');
+  const otherCookie = 'switchboard_session=' + createSession(otherAdmin.id);
+  assert.equal((await connect({}, { cookie: otherCookie }, target, 'DELETE')).status, 404);
+  assert.equal(all('SELECT method_id FROM connections WHERE id = ?', id)[0].method_id, 'private');
   const legacy = await connect({ ...body, method: 'legacy' }, { authorization: bearer });
   assert.equal(legacy.data.status, 'connected');
   assert.deepEqual(await connect(body, {}, '/api/connections/' + legacy.data.connection.id + '/reconnect'), denied);

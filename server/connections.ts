@@ -227,8 +227,25 @@ export function loadConnection(userId: string, ref: string, management = false) 
   return { row, conn, service, method: attentionMethod(method, row.id) };
 }
 
+function denyPrivateManagement(method: AuthMethod | undefined) {
+  if (method?.privateManagement) throw new HttpError(403, 'Manage this connection in the private owner console');
+}
+
+function denyPrivateConnectionMutation(row: { peer_id?: string | null; service_id: string; method_id: string }) {
+  if (row.peer_id) return;
+  const service = plugins.service(row.service_id);
+  denyPrivateManagement(service && findMethod(service, row.method_id));
+}
+
+export function assertUserConnectionsCanBeDeleted(userId: string) {
+  for (const row of all('SELECT service_id, method_id FROM connections WHERE user_id = ? AND peer_id IS NULL', userId)) {
+    denyPrivateConnectionMutation(row);
+  }
+}
+
 export function renameConnection(userId: string, ref: string, name: string) {
   const row = getConnectionRow(userId, ref);
+  denyPrivateConnectionMutation(row);
   name = typeof name === 'string' ? name.trim() : '';
   if (!NAME.test(name)) throw badRequest('Names may contain letters, digits, ".", "_", "@", "+" and "-"');
   if (one('SELECT 1 FROM connections WHERE user_id = ? AND name = ? AND id != ?', userId, name, row.id)) throw badRequest('You already have a connection with that name');
@@ -248,6 +265,7 @@ export async function deleteConnection(userId: string, ref: string) {
     run('UPDATE saved_calls SET connection_id = NULL WHERE connection_id = ?', row.id);
     return;
   }
+  denyPrivateConnectionMutation(row);
   for (const flow of all('SELECT id FROM connect_flows WHERE user_id = ? AND connection_id = ?', userId, row.id)) await cancelFlow(flow.id, { id: userId } as User, true);
   connectionChanged(row.id);
   const conn = rowToConnection(row);
@@ -345,7 +363,7 @@ export function listServices(userId?: string): ServiceView[] {
       docsUrl: s.docsUrl,
       connectionPolicies: s.connectionPolicies,
       pluginId,
-      methods: s.authMethods.filter((m) => !m.hidden).map((m) => ({ id: m.id, name: m.name, description: m.description, fields: m.fields ?? [], unavailable: m.unavailable, redirect: !!m.callback, ...(m.deviceVerification ? { deviceVerification: true } : {}), browserProfile: !!m.browserProfile && !m.browserProfile.freshLocal, reusable: !!m.reusable && (m.reusable.kind !== 'oauth' || (s.kind !== 'mcp' && !s.websocket)) })),
+      methods: s.authMethods.filter((m) => !m.hidden && !m.privateManagement).map((m) => ({ id: m.id, name: m.name, description: m.description, fields: m.fields ?? [], unavailable: m.unavailable, redirect: !!m.callback, ...(m.deviceVerification ? { deviceVerification: true } : {}), browserProfile: !!m.browserProfile && !m.browserProfile.freshLocal, reusable: !!m.reusable && (m.reusable.kind !== 'oauth' || (s.kind !== 'mcp' && !s.websocket)) })),
     }))
   return local.sort((a, b) => a.name.localeCompare(b.name));
 }
@@ -395,14 +413,15 @@ export async function startConnect(
     ? parseRemoteServiceId(existingRow.service_id)
     : parseRemoteServiceId(existingRow?.service_id ?? input.service ?? '');
   if (existingRow?.peer_id || remoteParsed) throw new HttpError(403, 'Create and manage peer connections on the peer, then explicitly share them');
-  let existing: Connection | undefined;
-  if (input.connection) existing = rowToConnection(getConnectionRow(user.id, input.connection));
+  if (existingRow) denyPrivateConnectionMutation(existingRow);
+  const existing = existingRow ? rowToConnection(existingRow) : undefined;
   const serviceId = existing?.serviceId ?? input.service;
   const service = plugins.service(serviceId);
   if (!service) throw badRequest(`Unknown service "${serviceId}"`);
-  const methodId = input.method ?? existing?.methodId ?? service.authMethods.find((m) => !m.hidden && !m.unavailable)?.id;
+  const methodId = input.method ?? existing?.methodId ?? service.authMethods.find((m) => !m.hidden && !m.unavailable && !m.privateManagement)?.id;
   const method = methodId ? findMethod(service, methodId) : undefined;
   if (!method) throw badRequest(`Unknown sign-in method "${methodId}"`);
+  denyPrivateManagement(method);
   if (method.ownerBootstrap) {
     // Preflight ships without a provider. Stop before reserving a profile or calling plugin code.
     const { acknowledgementField } = method.ownerBootstrap;
@@ -548,6 +567,11 @@ function loadFlow(flowId: string, kind: string) {
   const service = plugins.service(r.service_id);
   const method = service && findMethod(service, r.method_id);
   if (!service || !method) throw badRequest('The service is no longer available');
+  denyPrivateManagement(method);
+  if (r.connection_id) {
+    const target = one('SELECT service_id, method_id, peer_id FROM connections WHERE id = ? AND user_id = ?', r.connection_id, r.user_id);
+    if (target) denyPrivateConnectionMutation(target);
+  }
   return { r, service, method, cfg: decrypt(r.config_enc) ?? {}, pending: decrypt(r.pending_enc) };
 }
 
@@ -653,6 +677,7 @@ export async function cancelFlow(flowId: string, user: User, internalCleanup = f
   if (!row) return;
   if (!internalCleanup && (row.origin_key ?? 'local') !== originKey()) throw notFound();
   const method = plugins.service(row.service_id)?.authMethods.find(m => m.id === row.method_id);
+  if (!internalCleanup) denyPrivateManagement(method);
   run('DELETE FROM connect_flows WHERE id = ? AND user_id = ?', flowId, user.id);
   const releasing = releaseBrowserFlow(flowId);
   try { await method?.cancel?.(decrypt(row.pending_enc)); } finally { await releasing; }
@@ -673,6 +698,12 @@ function storeConnection(user: User, f: FlowInfo, result: Connected): Connection
   catch (error) { db.exec('ROLLBACK'); throw error; }
 }
 function storeConnectionUnchecked(user: User, f: FlowInfo, result: Connected): ConnectionView {
+  const currentService = plugins.service(f.service.id);
+  denyPrivateManagement(currentService && findMethod(currentService, f.method.id));
+  if (f.connectionId) {
+    const target = one('SELECT service_id, method_id, peer_id FROM connections WHERE id = ? AND user_id = ?', f.connectionId, user.id);
+    if (target) denyPrivateConnectionMutation(target);
+  }
   if (!result || result.credentials === undefined) throw badRequest('The plugin did not return credentials');
   const cfg = { ...(result.config ?? f.cfg) };
   const request = f.cfg.__credentialRequest;
