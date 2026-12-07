@@ -6,7 +6,9 @@ import path from 'node:path';
 import https from 'node:https';
 import { execFileSync, fork } from 'node:child_process';
 import { once } from 'node:events';
-import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import { createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { beginDesktopOwnerLogin } from './support/desktop-owner-console.ts';
 import { WebSocket } from 'ws';
 import { Hono } from 'hono';
 import type { Env } from '../server/auth.ts';
@@ -224,7 +226,6 @@ test('staging, auth, scopes, OAuth, streaming and retirement over verified loopb
 
 test('owned runtime advertises the versioned IPC, requires setup, and revokes ingress on owner loss', { timeout: 20000 }, async () => {
   const { desktopOwnerConsoleProofPath } = await import('../server/desktop-owner-console.ts');
-  const { ownerConsoleChannelPath } = await import('../server/owner-console.ts');
   const net = await import('node:net');
   const reserve = net.createServer();
   await new Promise<void>(resolve => reserve.listen(0, '127.0.0.1', resolve));
@@ -271,44 +272,41 @@ test('owned runtime advertises the versioned IPC, requires setup, and revokes in
     assert.equal((await ipc('bootstrap')).result.ownerConsoleV1, true);
     const window = (await ipc('openOwnerConsole')).result;
     assert.match(window.origin, /^http:\/\/127\.0\.0\.1:\d+$/);
-    const proofUrl = window.origin + desktopOwnerConsoleProofPath;
     assert.equal((await fetch(base + desktopOwnerConsoleProofPath, { method: 'POST', headers: { cookie: localCookie, origin: base } })).status, 404);
     assert.equal((await fetch(window.origin + '/api/me', { headers: { cookie: localCookie } })).status, 404);
-    const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
-    const socket = new WebSocket(window.origin.replace('http:', 'ws:') + ownerConsoleChannelPath, {
-      origin: window.origin, headers: { cookie: localCookie },
-    });
-    desktopSocket = socket;
-    const frame = async () => JSON.parse((await once(socket, 'message'))[0].toString());
-    const signature = (nonce: string, operation: string, value: string) => sign('sha256',
-      Buffer.from(JSON.stringify([window.origin, nonce, operation, value])),
-      { key: privateKey, dsaEncoding: 'ieee-p1363' }).toString('base64url');
-    const { nonce } = await frame();
-    const username = 'admin';
-    socket.send(JSON.stringify({
-      type: 'login', username, password: 'fixture-password', payload: username,
-      publicKey: publicKey.export({ type: 'spki', format: 'der' }).toString('base64url'),
-      signature: signature(nonce, 'login', username),
-    }));
-    const required = await frame();
-    assert.equal(required.type, 'desktop_proof_required');
-    const proofHeaders = {
-      origin: window.origin, 'sec-fetch-site': 'same-origin',
-      'x-switchboard-owner-binding': required.binding, 'x-switchboard-owner-proof': window.challenge,
-    };
-    assert.equal((await fetch(proofUrl, { method: 'POST', headers: { ...proofHeaders, origin: base } })).status, 403);
-    assert.equal((await fetch(proofUrl, { method: 'POST', headers: { ...proofHeaders, 'x-switchboard-owner-binding': 'wrong' } })).status, 403);
-    const admitted = frame();
-    assert.equal((await fetch(proofUrl, { method: 'POST', headers: proofHeaders })).status, 204);
+    const login = await beginDesktopOwnerLogin(window, localCookie);
+    desktopSocket = login.socket;
+    assert.equal((await login.prove({ origin: base })).status, 403);
+    assert.equal((await login.prove({ 'x-switchboard-owner-binding': 'wrong' })).status, 403);
+    const admitted = login.frame();
+    assert.equal((await login.prove()).status, 204);
     const identified = await admitted;
     assert.equal(identified.type, 'signed_in');
-    assert.equal((await fetch(proofUrl, { method: 'POST', headers: proofHeaders })).status, 403);
-    socket.send(JSON.stringify({ type: 'call', operation: 'status', payload: '{}',
-      signature: signature(identified.nonce, 'status', '{}') }));
-    assert.deepEqual((await frame()).result, { providerReady: false });
-    const closed = once(socket, 'close');
-    assert.deepEqual((await ipc('closeOwnerConsole', { windowId: window.windowId })).result, { closed: true });
+    assert.equal((await login.prove({ 'x-switchboard-owner-binding': 'unrelated' })).status, 403);
+    assert.equal((await login.prove({ 'x-switchboard-owner-proof': 'x'.repeat(43) })).status, 403);
+    assert.deepEqual((await login.call(identified.nonce, 'status')).result, { providerReady: false });
+    const closed = once(login.socket, 'close');
+    assert.equal((await login.prove()).status, 403);
     await closed;
+    await assert.rejects(fetch(window.origin));
+
+    const invalidatedWindow = (await ipc('openOwnerConsole')).result;
+    const invalidated = await beginDesktopOwnerLogin(invalidatedWindow);
+    desktopSocket = invalidated.socket;
+    const runtimeDb = new DatabaseSync(path.join(dir, 'owned-data', 'switchboard.db'));
+    try {
+      runtimeDb.exec("UPDATE users SET role = 'user' WHERE username = 'admin'; UPDATE users SET role = 'admin' WHERE username = 'admin'");
+    } finally { runtimeDb.close(); }
+    const invalidatedClosed = once(invalidated.socket, 'close');
+    assert.equal((await invalidated.prove()).status, 403);
+    await invalidatedClosed;
+    await assert.rejects(fetch(invalidatedWindow.origin));
+    // Both failed windows must release their capacity, not just close the channel.
+    const windows = await Promise.all(Array.from({ length: 8 }, () => ipc('openOwnerConsole')));
+    assert.ok(windows.every(reply => reply.result?.windowId));
+    for (const { result } of windows) {
+      assert.deepEqual((await ipc('closeOwnerConsole', { windowId: result.windowId })).result, { closed: true });
+    }
     const abandonedWindow = (await ipc('openOwnerConsole')).result;
 
     const g = (await ipc('public-sharing', payload)).result; assert.ok(g.generation);

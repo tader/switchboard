@@ -24,7 +24,7 @@ export function registerDesktopOwnerConsole(value: ReturnType<typeof desktopOwne
   ownerConsole = value;
 }
 function ownerConsoleAvailable(ready: boolean) {
-  return !!ownerConsole && ready && lifecycle.state === 'open' && process.connected;
+  return ownerConsole?.available === true && ready && lifecycle.state === 'open' && process.connected;
 }
 let sharingWork = Promise.resolve();
 let installed = false;
@@ -45,6 +45,10 @@ export function startLocalManager(setupUrl?: string) {
         result = { sharing: ingress?.status(), ownerConsoleV1: ownerConsoleAvailable(ready), ready, lifecycle: lifecycle.state, attention: count, ...(await localUpdateControl('status') as object) };
       } else if (message.action === 'bootstrap') { result = { setupUrl: ready ? undefined : bootstrap, accountCapabilities: localAccountCapabilities(), ownerConsoleV1: ownerConsoleAvailable(ready) }; }
       else if (message.action === 'openOwnerConsole' && ownerConsoleAvailable(ready)) result = await ownerConsole!.open();
+      else if (message.action === 'retireOwnerConsole' && ownerConsole) {
+        ownerConsole.retire();
+        result = { retired: true };
+      }
       else if (message.action === 'closeOwnerConsole' && ownerConsole && typeof message.payload?.windowId === 'string') {
         ownerConsole.close(message.payload.windowId);
         result = { closed: true };

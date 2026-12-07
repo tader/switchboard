@@ -24,6 +24,17 @@ export interface OwnerConsoleAuthority {
 
 export type OwnerConsoleDispatch = (authority: OwnerConsoleAuthority, operation: string, input: unknown) => Promise<unknown>;
 
+type OwnerConsoleErrorCode = 'invalid_request' | 'invalid_handle' | 'operation_unavailable' | 'setup_unavailable' |
+  'draft_expired' | 'draft_limit' | 'listing_limit';
+
+export class OwnerConsoleError extends Error {
+  readonly code: OwnerConsoleErrorCode;
+  constructor(code: OwnerConsoleErrorCode) {
+    super(code);
+    this.code = code;
+  }
+}
+
 function privateLoginGeneration(userId: string): string | undefined {
   return one<{ private_login_generation: string }>(
     'SELECT private_login_generation FROM users WHERE id = ? AND password_hash IS NOT NULL AND disabled = 0 AND COALESCE(peer_shadow, 0) = 0 AND role = ?',
@@ -43,7 +54,7 @@ function challenge() {
 }
 
 interface DesktopAdmission {
-  authorize(signal: AbortSignal, notify: (binding: string) => void): Promise<void>;
+  authorize(signal: AbortSignal, notify: (binding: string) => void, verifyAdmission: () => void): Promise<void>;
   onSessionClosed(): void;
 }
 
@@ -131,13 +142,14 @@ export function attachOwnerConsoleChannel(server: Server, origin: string, dispat
           login = { userId: user.id, generation, key };
           if (desktop) {
             try {
-              await desktop.authorize(controller.signal, binding => send({ type: 'desktop_proof_required', binding }));
+              await desktop.authorize(controller.signal, binding => send({ type: 'desktop_proof_required', binding }), assertActive);
+              admitted = true;
               assertActive();
             } catch {
+              if (admitted) desktop.onSessionClosed();
               close();
               return;
             }
-            admitted = true;
           }
           deadline = Date.now() + sessionTimeout;
           send({ type: 'signed_in', user: getUser(user.id), nonce });
@@ -153,8 +165,8 @@ export function attachOwnerConsoleChannel(server: Server, origin: string, dispat
         const result = await dispatch(authority, operation, JSON.parse(payload));
         assertActive();
         send({ type: 'result', result, nonce });
-      } catch {
-        send({ type: 'error', code: 'request_failed', nonce });
+      } catch (error) {
+        send({ type: 'error', code: error instanceof OwnerConsoleError ? error.code : 'request_failed', nonce });
       } finally {
         busy = false;
       }

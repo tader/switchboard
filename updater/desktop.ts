@@ -147,6 +147,17 @@ async function runUpdaterTick() {
     }
   } finally { busy = false; if (quitting) { await stop(); process.exit(0); } }
 }
-async function exit() { sharingEpoch++; await ipc('public-sharing-stop').catch(() => {}); quitting = true; if (busy) return; clearInterval(timer); await work; await Promise.all(urgentWork); await stop(); process.exit(0); }
+async function exit() {
+  quitting = true;
+  sharingEpoch++;
+  trackUrgent(ipc('retireOwnerConsole').then(() => {}, () => {}));
+  await ipc('public-sharing-stop').catch(() => {});
+  if (busy) return;
+  clearInterval(timer);
+  await work;
+  await Promise.all(urgentWork);
+  await stop();
+  process.exit(0);
+}
 lines.once('close', () => { void exit(); });
 for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => { void exit(); });

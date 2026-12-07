@@ -10,6 +10,7 @@ import readline from 'node:readline';
 import { spawn, execFileSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { once } from 'node:events';
+import { beginDesktopOwnerLogin } from './support/desktop-owner-console.ts';
 import { supportsPublicSharing } from '../shared/public-sharing.ts';
 import { pathToFileURL } from 'node:url';
 
@@ -210,6 +211,22 @@ const tick=Controller.prototype.tick; Controller.prototype.tick=async function()
     } finally { fs.writeFileSync(metadata, savedMetadata); }
     // The local service remains usable after public Stop.
     assert.equal((await fetch(base + '/readyz')).status, 200);
+    send({ action: 'openOwnerConsole', requestId: 'owner-before-eof' });
+    const eofWindow = await wait(e => e.event === 'owner-console-result' && e.requestId === 'owner-before-eof');
+    const login = await beginDesktopOwnerLogin(eofWindow);
+    const admitted = login.frame();
+    assert.equal((await login.prove()).status, 204);
+    assert.equal((await admitted).type, 'signed_in');
+    fs.rmSync(resume, { force: true });
+    await wait(e => e.event === 'fixture-tick-held');
+    const channelClosed = once(login.socket, 'close');
+    const supervisorExited = once(child, 'exit');
+    child.stdin.end();
+    await channelClosed;
+    assert.equal(child.exitCode, null, 'the owner channel retired while updater work was still held');
+    await assert.rejects(fetch(eofWindow.origin));
+    fs.writeFileSync(resume, '');
+    await supervisorExited;
   } finally {
     fs.writeFileSync(resume, ''); fs.writeFileSync(resumeStatus, '');
     if (child.exitCode === null && child.signalCode === null) { child.stdin.end(); await once(child, 'exit'); }

@@ -20,8 +20,8 @@ export function desktopOwnerConsole(dispatch: OwnerConsoleDispatch, serveWeb: Re
     const expiresAt = Date.now() + handoffTtlMs;
     let origin = '';
     let detach: (() => void) | undefined;
-    let consumed = false;
-    let pending: { binding: string; accept(): void; reject(): void } | undefined;
+    let acceptedBinding: string | undefined;
+    let pending: { binding: string; accept(): void; reject(): void; verifyAdmission(): void } | undefined;
 
     const server = createServer((request, response) => {
       if (!origin || request.headers.host !== new URL(origin).host ||
@@ -32,15 +32,29 @@ export function desktopOwnerConsole(dispatch: OwnerConsoleDispatch, serveWeb: Re
       if (request.url === desktopOwnerConsoleProofPath && request.method === 'POST') {
         response.setHeader('cache-control', 'no-store');
         const proof = request.headers['x-switchboard-owner-proof'];
-        if (consumed || Date.now() >= expiresAt || request.headers.origin !== origin ||
-            request.headers['sec-fetch-site'] !== 'same-origin' || !pending ||
-            request.headers['x-switchboard-owner-binding'] !== pending.binding ||
+        const binding = request.headers['x-switchboard-owner-binding'];
+        if (request.headers.origin !== origin || request.headers['sec-fetch-site'] !== 'same-origin' ||
             typeof proof !== 'string' || Buffer.byteLength(proof) !== challenge.length ||
             !timingSafeEqual(Buffer.from(proof), Buffer.from(challenge))) {
           response.writeHead(403).end();
           return;
         }
-        consumed = true;
+        if (acceptedBinding && binding === acceptedBinding) {
+          response.once('finish', close);
+          response.writeHead(403).end();
+          return;
+        }
+        if (acceptedBinding || Date.now() >= expiresAt || !pending || binding !== pending.binding) {
+          response.writeHead(403).end();
+          return;
+        }
+        try { pending.verifyAdmission(); }
+        catch {
+          response.once('finish', close);
+          response.writeHead(403).end();
+          return;
+        }
+        acceptedBinding = pending.binding;
         clearTimeout(timeout);
         pending.accept();
         response.writeHead(204).end();
@@ -76,8 +90,8 @@ export function desktopOwnerConsole(dispatch: OwnerConsoleDispatch, serveWeb: Re
       if (!windows.has(windowId) || !address || typeof address === 'string') throw new Error('Owner console unavailable');
       origin = `http://127.0.0.1:${address.port}`;
       detach = attachOwnerConsoleChannel(server, origin, dispatch, {
-        authorize(signal, notify) {
-          if (consumed || pending || signal.aborted || Date.now() >= expiresAt) throw new Error('Owner console unavailable');
+        authorize(signal, notify, verifyAdmission) {
+          if (acceptedBinding || pending || signal.aborted || Date.now() >= expiresAt) throw new Error('Owner console unavailable');
           return new Promise<void>((resolve, reject) => {
             const binding = secret();
             function clear() {
@@ -88,7 +102,7 @@ export function desktopOwnerConsole(dispatch: OwnerConsoleDispatch, serveWeb: Re
               clear();
               reject(new Error('Owner console unavailable'));
             }
-            pending = { binding, accept() { clear(); resolve(); }, reject: abort };
+            pending = { binding, verifyAdmission, accept() { clear(); resolve(); }, reject: abort };
             signal.addEventListener('abort', abort, { once: true });
             notify(binding);
           });
@@ -104,6 +118,7 @@ export function desktopOwnerConsole(dispatch: OwnerConsoleDispatch, serveWeb: Re
 
   return {
     open,
+    get available() { return !retired; },
     close(windowId: string) { windows.get(windowId)?.(); },
     retire() {
       retired = true;
