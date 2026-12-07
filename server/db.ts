@@ -367,6 +367,16 @@ const migrations: string[] = [
      PRIMARY KEY(plugin_id, version)
    );`,
   CONTRACT_RECEIPT_BINDINGS_SCHEMA,
+  `CREATE TABLE contract_generations (
+     generation INTEGER PRIMARY KEY,
+     packages TEXT NOT NULL
+   );
+   CREATE TABLE active_contract_generation (
+     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+     generation INTEGER NOT NULL REFERENCES contract_generations(generation)
+   );
+   INSERT INTO contract_generations VALUES (0, '[]');
+   INSERT INTO active_contract_generation VALUES (1, 0);`,
 ];
 
 export function initDb() {

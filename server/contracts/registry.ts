@@ -5,8 +5,8 @@ import { emailOperations } from "./email-schema.ts";
 import { filesystemOperations, FILESYSTEM_CHUNK, FILESYSTEM_REVISION } from "./filesystem-schema.ts";
 import { messagingOperations } from "./messaging-schema.ts";
 
-export interface ContractSelector {
-  readonly id: Category;
+export interface ContractSelector<Id extends string = string> {
+  readonly id: Id;
   readonly major: number;
   readonly revision: number;
   readonly digest: string;
@@ -16,18 +16,18 @@ type Schema = Record<string, unknown>;
 type Effect = "read" | "durable" | "staged-chunk";
 type Policy = "standard-v1" | "filesystem-v1";
 
-export interface OperationDescriptor {
+export interface OperationDescriptor<Id extends string = Category> {
   readonly name: string;
-  readonly category: Category;
+  readonly category: Id;
   readonly effect: Effect;
   readonly policy: Policy;
   readonly inputSchema: Readonly<Schema>;
   readonly outputSchema: Readonly<Schema>;
 }
 
-export interface ContractDescriptor {
-  readonly selector: ContractSelector;
-  readonly operations: readonly OperationDescriptor[];
+export interface ContractDescriptor<Id extends string = Category> {
+  readonly selector: ContractSelector<Id>;
+  readonly operations: readonly OperationDescriptor<Id>[];
   readonly changeEvents: boolean;
 }
 
@@ -107,8 +107,22 @@ export function legacyOperation(name: string) {
   return operations.get(name);
 }
 
+let packages = new Map<string, ContractDescriptor<string>>();
+let refreshPackages: (() => void) | undefined;
+
+/** Publish only a fully verified generation. Legacy aliases retain their frozen binding. */
+export function publishContractPackages(descriptors: readonly ContractDescriptor<string>[], refresh?: () => void) {
+  refreshPackages = refresh;
+  packages = new Map(descriptors.map((descriptor) => [
+    JSON.stringify([descriptor.selector.id, descriptor.selector.major]), freeze(descriptor),
+  ]));
+}
+
 export function resolveContract(selector: ContractSelector) {
-  const descriptor = contractDescriptor(selector.id);
+  refreshPackages?.();
+  const builtin = contractDescriptor(selector.id);
+  const descriptor = builtin?.selector.major === selector.major
+    ? builtin : packages.get(JSON.stringify([selector.id, selector.major]));
   if (descriptor?.selector.major === selector.major &&
       descriptor.selector.revision === selector.revision &&
       descriptor.selector.digest === selector.digest)

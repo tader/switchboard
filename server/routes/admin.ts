@@ -4,7 +4,7 @@ import { acknowledgeConnectionPolicyNotice, connectionPolicyNotice } from '../co
 import { Hono, type Context } from 'hono';
 import { type Env, requireAdmin, requireUser } from '../auth.ts';
 import { badRequest } from '../http.ts';
-import { applyPlan, checkUpdates, install, parseRepo, previewInstall, previewInstalls, previewUpdates, uninstall, update, updateOptions, type GithubContext } from '../plugins/github.ts';
+import { applyPlan, checkUpdates, install, parseRepo, previewInstall, previewInstalls, previewUpdates, rollbackContract, uninstall, update, updateOptions, type GithubContext } from '../plugins/github.ts';
 import { communityCatalog, catalogSources, saveCatalogSources } from '../plugins/catalog.ts';
 import { connectionOption, repositoryReleases } from '../plugins/github-access.ts';
 import { callerFrom } from '../audit.ts';
@@ -39,12 +39,13 @@ admin.put('/activity-retention', async c => {
 const view = (p: PluginRecord) => ({
   connectionPolicyNotice: connectionPolicyNotice(p.manifest),
   id: p.id,
+  kind: p.manifest.kind,
   name: p.manifest.name,
   version: p.manifest.version,
   description: p.manifest.description,
   dependencies: p.manifest.dependencies ?? [],
   dependencyVersions: p.manifest.dependencyVersions ?? {},
-  dependents: [...plugins.plugins.values()].filter((o) => o.manifest.dependencies?.includes(p.id)).map((o) => o.id),
+  dependents: plugins.contractDependants().filter((o) => o.manifest.dependencies?.includes(p.id) || o.manifest.contractDependencies?.some(req => req.packageId === p.id)).map((o) => o.manifest.id),
   origin: p.origin,
   overridesBuiltin: p.overridesBuiltin,
   source: p.source,
@@ -57,7 +58,7 @@ const view = (p: PluginRecord) => ({
   loadedAt: p.loadedAt,
 });
 
-admin.get('/plugins', (c) => c.json([...plugins.plugins.values()].sort((a, b) => a.manifest.name.localeCompare(b.manifest.name)).map(view)));
+admin.get('/plugins', (c) => c.json(plugins.list().sort((a, b) => a.manifest.name.localeCompare(b.manifest.name)).map(view)));
 
 const githubContext = (c: Context<Env>, githubConnectionId?: unknown): GithubContext => ({ user: c.get('user'), caller: callerFrom(c, 'plugin'), githubConnectionId: connectionOption(githubConnectionId) });
 
@@ -125,6 +126,12 @@ admin.post('/plugins/:id/update', async (c) => {
   }
   const r = await update(c.req.param('id'), updateOptions(body), githubContext(c));
   return c.json({ ...r, plugin: view(plugins.get(r.id)) });
+});
+
+admin.post('/plugins/:id/rollback', async (c) => {
+  const id = c.req.param('id');
+  await rollbackContract(id, githubContext(c));
+  return c.json(view(plugins.get(id)));
 });
 
 admin.post('/plugins/:id/reload', async (c) => {

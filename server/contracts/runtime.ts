@@ -6,6 +6,7 @@ export interface CollectionBatch {
   checkpoint: string;
 }
 export interface CollectorSource {
+  close?(): void;
   /** Rechecks live permissions and terminal authentication state before network work. */
   check(): void;
   collect(
@@ -145,11 +146,12 @@ export class ContractCollectors {
     });
     // Dispatch after registering the task, so synchronous/reentrant requests also coalesce.
     const promise = Promise.resolve().then(async (): Promise<RefreshResult> => {
+      let source: CollectorSource | undefined;
       try {
         if (stale()) return staleResult();
         if (controller.signal.aborted) return { status: "idle" };
         this.update(connection, { ...old, status: "running" });
-        const source = this.resolve(connection);
+        source = this.resolve(connection);
         source.check();
         const checkpoint = (
           this.store.db
@@ -210,6 +212,7 @@ export class ContractCollectors {
           ...(terminal ? {} : { retryAfterMs: delay }),
         };
       } finally {
+        source?.close?.();
         this.tasks.delete(connection);
       }
     });

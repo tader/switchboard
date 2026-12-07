@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS contract_push_checkpoints(connection TEXT PRIMARY KEY
 CREATE TABLE IF NOT EXISTS contract_push_state(connection TEXT PRIMARY KEY,state TEXT NOT NULL);
 `;
 export interface PushSource {
+  close?(): void;
   check(): void;
   watch?(
     checkpoint: string | undefined,
@@ -27,7 +28,7 @@ interface Task {
 /** One native receiver per connection, shared by all authorized active consumers. */
 export class ContractPushSources {
   readonly store: ContractStore;
-  readonly resolve: (connection: string) => PushSource;
+  readonly resolve: (connection: string, cancel: () => void) => PushSource;
   readonly auth: Pick<ContractCollectors, "state" | "pauseAuthentication">;
   readonly clock: () => number;
   private tasks = new Map<string, Task>();
@@ -35,7 +36,7 @@ export class ContractPushSources {
   private stopped = false;
   constructor(
     store: ContractStore,
-    resolve: (connection: string) => PushSource,
+    resolve: (connection: string, cancel: () => void) => PushSource,
     auth: Pick<ContractCollectors, "state" | "pauseAuthentication">,
     clock: () => number = Date.now,
   ) {
@@ -112,11 +113,13 @@ export class ContractPushSources {
       if (!this.store.pollingAllowed(id))
         throw Object.assign(Error("inactive"), { code: "cancelled" });
     };
+    let source: PushSource | undefined;
     try {
       check();
-      const source = this.resolve(id);
-      source.check();
-      if (!source.watch) {
+      const captured = this.resolve(id, () => task.controller.abort());
+      source = captured;
+      captured.check();
+      if (!captured.watch) {
         this.save(id, { ...old, status: "unsupported" });
         return;
       }
@@ -128,11 +131,11 @@ export class ContractPushSources {
           )
           .get(id) as any
       )?.cursor;
-      await source.watch(
+      await captured.watch(
         checkpoint,
         async (batch) => {
           check();
-          source.check();
+          captured.check();
           this.store.append(id, batch.events, batch.checkpoint, "push");
           this.save(id, { status: "watching", failures: 0, nextAllowed: 0 });
         },
@@ -186,6 +189,7 @@ export class ContractPushSources {
       });
     } finally {
       task.controller.abort();
+      source?.close?.();
       this.tasks.delete(id);
       // Reset/abort must not overwrite a newer configuration reset or terminal auth pause.
       const state = this.state(id);

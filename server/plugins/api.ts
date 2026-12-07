@@ -3,7 +3,18 @@
 // Plugins only need `import type` from this file, which is erased at runtime, so a
 // plugin installed from any repository can use these types without depending on Switchboard.
 
+export interface ContractRequirement {
+  packageId: string;
+  id: string;
+  major: number;
+  range: string;
+  digests: string[];
+}
+
 export interface PluginManifest {
+  kind?: 'contract';
+  /** Data-only contract requirements, separate from executable dependencies. */
+  contractDependencies?: ContractRequirement[];
   /** Declare the release that replaces a legacy global write setting. Used for
    * pre-update advice and a persisted admin notice; never confers a grant. */
   connectionPolicyUpgrade?: { version: string; legacySetting: string; serviceId: string };
@@ -436,8 +447,8 @@ export interface ContractContext {
   connection: Connection; signal: AbortSignal;
   /** Guaranteed for filesystem invocations. Opaque connection/caller scope, stable across peer reconnects. */
   callerScope?: string;
-  /** Guaranteed for filesystem invocations. Call immediately before a visible effect and after awaits.
-   * Providers must also recheck current root policy, binding generation and entry restrictions. */
+  /** Supplied by core for contract invocations. Call immediately before a native effect and after awaits.
+   * Filesystem providers must also recheck current root policy, binding generation and entry restrictions. */
   checkAccess?(): Promise<void>;
   /** Core write intent key; absent for reads. Reuse when calling a nested durable write ledger. */
   idempotencyKey?:string;
