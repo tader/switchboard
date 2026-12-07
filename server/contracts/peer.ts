@@ -1,3 +1,5 @@
+import { legacyOperation } from "./registry.ts";
+import { CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE } from "../peer-protocol.ts";
 import { getConnectionRow } from "../connections.ts";
 import { refreshPeerContract } from "./relay.ts";
 import { config } from "../config.ts";
@@ -34,24 +36,43 @@ export async function handleContractPeer(
   payload: any,
   signal: AbortSignal,
   caller: Caller,
+  features: readonly string[],
 ) {
   if (!config.sharedContracts)
     throw new HttpError(501, "contract_peer_upgrade_required");
   const store = new ContractStore(db);
   access.check(connection);
   try {
+    const upgraded = features.includes(CONTRACT_BINDINGS_FEATURE);
+    if (!upgraded && (payload.binding !== undefined || payload.bindingRoute !== undefined ||
+        payload.contract !== undefined || payload.input?.contract !== undefined))
+      throw new HttpError(501, "contract_peer_upgrade_required");
+    if (upgraded && ["authorize", "call"].includes(payload.action) && !payload.binding)
+      throw new HttpError(409, "contract_missing");
     switch (payload.action) {
       case "authorize":
-        await authorizeFilesystem(access, connection, payload.operation, payload.arguments, signal, payload.callerScope);
-        return { authorized: true };
-      case "describe":
-        return describeContract(
+        await authorizeFilesystem(access, connection, payload.operation, payload.arguments, signal, payload.callerScope, payload.contract, payload.binding);
+        return { authorized: true, binding: payload.binding };
+      case "describe": {
+        const view = await describeContract(
           access,
           connection,
           signal,
           caller,
           payload.operation,
+          payload.contract,
+          payload.bindingRoute,
         );
+        const operation = typeof payload.operation === "string" && legacyOperation(payload.operation)?.operation;
+        if (operation && operation.effect !== "read" && collectors().state(connection).status === "auth_required")
+          throw new HttpError(409, "authentication_required");
+        if (upgraded) return view;
+        const operations = view.operations
+          .filter(op => op.category !== "filesystem" || features.includes(FILESYSTEM_PEER_FEATURE))
+          .map(({ contract: _, legacyOnly: _legacy, bindingRevision: _revision, ...op }) => op);
+        const { filesystem, ...rest } = view;
+        return { ...rest, operations, ...(operations.some(op => op.category === "filesystem") ? { filesystem } : {}) };
+      }
       case "call": {
         const started = Date.now();
         let status = 500;
@@ -64,9 +85,10 @@ export async function handleContractPeer(
             caller,
             collectors(),
             payload.callerScope,
+            payload.binding,
           );
           status = r.status;
-          return r;
+          return { ...r, binding: payload.binding };
         } catch (error) {
           status = contractFailure(error).status;
           throw error;
@@ -112,7 +134,7 @@ export async function handleContractPeer(
         owned(access, payload.id, connection);
         const row = getConnectionRow(access.user.id, connection);
         return row.peer_id
-          ? refreshPeerContract(connection, row, access.user, signal)
+          ? refreshPeerContract(connection, row, access, signal)
           : collectors().refresh(connection, true);
       }
       case "activity": {

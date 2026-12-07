@@ -33,6 +33,7 @@ export function filesystemPeerRequest(payload: any): boolean {
   return typeof (payload?.input?.operation ?? payload?.operation) === 'string' && (payload?.input?.operation ?? payload?.operation).startsWith('filesystem.');
 }
 export const CONTRACT_PEER_FEATURE = 'contracts.v1';
+export const CONTRACT_BINDINGS_FEATURE = 'contracts.bindings.v1';
 export const HTTP_TRANSPORT_FEATURE = 'http.transport-policy.v1';
 export function peerFeatures(value: unknown): string[] {
   if (value === undefined) return [];

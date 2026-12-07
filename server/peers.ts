@@ -1,5 +1,5 @@
 import { config } from './config.ts';
-import { HTTP_TRANSPORT_FEATURE, CONTRACT_PEER_FEATURE, FILESYSTEM_PEER_FEATURE, filesystemPeerRequest, peerFeatures } from './peer-protocol.ts';
+import { HTTP_TRANSPORT_FEATURE, CONTRACT_PEER_FEATURE, CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE, filesystemPeerRequest, peerFeatures } from './peer-protocol.ts';
 import { peerDisconnected } from './peer-events.ts';
 import { configuredPeerLinks, onPeersChanged, peersChanged, peerStatuses, peerToken, sharedConnection, validPeerName, validPeerUrl, type PeerStatus } from './peer-settings.ts';
 import type { Server } from 'node:http';
@@ -30,6 +30,7 @@ interface Session {
   lastHeartbeat: number;
   remoteInstance?: string;
   features: string[];
+  contractCatalog?: Map<string, PeerConnection>;
   dispose(): void;
   inFlight: Map<string, { controller: AbortController; connection: string }>;
   pending: Map<string, { resolve(value: any): void; reject(error: Error): void; timer: NodeJS.Timeout }>;
@@ -90,6 +91,30 @@ export function peerConnection(userId: string, peerId: string, connectionId: str
   const c = row && catalog(row).connections.find(c => c.id === connectionId);
   if (!c) throw new HttpError(403, 'This connection is no longer shared by the peer');
   return c;
+}
+
+/** Evidence belongs to the socket that supplied the validated catalogue. */
+export function pinContractPeer(userId: string, peerId: string, connectionId: string) {
+  peerConnection(userId, peerId, connectionId);
+  const session = sessions.get(peerId);
+  if (!session || session.socket.readyState !== WebSocket.OPEN)
+    throw new HttpError(503, 'peer_offline');
+  const entry = session.contractCatalog?.get(connectionId);
+  const features = session.features;
+  const evidence = JSON.stringify(entry);
+  if (!entry?.hasContracts || !features.includes(CONTRACT_PEER_FEATURE))
+    throw new HttpError(501, 'contract_peer_upgrade_required');
+  return {
+    entry,
+    features,
+    assertCurrent() {
+      peerConnection(userId, peerId, connectionId);
+      if (sessions.get(peerId) !== session || session.socket.readyState !== WebSocket.OPEN ||
+          JSON.stringify(session.features) !== JSON.stringify(features) ||
+          JSON.stringify(session.contractCatalog?.get(connectionId)) !== evidence)
+        throw new HttpError(501, 'contract_peer_upgrade_required');
+    },
+  };
 }
 
 export function listPeers() {
@@ -268,6 +293,7 @@ function registerSession(socket: WebSocket, peerId: string, remote?: string, fea
         const value = validatePeerCatalog(message.catalog);
         session.remoteInstance = bindIdentity(peerId, value.instanceId);
         session.features = value.features;
+        session.contractCatalog = new Map(value.connections.map(c => [c.id, c]));
         const previous = one('SELECT * FROM peers WHERE id = ?', peerId);
         if (JSON.stringify(catalog(previous)) !== JSON.stringify({ connections: value.connections })) {
           for (const row of all('SELECT id FROM connections WHERE peer_id = ?', peerId)) connectionChanged(row.id);
@@ -304,13 +330,13 @@ function registerSession(socket: WebSocket, peerId: string, remote?: string, fea
     if (typeof message.requestId !== 'string' || !message.requestId || message.requestId.length > 100 || session.inFlight.has(message.requestId) || session.inFlight.size >= 100) { socket.close(1008, 'Invalid request id or too many pending requests'); return; }
     const controller = new AbortController(); session.inFlight.set(message.requestId, { controller, connection: message.payload?.connection });
     try {
-      if (message.operation === 'contracts' && (!config.sharedContracts || !session.features.includes(CONTRACT_PEER_FEATURE))) throw new HttpError(501, 'contract_peer_upgrade_required');
+      if (message.operation === 'contracts' && (!config.sharedContracts || !session.contractCatalog || !session.features.includes(CONTRACT_PEER_FEATURE))) throw new HttpError(501, 'contract_peer_upgrade_required');
       if (message.operation === 'contracts' && filesystemPeerRequest(message.payload) && !session.features.includes(FILESYSTEM_PEER_FEATURE)) throw new HttpError(501, 'contract_peer_upgrade_required');
       const route = acceptRoute(message.route, message.deadline);
       if (route.path.at(-1) !== session.remoteInstance) throw new HttpError(403, 'Request route does not match authenticated peer');
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(Math.max(1, route.deadline - now()))]);
       const { handleSharedRequest } = await import('./peer-agent.ts');
-      const result = await peerRoute.run(route, () => handleSharedRequest(peerId, String(message.userId ?? ''), String(message.operation), message.payload, signal));
+      const result = await peerRoute.run(route, () => handleSharedRequest(peerId, String(message.userId ?? ''), String(message.operation), message.payload, signal, session.features));
       if (signal.aborted) throw new HttpError(499, 'Peer request cancelled; the outcome may be unknown');
       const response = JSON.stringify({ protocol: PROTOCOL, type: 'result', requestId: message.requestId, result });
       if (Buffer.byteLength(response) > MAX_MESSAGE) throw new HttpError(502, 'Peer result exceeded the message limit');
@@ -337,7 +363,7 @@ export function attachPeerWebSockets(server: Server) {
     if (!row) { socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n'); socket.destroy(); return; }
     wss.handleUpgrade(request, socket, head, ws => {
       registerSession(ws, row.id);
-      ws.send(JSON.stringify({ protocol: PROTOCOL, type: 'welcome', instanceId: instanceId(), peerId: row.id, heartbeatSeconds: 20, maxMessageBytes: MAX_MESSAGE, features: [HTTP_TRANSPORT_FEATURE, ...(config.sharedContracts ? [CONTRACT_PEER_FEATURE, FILESYSTEM_PEER_FEATURE] : [])] }));
+      ws.send(JSON.stringify({ protocol: PROTOCOL, type: 'welcome', instanceId: instanceId(), peerId: row.id, heartbeatSeconds: 20, maxMessageBytes: MAX_MESSAGE, features: [HTTP_TRANSPORT_FEATURE, ...(config.sharedContracts ? [CONTRACT_PEER_FEATURE, CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE] : [])] }));
     });
   });
   return () => { for (const id of [...sessions.keys()]) closeSession(id, 1001, 'Server stopping'); wss.close(); };

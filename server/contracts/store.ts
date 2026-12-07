@@ -12,6 +12,13 @@ CREATE TABLE IF NOT EXISTS contract_receipts(connection TEXT NOT NULL,key TEXT N
 CREATE TABLE IF NOT EXISTS contract_retention(id INTEGER PRIMARY KEY CHECK(id=1),through_seq INTEGER NOT NULL);
 INSERT OR IGNORE INTO contract_retention VALUES(1,0);
 `;
+export const CONTRACT_RECEIPT_BINDINGS_SCHEMA = `
+CREATE TABLE contract_receipt_bindings (
+  connection TEXT NOT NULL, key TEXT NOT NULL, binding TEXT NOT NULL,
+  PRIMARY KEY(connection,key),
+  FOREIGN KEY(connection,key) REFERENCES contract_receipts(connection,key) ON DELETE CASCADE
+);
+`;
 export const POLL_INTERVAL = 900_000,
   IDLE_GRACE = 900_000,
   ACTIVITY_LEASE = 90_000;
@@ -249,22 +256,38 @@ export class ContractStore {
       throw e;
     }
   }
-  intent(connection: string, key: string, input: unknown) {
+  intent(connection: string, key: string, input: unknown, binding?: string) {
     if (!key || key.length > 128) throw Error("invalid_idempotency_key");
     const hash = createHash("sha256").update(canonical(input)).digest("hex");
-    const old = this.db
-      .prepare(
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const old = this.db.prepare(
         "SELECT hash,result FROM contract_receipts WHERE connection=? AND key=?",
-      )
-      .get(connection, key) as any;
-    if (old) {
-      if (old.hash !== hash) throw Error("idempotency_conflict");
-      return JSON.parse(old.result);
+      ).get(connection, key) as { hash: string; result: string } | undefined;
+      let result = null;
+      if (old) {
+        if (old.hash !== hash) throw Error("idempotency_conflict");
+        const scope = binding && this.db.prepare(
+          "SELECT binding FROM contract_receipt_bindings WHERE connection=? AND key=?",
+        ).get(connection, key);
+        if (scope && scope.binding !== binding) throw Error("idempotency_conflict");
+        if (binding && !scope) result = { status: "uncertain", unproven: true };
+        else {
+          try { result = JSON.parse(old.result) ?? { status: "uncertain" }; }
+          catch { result = { status: "uncertain" }; }
+        }
+      } else {
+        this.db.prepare("INSERT INTO contract_receipts VALUES(?,?,?,?)")
+          .run(connection, key, hash, JSON.stringify({ status: "uncertain" }));
+        if (binding) this.db.prepare("INSERT INTO contract_receipt_bindings VALUES(?,?,?)")
+          .run(connection, key, binding);
+      }
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
     }
-    this.db
-      .prepare("INSERT INTO contract_receipts VALUES(?,?,?,?)")
-      .run(connection, key, hash, JSON.stringify({ status: "uncertain" }));
-    return null;
   }
   receipt(connection: string, key: string, result: unknown) {
     this.db
