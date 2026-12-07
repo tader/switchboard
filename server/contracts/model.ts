@@ -27,7 +27,7 @@ export type {
   FilesystemRoot,
   FilesystemUpload,
 } from "../plugins/api.ts";
-import { bindLegacyOperation, contractDescriptor } from "./registry.ts";
+import { contractDescriptor, legacyOperation } from "./registry.ts";
 import type { ContractDefinition } from "../plugins/api.ts";
 
 export const CONTRACT_OPERATIONS = Object.freeze({
@@ -53,10 +53,10 @@ export function validateDefinition(value: ContractDefinition) {
     if (value[key] !== undefined && typeof value[key] !== "function")
       throw Error("Invalid contract " + key);
   for (const name of Object.keys(value.operations)) {
-    const binding = bindLegacyOperation(value, name);
-    if (!binding) throw Error("Invalid contract operation " + name);
-    const { handler: op, operation } = binding;
+    const operation = legacyOperation(name)?.operation;
+    const op = value.operations[name];
     if (
+      !operation || !op || op.category !== operation.category ||
       typeof op.readOnly !== "boolean" ||
       typeof op.invoke !== "function" ||
       (operation.policy === "filesystem-v1" && typeof op.authorize !== "function") ||

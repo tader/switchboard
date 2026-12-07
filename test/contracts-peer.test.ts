@@ -78,8 +78,8 @@ const upstream = http.createServer(async (req, res) => {
   res.writeHead(404).end("{}");
 });
 upstream.listen(0, "127.0.0.1");
-function emit(id: string) {
-  events.push({ seq: ++seq, id });
+function emit(id: string, category = "messaging") {
+  events.push({ seq: ++seq, id, category });
   for (const fn of [...waiting]) fn();
 }
 after(async () => {
@@ -369,7 +369,13 @@ test("shared contracts and durable changes traverse multiple protocol-3 peers wi
   );
   const page = await change(gateway, sub.id, sub.cursor);
   assert.equal(page.connectionId, local.id);
-  assert.equal(page.category, "messaging");
+  emit("new-mail", "email");
+  await until(
+    () => sql(gateway, (db) => db.prepare(
+      "SELECT 1 FROM contract_events WHERE json_extract(event,'$.resourceId')='new-mail' AND json_extract(event,'$.category')='email'",
+    ).get()),
+    "eligible email events traverse both relays",
+  );
   const stored = sql(
     gateway,
     (db) =>
@@ -381,6 +387,7 @@ test("shared contracts and durable changes traverse multiple protocol-3 peers wi
   );
   const replay = await change(gateway, sub.id, stored.seq - 1);
   assert.equal(replay.resourceId, "new-message");
+  assert.equal(replay.category, "messaging");
   for (const instance of [middle, gateway])
     for (const suffix of ["", "-wal"]) {
       const file = path.join(instance.dir, "switchboard.db" + suffix);

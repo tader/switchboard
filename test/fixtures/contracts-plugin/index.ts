@@ -20,6 +20,13 @@ export default function () {
     return r.json();
   }
   const operations: any = {
+    "email.mailboxes.list": {
+      category: "email",
+      readOnly: true,
+      inputSchema: { type: "object" },
+      outputSchema: { type: "object" },
+      invoke: async () => ({ items: [], coverage: { complete: true } }),
+    },
     "messaging.conversations.list": {
       category: "messaging",
       readOnly: true,
@@ -111,7 +118,7 @@ export default function () {
                 events: page.events.map((e: any) => ({
                   sourceId: "event:" + e.seq,
                   event: {
-                    category: "messaging",
+                    category: e.category ?? "messaging",
                     type: "created",
                     resourceType: "message",
                     resourceId: e.id,

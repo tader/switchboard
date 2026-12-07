@@ -1,3 +1,4 @@
+import { normalizePeerContract } from "./peer-view.ts";
 import { ContractValidators } from "./validation.ts";
 import { db } from "../db.ts";
 import { getConnectionRow, loadConnection } from "../connections.ts";
@@ -65,19 +66,7 @@ export async function describeContract(
       signal,
     );
     access.check(row.id);
-    if (view.operations.some(o => o.category === "filesystem")) filesystemEnvelope(view, true);
-    const operations = view.operations.flatMap((advertised) => {
-      const descriptor = legacyOperation(advertised.name)?.operation;
-      if (!descriptor || advertised.category !== descriptor.category ||
-          advertised.readOnly !== (descriptor.effect === "read"))
-        return [];
-      return [{
-        ...advertised,
-        inputSchema: descriptor.inputSchema,
-        outputSchema: descriptor.outputSchema,
-      }];
-    });
-    return { ...view, operations };
+    return normalizePeerContract(view);
   }
   const { conn, service } = loadConnection(access.user.id, row.id),
     definition = service.contracts;

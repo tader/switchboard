@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  bindLegacyOperation,
   contractDescriptor,
   legacyOperation,
   resolveContract,
@@ -8,15 +9,18 @@ import {
 } from "../server/contracts/registry.ts";
 
 test("built-in aliases resolve to immutable versioned descriptor snapshots", () => {
-  for (const [category, count] of [
-    ["calendar", 6], ["email", 15], ["messaging", 11], ["filesystem", 17],
+  for (const [category, count, digest] of [
+    ["calendar", 6, "6073d28c54ccc868711c0c8cd6cc0be40417031e576da5c457696f0a30658dda"],
+    ["email", 15, "d83bb034bdb87f2403d9a327cf5f3dcc69406d80e77eb59b1e0b56cfdac1773c"],
+    ["messaging", 11, "4dad08656ced9f6d39c50c117e5bb33f3a88b72c88e134869e4439b76c1ee820"],
+    ["filesystem", 17, "34e68b3a23b024187b2ec127c5680d12fbc3ec6d07acca5f45c7611c504b3157"],
   ] as const) {
     const descriptor = contractDescriptor(category)!;
     const { selector, operations } = descriptor;
     assert.equal(selector.major, 1);
     assert.equal(selector.revision, 1);
-    assert.match(selector.digest, /^[a-f0-9]{64}$/);
-    assert.equal(resolveContract({ ...selector }), descriptor);
+    assert.equal(selector.digest, digest);
+    assert.equal(resolveContract({ id: category, major: 1, revision: 1, digest }), descriptor);
     assert.equal(resolveContract({ ...selector, major: 2 }), undefined);
     assert.equal(resolveContract({ ...selector, revision: 2 }), undefined);
     assert.equal(resolveContract({ ...selector, digest: "0".repeat(64) }), undefined);
@@ -37,4 +41,24 @@ test("built-in aliases resolve to immutable versioned descriptor snapshots", () 
   assert.equal(legacyOperation("filesystem.uploads.get")?.operation.effect, "read");
   assert.equal(legacyOperation("constructor"), undefined);
   assert.equal(supportsContractEvents("constructor"), false);
+});
+
+
+test("legacy binding rejects handlers that disagree with the host effect", () => {
+  const name = "email.messages.send";
+  const handler = {
+    category: "email" as const,
+    readOnly: true,
+    inputSchema: {},
+    outputSchema: {},
+    invoke: async () => ({ status: "accepted" }),
+  };
+  const definition = {
+    version: 1 as const,
+    available: () => [name],
+    operations: { [name]: handler },
+  };
+  assert.equal(bindLegacyOperation(definition, name), undefined);
+  handler.readOnly = false;
+  assert.equal(bindLegacyOperation(definition, name)?.handler, handler);
 });

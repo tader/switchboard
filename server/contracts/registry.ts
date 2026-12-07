@@ -37,6 +37,15 @@ function freeze<T extends object>(value: T): Readonly<T> {
   return Object.freeze(value);
 }
 
+// These hashes cover the reviewed built-in descriptor bytes, including schemas
+// and policy metadata. A change to those bytes needs a new revision.
+const V1_DIGESTS: Record<Category, string> = {
+  calendar: "6073d28c54ccc868711c0c8cd6cc0be40417031e576da5c457696f0a30658dda",
+  email: "d83bb034bdb87f2403d9a327cf5f3dcc69406d80e77eb59b1e0b56cfdac1773c",
+  messaging: "4dad08656ced9f6d39c50c117e5bb33f3a88b72c88e134869e4439b76c1ee820",
+  filesystem: "34e68b3a23b024187b2ec127c5680d12fbc3ec6d07acca5f45c7611c504b3157",
+};
+
 function builtin(
   id: Category,
   revision: number,
@@ -56,6 +65,8 @@ function builtin(
   const digest = createHash("sha256")
     .update(JSON.stringify({ ...identity, operations, changeEvents }))
     .digest("hex");
+  if (revision !== 1 || digest !== V1_DIGESTS[id])
+    throw Error("Built-in descriptor has no matching frozen revision: " + id);
   return freeze({ selector: { ...identity, digest }, operations, changeEvents });
 }
 
@@ -109,7 +120,8 @@ export function bindLegacyOperation(definition: ContractDefinition, name: string
   if (definition.version !== 1 || !binding || !Object.hasOwn(definition.operations, name))
     return;
   const handler = definition.operations[name];
-  if (!handler || handler.category !== binding.operation.category)
+  if (!handler || handler.category !== binding.operation.category ||
+      handler.readOnly !== (binding.operation.effect === "read"))
     return;
   return { ...binding, handler };
 }
