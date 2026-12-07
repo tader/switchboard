@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { getRequestListener, serve } from '@hono/node-server';
 import { desktopOwnerConsole } from './desktop-owner-console.ts';
+import { dispatchOwnerConsole } from './owner-console-dispatch.ts';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { Hono } from 'hono';
 import { config } from './config.ts';
@@ -122,11 +123,7 @@ const privateWeb = new Hono();
 privateWeb.use('/assets/*', serveStatic({ root: path.relative(process.cwd(), config.webDir) || '.' }));
 privateWeb.get('/', c => fs.existsSync(index) ? c.html(fs.readFileSync(index, 'utf8')) : c.notFound());
 const desktopConsole = ownedProcess && process.env.SWITCHBOARD_INSTALL_MODE === 'runtime'
-  ? desktopOwnerConsole(async (authority, operation) => {
-    authority.assertActive();
-    if (operation === 'status') return { providerReady: false };
-    throw new Error('Owner console operation unavailable');
-  }, getRequestListener(privateWeb.fetch))
+  ? desktopOwnerConsole(dispatchOwnerConsole, getRequestListener(privateWeb.fetch))
   : undefined;
 if (desktopConsole) registerDesktopOwnerConsole(desktopConsole);
 

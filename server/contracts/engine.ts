@@ -82,6 +82,9 @@ async function prepareBinding(
   operation?: string, selector?: unknown, expectedRoute?: unknown,
 ) {
   access.check(row.id);
+  // A classified folder connection may only enter the data plane through live
+  // per-root grant admission. The legacy connection-wide contract has no such proof.
+  if (!row.peer_id && row.private_management) throw new HttpError(403, "operation_not_available");
   if (operation !== undefined && typeof operation !== "string")
     throw badRequest("Operation required");
   const selected = operation ? selectOperation(operation, selector) : undefined;

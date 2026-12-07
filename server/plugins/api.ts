@@ -259,6 +259,18 @@ export interface AuthenticationProfile {
   run<T>(options: { headless: boolean; browserPath?: string; signal?: AbortSignal; timeoutMs?: number }, operation: (browser: AuthenticationBrowser, signal: AbortSignal) => Promise<T>): Promise<T>;
 }
 
+/** Host-private picker. Internal handles and paths never enter the filesystem data contract. */
+export interface OwnerFolderPicker {
+  open(input: { connection?: Connection; signal: AbortSignal }): Promise<{ location: string }>;
+  browse(input: { location: string; cursor?: string; signal: AbortSignal }): Promise<{
+    name: string;
+    parent?: string;
+    selection?: string;
+    children: { name: string; location: string; selectable: boolean }[];
+    nextCursor?: string;
+  }>;
+}
+
 export interface AuthMethod {
   /** Stable authoritative target identity for policy continuity across reconnects.
    * Core also requires matching fresh provider account IDs and method IDs.
@@ -289,6 +301,7 @@ export interface AuthMethod {
   unavailable?: string;
   /** Reserve setup and connection mutations for the private owner console. */
   privateManagement?: boolean;
+  ownerFolderPicker?: OwnerFolderPicker;
   /** Keep existing connections usable without offering this legacy method in setup. */
   hidden?: boolean;
   connect(args: ConnectArgs): Promise<ConnectStep> | ConnectStep;

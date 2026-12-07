@@ -165,4 +165,69 @@ test('private owner console requires an isolated channel, fresh login and one-us
   releaseCommit();
   await completed;
   assert.equal(commits, 0);
+
+  const { dispatchOwnerConsole } = await import('../server/owner-console-dispatch.ts');
+  const { plugins } = await import('../server/plugins/manager.ts');
+  const { describeContract } = await import('../server/contracts/engine.ts');
+  const { initKey, encrypt } = await import('../server/crypto.ts');
+  initKey();
+  const firstDraft = new AbortController();
+  const otherDraft = new AbortController();
+  const scope = (controller: AbortController, userId = owner.id) => ({
+    userId, signal: controller.signal, assertActive() { assert.equal(controller.signal.aborted, false); },
+  });
+  let providerSignal: AbortSignal | undefined;
+  plugins.services.set('owner-fixture', {
+    pluginId: 'owner-fixture',
+    service: {
+      id: 'owner-fixture', name: 'Owner fixture', authMethods: [{
+        id: 'folder', name: 'Folder', privateManagement: true,
+        connect: () => { throw Error('Generic Connect called'); }, authorize() {},
+        ownerFolderPicker: {
+          async open({ signal }) { providerSignal = signal; return { location: 'native-root' }; },
+          async browse({ location }) {
+            if (location === 'native-root') return {
+              name: 'Locations', children: [{ name: 'Files', location: 'native-child', selectable: true }],
+              nextCursor: 'native-cursor',
+            };
+            return { name: 'Files', selection: 'native-selection', parent: 'native-root', children: [] };
+          },
+        },
+      }],
+    },
+  });
+  const primary = scope(firstDraft);
+  const unrelated = scope(otherDraft, backup.id);
+  const opened = await dispatchOwnerConsole(primary, 'openDraft', { serviceId: 'owner-fixture', methodId: 'folder' }) as {
+    draftId: string; browseHandle: string; canSave: boolean;
+  };
+  assert.equal(opened.canSave, false);
+  await assert.rejects(dispatchOwnerConsole(unrelated, 'browse', opened), /draft_expired/);
+  await assert.rejects(dispatchOwnerConsole(primary, 'browse', { ...opened, browseHandle: 'native-root' }), /invalid_handle/);
+  const page = await dispatchOwnerConsole(primary, 'browse', opened) as {
+    name: string; selection?: string; children: { name: string; browseHandle: string; selectable: boolean }[]; nextCursor: string;
+  };
+  assert.equal(page.name, 'Locations');
+  assert.equal(page.selection, undefined);
+  assert.equal(page.children[0].selectable, true);
+  assert.ok(!JSON.stringify(page).includes('native-'));
+  const childRequest = { draftId: opened.draftId, browseHandle: page.children[0].browseHandle };
+  await assert.rejects(dispatchOwnerConsole(primary, 'browse', { ...childRequest, cursor: page.nextCursor }), /invalid_handle/);
+  const leaf = await dispatchOwnerConsole(primary, 'browse', childRequest) as { name: string; selection: string };
+  assert.equal(leaf.name, 'Files');
+  assert.ok(leaf.selection);
+  assert.notEqual(leaf.selection, 'native-selection');
+  assert.deepEqual(await dispatchOwnerConsole(primary, 'cancelDraft', { draftId: opened.draftId }), { cancelled: true });
+  assert.equal(providerSignal?.aborted, true);
+  await dispatchOwnerConsole(primary, 'openDraft', { serviceId: 'owner-fixture', methodId: 'folder' });
+  firstDraft.abort();
+  assert.equal(providerSignal?.aborted, true);
+
+  const stamp = Date.now();
+  database.run(`INSERT INTO connections(id,user_id,service_id,method_id,name,private_management,
+    config_enc,credentials_enc,created_at,updated_at) VALUES(?,?,'owner-fixture','folder','private-test',1,?,?,?,?)`,
+    'private-test', owner.id, encrypt({}), encrypt({}), stamp, stamp);
+  await assert.rejects(describeContract({ user: owner, principal: 'fixture', check() {} }, 'private-test', otherDraft.signal),
+    /operation_not_available/);
+
 });
