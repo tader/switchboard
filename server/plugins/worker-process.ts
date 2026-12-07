@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync, readlinkSync } from 'node:fs';
+import { windowsWorkerProcessIdentity, windowsWorkerProcessRetired } from './windows-worker-retirement.ts';
 
 function linuxContext() {
   if (process.platform !== 'linux') return;
@@ -16,7 +17,7 @@ function startTime(pid: number) {
   const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
   // The executable name can contain spaces and closing parentheses.
   const tick = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
-  if (!/^\d+$/.test(tick ?? '')) throw Error('Process start time unavailable');
+  if (!/^(0|[1-9]\d*)$/.test(tick ?? '')) throw Error('Process start time unavailable');
   return tick;
 }
 
@@ -36,6 +37,7 @@ function processAbsent(pid: number) {
 }
 
 export function workerProcessIdentity() {
+  if (process.platform === 'win32') return windowsWorkerProcessIdentity();
   if (process.platform === 'darwin') {
     const boot = darwinBootSession();
     return boot && JSON.stringify({ platform: 'darwin', boot, pid: process.pid });
@@ -47,6 +49,7 @@ export function workerProcessIdentity() {
 }
 
 export function workerProcessRetired(value: string) {
+  if (process.platform === 'win32') return windowsWorkerProcessRetired(value);
   if (process.platform === 'darwin') {
     const boot = darwinBootSession();
     if (!boot) return false;
@@ -65,7 +68,7 @@ export function workerProcessRetired(value: string) {
     if (previous?.boot !== context.boot || previous.namespace !== context.namespace ||
         previous.timeNamespace !== context.timeNamespace ||
         !Number.isSafeInteger(previous.pid) || previous.pid < 1 ||
-        typeof previous.start !== 'string' || !/^\d+$/.test(previous.start)) return false;
+        typeof previous.start !== 'string' || !/^(0|[1-9]\d*)$/.test(previous.start)) return false;
     try {
       return startTime(previous.pid) !== previous.start;
     } catch (error) {

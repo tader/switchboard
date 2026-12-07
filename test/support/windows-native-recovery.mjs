@@ -22,9 +22,24 @@ async function core() {
   const { recoverFolderAccessChange } = await import("../../server/folder-root-access.ts");
   initKey();
   database.initDb();
-  await plugins.start();
   const { db, one, run } = database;
-  const getFence = () => one("SELECT generation FROM plugin_retirement_fences WHERE plugin_id = ?", providerId);
+  const getFence = () => one("SELECT generation,worker_process FROM plugin_retirement_fences WHERE plugin_id = ?", providerId);
+  if (mode === "probe-live") {
+    const { workerProcessRetired } = await import("../../server/plugins/worker-process.ts");
+    const fence = getFence();
+    assert.equal(fence.generation, process.env.FIXTURE_PREVIOUS_GENERATION);
+    assert.equal(workerProcessRetired(fence.worker_process), false);
+    db.close();
+    await report({});
+    return;
+  }
+  let originalProof;
+  if (process.env.FIXTURE_INVALID_PROOF === "1") {
+    originalProof = getFence().worker_process;
+    const invalid = { ...JSON.parse(originalProof), token: "0".repeat(64) };
+    run("UPDATE plugin_retirement_fences SET worker_process = ? WHERE plugin_id = ?", JSON.stringify(invalid), providerId);
+  }
+  await plugins.start();
   let result;
   if (mode === "publish") {
     assert.ok(plugins.service(providerId));
@@ -65,8 +80,13 @@ async function core() {
     run("INSERT INTO folder_access_change_admissions VALUES(?,?)", changeId, admission.id);
     run("DELETE FROM connections WHERE id = ?", connectionId);
     if (process.env.FIXTURE_ABRUPT === "1") {
+      const proof = JSON.parse(getFence().worker_process);
+      assert.equal(proof.platform, "win32");
+      assert.equal(proof.pid, process.pid);
+      const exitWhenRequested = once(process, "message");
       await new Promise((ok, fail) => process.send({ pid: process.pid, generation: admission.provider_generation, key: admission.receipt_key },
         error => error ? fail(error) : ok()));
+      assert.equal((await exitWhenRequested)[0], "exit-without-dispose");
       process.exit(91);
     }
     await plugins.stop();
@@ -75,7 +95,7 @@ async function core() {
   } else {
     const change = one("SELECT user_id FROM folder_access_changes WHERE id = ?", changeId);
     const recovery = await recoverFolderAccessChange(change.user_id, changeId, revision, () => {});
-    const fenced = process.env.FIXTURE_ABRUPT === "1";
+    const fenced = process.env.FIXTURE_EXPECT_PENDING === "1";
     assert.equal(recovery.state, fenced ? "pending" : "confirmed");
     const settlement = one("SELECT state FROM folder_publication_settlements");
     assert.equal(settlement?.state, fenced ? undefined : "completed");
@@ -90,14 +110,21 @@ async function core() {
       assert.equal(one("SELECT count(*) n FROM folder_publication_admissions").n, 0);
     }
     await plugins.stop();
+    if (originalProof) {
+      run("UPDATE plugin_retirement_fences SET worker_process = ? WHERE plugin_id = ?", originalProof, providerId);
+    }
     result = { state: recovery.state };
   }
   db.close();
+  await report(result);
+}
+
+async function report(result) {
   await new Promise((ok, fail) => process.send({ pid: process.pid, ...result }, error => error ? fail(error) : ok()));
   process.disconnect();
 }
 
-async function start(env, phase, expectedExit = 0) {
+async function start(env, phase, expectedExit = 0, onReady) {
   const child = fork(fileURLToPath(import.meta.url), [], {
     env: { ...process.env, ...env, FIXTURE_NATIVE_RECOVERY_PHASE: phase },
     stdio: ["ignore", "inherit", "inherit", "ipc"],
@@ -114,6 +141,7 @@ async function start(env, phase, expectedExit = 0) {
       timeout,
     ]);
     assert.equal(result.pid, child.pid);
+    if (onReady) await Promise.race([onReady(result, child), timeout]);
     // libuv waits for the original Windows process handle, independently of
     // any PID lookup or later PID reuse.
     assert.deepEqual(await Promise.race([exited, timeout]), [expectedExit, null]);
@@ -222,21 +250,28 @@ if (mode) {
         SWITCHBOARD_WATCH_PLUGINS: "false", SWITCHBOARD_PUBLIC_URL: "http://owning.invalid",
         SWITCHBOARD_SHARED_CONTRACTS: "1", FIXTURE_ROOT: root, FIXTURE_ABRUPT: abrupt ? "1" : "0",
       };
-      const old = await start(env, "publish", abrupt ? 91 : 0);
+      const recoveryEnv = old => ({
+        ...env, FIXTURE_PREVIOUS_GENERATION: old.generation, FIXTURE_RECEIPT_KEY: old.key,
+      });
+      const old = await start(env, "publish", abrupt ? 91 : 0, abrupt ? async (publishing, child) => {
+        await start(recoveryEnv(publishing), "probe-live");
+        child.send("exit-without-dispose");
+      } : undefined);
       assert.equal(await readFile(target, "utf8"), "after");
       const installed = await stat(target, { bigint: true });
       const evidence = await readdir(staging);
       assert.equal(evidence.length, 1);
-      const fresh = await start({
-        ...env, FIXTURE_PREVIOUS_GENERATION: old.generation, FIXTURE_RECEIPT_KEY: old.key,
-      }, "recover");
-      assert.equal(fresh.state, abrupt ? "pending" : "confirmed");
+      if (abrupt) {
+        await start({ ...recoveryEnv(old), FIXTURE_EXPECT_PENDING: "1", FIXTURE_INVALID_PROOF: "1" }, "recover");
+      }
+      const fresh = await start(recoveryEnv(old), "recover");
+      assert.equal(fresh.state, "confirmed");
       const unchanged = await stat(target, { bigint: true });
       assert.equal(unchanged.ino, installed.ino);
       assert.equal(unchanged.ctimeNs, installed.ctimeNs);
       assert.equal(await readFile(target, "utf8"), "after");
       assert.deepEqual(await readdir(staging), evidence);
-      console.log(abrupt ? "Windows abrupt exit kept the unsupported core recovery fenced" :
+      console.log(abrupt ? "Windows crash recovery required exact process evidence and did not publish twice" :
         "Windows acknowledged restart settled the real native rename without another effect");
     } finally {
       await rm(scratch, { recursive: true, force: true });

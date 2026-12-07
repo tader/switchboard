@@ -134,6 +134,7 @@ test('native plugin reload requires definitive retirement of its previous genera
         const incomparable = JSON.stringify({ ...processIdentity, timeNamespace: 'time:[0]', start: '0' });
         assert.equal(workerProcessRetired(incomparable), false);
         assert.equal(workerProcessRetired(JSON.stringify({ ...processIdentity, start: Number(processIdentity.start) })), false);
+        assert.equal(workerProcessRetired(JSON.stringify({ ...processIdentity, start: '0' + processIdentity.start })), false);
         const crashId = 'crash-fixture';
         const crashDir = path.join(dir, 'plugins', crashId);
         await mkdir(crashDir);

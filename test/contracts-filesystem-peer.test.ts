@@ -520,6 +520,36 @@ test("a held metadata lookup cannot return a label from a withdrawn token ceilin
     const result = await list;
     assert.equal(result.data.find((item: any) => item.id === firstId).displayLabel, undefined);
     assert.equal(result.data.find((item: any) => item.id !== firstId).displayLabel, "Approved files");
+
+    const ordinary = await recipient.request("POST", "/api/connections", { service: "filesystem-test", method: "fixture", name: "ordinary" });
+    assert.equal(ordinary.status, 200);
+    const secondId = ids.find(row => row.remote_connection_id === "second")!.id;
+    const initialScope = [firstId, secondId, ordinary.data.connection.id];
+    for (const [kind, detail] of [["narrow", false], ["narrow", true], ["revoke", false], ["revoke", true]] as const) {
+      const currentToken = (await recipient.request("POST", "/api/tokens", {
+        name: kind + (detail ? "-detail" : "-list"), connectionIds: initialScope,
+      })).data;
+      for (const id of [firstId, secondId]) {
+        assert.equal((await recipient.request("PUT", `/api/connections/${id}/folder-received-token-grants/${currentToken.token.id}`,
+          { mode: "read-only" })).status, 200);
+      }
+      messages.length = 0;
+      const path = detail ? `/api/connections/${firstId}` : "/api/connections";
+      const pendingResponse = recipient.request("GET", path, undefined, currentToken.secret);
+      await until(() => messages.filter(m => m.type === "request").length === (detail ? 1 : 2));
+      const tokenPath = `/api/tokens/${currentToken.token.id}`;
+      const changed = kind === "revoke" ? await recipient.request("DELETE", tokenPath)
+        : await recipient.request("PATCH", tokenPath, { connectionIds: [secondId] });
+      assert.equal(changed.status, 200);
+      for (const message of messages.filter(m => m.type === "request")) reply(message);
+      const response = await pendingResponse;
+      if (kind === "revoke") assert.equal(response.status, 401);
+      else if (detail) assert.equal(response.status, 403);
+      else {
+        assert.equal(response.status, 200);
+        assert.deepEqual(response.data.map((item: any) => item.id), [secondId]);
+      }
+    }
   } finally { socket.close(); }
 });
 

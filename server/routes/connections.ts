@@ -15,7 +15,7 @@ import { Hono, type Context } from 'hono';
 import { type Env, assertConnectionAccess, identify, requireFullAccess, requireUser } from '../auth.ts';
 import { config } from '../config.ts';
 import {
-  cancelFlow, completeFromPaste, completeRedirect, deleteConnection, getConnectionRow, listConnections, listServices, loadConnection, pollDevice, renameConnection, startConnect,
+  cancelFlow, completeFromPaste, completeRedirect, deleteConnection, getConnectionRow, listConnections, listServices, loadConnection, toView, pollDevice, renameConnection, startConnect,
 } from '../connections.ts';
 import { decrypt, randomId } from '../crypto.ts';
 import { all, now, one, run } from '../db.ts';
@@ -59,40 +59,60 @@ api.put('/connections/:ref/shares', requireFullAccess, async (c) => c.json(setCo
 api.get('/browser-profiles', requireFullAccess, c => { listConnections(c.get('user').id); return c.json(listBrowserProfiles(c.get('user').id)); });
 api.patch('/browser-profiles/:id', requireFullAccess, async c => c.json(renameBrowserProfile(c.get('user').id, c.req.param('id'), (await c.req.json()).name)));
 
-async function projectConnection(c: Context<Env>, view: ReturnType<typeof listConnections>[number]) {
+async function connectionLabel(c: Context<Env>, id: string) {
   const access = websocketAccess(c);
-  const fallback = c.get('token')?.connectionIds && view.credential
-    ? { ...view, credential: null, reusable: false, canIssueToken: false } : view;
-  if (view.peer) {
-    const row = one<{ id: string; user_id: string; peer_id: string; remote_connection_id: string }>(
-      'SELECT id,user_id,peer_id,remote_connection_id FROM connections WHERE id = ? AND user_id = ? AND peer_id IS NOT NULL',
-      view.id, access.user.id,
-    );
-    const evidence = row && await receivedFolderLabel(access, row, c.req.raw.signal);
-    const peer = view.peer;
-    if (evidence) return () => evidence.current() ?
-      { ...view, displayLabel: evidence.label, status: 'ok' as const, statusMessage: null,
-        peer: { ...peer, connectionName: evidence.label } } : fallback;
+  const row = one<{ id: string; user_id: string; peer_id: string; remote_connection_id: string }>(
+    'SELECT id,user_id,peer_id,remote_connection_id FROM connections WHERE id = ? AND user_id = ? AND peer_id IS NOT NULL',
+    id, access.user.id,
+  );
+  return row ? receivedFolderLabel(access, row, c.req.raw.signal) : undefined;
+}
+
+function serializeConnection(c: Context<Env>, row: any, evidence: Awaited<ReturnType<typeof connectionLabel>>) {
+  const view = toView(row);
+  if (view.peer && evidence?.current())
+    return { ...view, displayLabel: evidence.label, status: 'ok' as const, statusMessage: null,
+      peer: { ...view.peer, connectionName: evidence.label } };
+  if (c.get('token')?.connectionIds) {
+    delete view.browserProfile;
+    if (view.credential) return { ...view, credential: null, reusable: false, canIssueToken: false };
   }
-  return () => fallback;
+  return view;
+}
+
+function revalidateConnectionCaller(c: Context<Env>, userId: string) {
+  if (!identify(c) || c.get('user').id !== userId) throw new HttpError(401, 'Sign in or pass an API token');
 }
 
 api.get('/connections', async c => {
   c.header('cache-control', 'no-store');
-  const views = listConnections(c.get('user').id, c.get('token')?.connectionIds);
-  const projected = [];
+  const userId = c.get('user').id;
+  const views = listConnections(userId, c.get('token')?.connectionIds);
+  const evidence = new Map<string, Awaited<ReturnType<typeof connectionLabel>>>();
   for (let offset = 0; offset < views.length; offset += 8)
-    projected.push(...await Promise.all(views.slice(offset, offset + 8).map(view => projectConnection(c, view))));
-  return c.json(projected.map(serialize => serialize()));
+    await Promise.all(views.slice(offset, offset + 8).map(async view => {
+      if (view.peer) evidence.set(view.id, await connectionLabel(c, view.id));
+    }));
+  revalidateConnectionCaller(c, userId);
+  const scope = c.get('token')?.connectionIds;
+  return c.json(views.flatMap(view => {
+    if (scope && !scope.includes(view.id)) return [];
+    const row = one('SELECT * FROM connections WHERE id = ? AND user_id = ?', view.id, userId);
+    return row ? [serializeConnection(c, row, evidence.get(view.id))] : [];
+  }));
 });
 
 api.get('/connections/:ref', async c => {
   c.header('cache-control', 'no-store');
-  const row = getConnectionRow(c.get('user').id, c.req.param('ref'));
+  const userId = c.get('user').id;
+  const row = getConnectionRow(userId, c.req.param('ref'));
   assertConnectionAccess(c, row.id);
-  const view = listConnections(c.get('user').id, c.get('token')?.connectionIds).find(view => view.id === row.id);
-  if (!view) throw notFound();
-  return c.json((await projectConnection(c, view))());
+  const evidence = row.peer_id ? await connectionLabel(c, row.id) : undefined;
+  revalidateConnectionCaller(c, userId);
+  assertConnectionAccess(c, row.id);
+  const current = one('SELECT * FROM connections WHERE id = ? AND user_id = ?', row.id, userId);
+  if (!current) throw notFound();
+  return c.json(serializeConnection(c, current, evidence));
 });
 
 // POST keeps argument values out of query strings and requires same-origin cookie requests.
