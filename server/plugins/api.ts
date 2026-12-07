@@ -261,7 +261,7 @@ export interface AuthenticationProfile {
 
 /** Native, host-private operations for the ordinary single-folder connection form. */
 export interface FolderSettings {
-  open(input: { currentBinding?: unknown; signal: AbortSignal }): Promise<{ location: string; path?: string }>;
+  open(input: { currentBinding?: unknown; signal: AbortSignal }): Promise<{ location: string; path?: string; unavailable?: true }>;
   browse(input: { location: string; cursor?: string; signal: AbortSignal }): Promise<{
     name: string;
     path?: string;

@@ -69,18 +69,21 @@ function saved(actor: Actor, id: string) {
   return row;
 }
 
+function issueMutation(draft: Draft) {
+  run('INSERT INTO folder_mutation_fences(user_id,mutation_id,fenced) VALUES(?,?,0)', draft.actor.userId, draft.mutationId);
+}
+
 function fenceMutation(draft: Draft) {
-  run(`INSERT INTO folder_mutation_fences(user_id,mutation_id)
-    SELECT id, ? FROM users WHERE id = ? ON CONFLICT DO NOTHING`, draft.mutationId, draft.actor.userId);
+  run('UPDATE folder_mutation_fences SET fenced = 1 WHERE user_id = ? AND mutation_id = ?', draft.actor.userId, draft.mutationId);
 }
 
 function discard(key: string, fence = true) {
   const draft = drafts.get(key);
   if (!draft) return;
+  if (fence) fenceMutation(draft);
   drafts.delete(key);
   draft.lifetime.abort();
   draft.handles.clear();
-  if (fence) fenceMutation(draft);
 }
 
 export function retireConnectionFolderDrafts(connectionId: string) {
@@ -96,6 +99,9 @@ function sweepDrafts() {
 }
 
 export function startFolderSettingsCleanup() {
+  // The runtime has exclusive ownership of the database. After restart the
+  // former process's in-memory drafts cannot accept a delayed save.
+  run('UPDATE folder_mutation_fences SET fenced = 1 WHERE fenced = 0');
   const timer = setInterval(sweepDrafts, 5_000);
   timer.unref();
   const unsubscribe = onAccessChange(sweepDrafts);
@@ -116,18 +122,18 @@ function object(input: unknown): Record<string, unknown> {
   return input as Record<string, unknown>;
 }
 
-function draftFor(actor: Actor, key: string) {
+function draftFor(actor: Actor, key: string, retireInvalid = true) {
   assertActor(actor);
   const draft = drafts.get(key);
   if (!draft || draft.actor.issuer !== actor.issuer) throw new HttpError(409, 'folder_draft_expired');
   if (draft.expires <= now()) {
-    discard(key);
+    if (retireInvalid) discard(key);
     throw new HttpError(409, 'folder_draft_expired');
   }
   try {
     if (providerFor(draft.serviceId, draft.methodId) !== draft.provider) throw new Error();
   } catch {
-    discard(key);
+    if (retireInvalid) discard(key);
     throw new HttpError(409, 'folder_draft_expired');
   }
   if (draft.connectionId) {
@@ -135,7 +141,7 @@ function draftFor(actor: Actor, key: string) {
       assertFolderConnected(draft.connectionId);
       if (saved(actor, draft.connectionId).revision !== draft.revision) throw new HttpError(409, 'folder_settings_conflict');
     } catch (error) {
-      discard(key);
+      if (retireInvalid) discard(key);
       throw error;
     }
   }
@@ -165,8 +171,8 @@ export async function openFolderDraft(actor: Actor, value: unknown) {
   sweepDrafts();
   const input = object(value);
   const connectionId = input.connectionId === undefined ? undefined : required(input.connectionId);
-  if (connectionId) assertFolderConnected(connectionId);
   const row = connectionId ? saved(actor, connectionId) : undefined;
+  if (row) assertFolderConnected(row.id);
   const serviceId = row?.service_id ?? required(input.serviceId);
   const methodId = row?.method_id ?? required(input.methodId);
   const provider = providerFor(serviceId, methodId);
@@ -190,9 +196,10 @@ export async function openFolderDraft(actor: Actor, value: unknown) {
       currentBinding: row ? decrypt(row.credentials_enc) : undefined, signal: draft.lifetime.signal,
     }));
     draftFor(actor, key);
+    issueMutation(draft);
     return {
       draftId: key, location: handle(key, draft, { kind: 'location', value: location.location }),
-      mutationId: draft.mutationId, saved: row ? { path: location.path, allowWrite: !!row.allow_write, revision: row.revision, displayLabel: row.display_label ?? row.name } : undefined,
+      mutationId: draft.mutationId, saved: row ? { path: location.path, allowWrite: !!row.allow_write, revision: row.revision, displayLabel: row.display_label ?? row.name, unavailable: location.unavailable === true } : undefined,
     };
   } catch (error) {
     discard(key, false);
@@ -239,6 +246,7 @@ export function renewFolderMutation(actor: Actor, key: string) {
   fenceMutation(draft);
   draft.mutationId = randomToken();
   draft.armedDigest = undefined;
+  issueMutation(draft);
   return { mutationId: draft.mutationId };
 }
 
@@ -256,7 +264,7 @@ export function folderMutationStatus(actor: Actor, mutationId: string) {
     const accessChange = accessChangeId ? getFolderAccessChange(actor.userId, accessChangeId) : undefined;
     return { state: 'committed', connectionId: receipt.connection_id, revision: receipt.revision, accessChange };
   }
-  const fenced = one('SELECT 1 FROM folder_mutation_fences WHERE user_id = ? AND mutation_id = ?', actor.userId, mutationId);
+  const fenced = one('SELECT 1 FROM folder_mutation_fences WHERE user_id = ? AND mutation_id = ? AND fenced = 1', actor.userId, mutationId);
   return { state: fenced ? 'uncommitted' : 'unknown' };
 }
 
@@ -314,7 +322,10 @@ export async function saveFolderSettings(actor: Actor, target: Omit<Target, 'rev
     const revision = randomToken();
     let accessChange: ReturnType<typeof recordFolderAccessChange> | undefined;
     try {
-      draftFor(actor, key);
+      draftFor(actor, key, false);
+      if (!one('SELECT 1 FROM folder_mutation_fences WHERE user_id = ? AND mutation_id = ? AND fenced = 0', actor.userId, mutationId)) {
+        throw new HttpError(409, 'folder_mutation_conflict');
+      }
       try { prepared?.assertCurrent(); }
       catch { throw new HttpError(409, 'folder_selection_unavailable'); }
       if (draft.connectionId) {
@@ -327,7 +338,7 @@ export async function saveFolderSettings(actor: Actor, target: Omit<Target, 'rev
         run('UPDATE folder_connection_settings SET revision = ?, allow_write = ?, display_label = ? WHERE connection_id = ?',
           revision, +write, label, connectionId);
         if (selection || (row.allow_write && !write)) {
-          accessChange = recordFolderAccessChange(actor.userId, connectionId, label, selection ? 'replace' : 'reduce');
+          accessChange = recordFolderAccessChange(actor.userId, connectionId, label, selection ? 'replace' : 'reduce', row.revision);
         }
       } else {
         connectionId = randomId('c');
@@ -342,9 +353,13 @@ export async function saveFolderSettings(actor: Actor, target: Omit<Target, 'rev
       result = resultFor(actor, connectionId, revision, accessChange);
       run(`INSERT INTO folder_settings_receipts(user_id,mutation_id,issuer,request_digest,connection_id,revision,response)
         VALUES(?,?,?,?,?,?,?)`, actor.userId, mutationId, actor.issuer, digest, connectionId, revision, JSON.stringify(result));
+      run('DELETE FROM folder_mutation_fences WHERE user_id = ? AND mutation_id = ?', actor.userId, mutationId);
       db.exec('COMMIT');
     } catch (error) {
       db.exec('ROLLBACK');
+      // When the draft changed during prepare, retire and persist the fence
+      // outside the rolled-back transaction.
+      try { draftFor(actor, key); } catch {}
       throw error;
     }
     discard(key, false);
