@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { connectionPolicyAdvisory } from '../connection-policy-upgrades.ts';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { lt, satisfies, valid } from 'semver';
@@ -15,6 +16,7 @@ export type { RepoRef, GithubContext };
 export interface UpdateOptions { channel?: 'latest' | 'release' | 'branch'; ref?: string | null; githubConnectionId?: string | null }
 export interface UpdateRequest extends UpdateOptions { id: string }
 export interface PlanChange {
+  connectionPolicyAdvisory?: string;
   id: string; name: string; fromVersion: string | null; version: string;
   action: 'install' | 'update'; dependency: boolean; source: GithubSource;
 }
@@ -250,9 +252,9 @@ async function buildPlanNow(installations: { input: RepoRef; expectedId?: string
     if (snapshot() !== before) throw stale();
     const changes = [...selected.values()].map((c): PlanChange => {
       const previous = plugins.plugins.get(c.manifest.id);
-      return { id: c.manifest.id, name: c.manifest.name, fromVersion: previous?.manifest.version ?? null, version: c.manifest.version, action: previous ? 'update' : 'install', dependency: !c.explicit, source: c.source };
+      return { id: c.manifest.id, name: c.manifest.name, fromVersion: previous?.manifest.version ?? null, version: c.manifest.version, action: previous ? 'update' : 'install', dependency: !c.explicit, source: c.source, connectionPolicyAdvisory: connectionPolicyAdvisory(previous?.manifest.version ?? null, c.manifest) };
     });
-    const view: PluginPlan = { planId: randomToken(24), expiresAt: now() + 10 * 60_000, changes, affectedDependents: [...affected].sort(), requiresReview: changes.some((c) => c.dependency && c.action === 'update') };
+    const view: PluginPlan = { planId: randomToken(24), expiresAt: now() + 10 * 60_000, changes, affectedDependents: [...affected].sort(), requiresReview: changes.some((c) => (c.dependency && c.action === 'update') || c.connectionPolicyAdvisory) };
     // Bound retained previews; another tab can simply request a new one.
     for (const p of [...plans.values()].filter((p) => p.owner === owner(ctx)).slice(0, -9)) cleanup(p);
     if (plans.size >= 100) cleanup(plans.values().next().value!);
@@ -340,7 +342,7 @@ export function applyPlan(planId: string, ctx: GithubContext = {}) {
 
 function requireReview(plan: PluginPlan) {
   if (plan.requiresReview) {
-    const error = new HttpError(409, 'A shared dependency needs upgrading. Review the coordinated installation or update first.');
+    const error = new HttpError(409, 'Review the coordinated plugin changes and upgrade notices before applying.');
     Object.assign(error, { code: 'plugin_review_required', plan });
     throw error;
   }

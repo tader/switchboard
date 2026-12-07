@@ -1,5 +1,6 @@
 import { ListToolbar, ListFeedback, SortHeader, useList, useViewState } from '../components/ListControls';
 import { useEffect, useState } from 'react';
+import { Link, useNavigate } from 'react-router';
 import { ArrowUpCircle, Download, GitBranch, MoreHorizontal, Puzzle, RefreshCw, ScrollText, Settings2, Trash2 } from 'lucide-react';
 import { api, type Field, type PluginInfo } from '../api';
 import { rememberUpdates, remembersUpdates, planWithRememberedAccess } from '../plugin-update';
@@ -21,6 +22,7 @@ const STATUS: Record<PluginInfo['status'], { label: string; tone: 'green' | 'red
 };
 
 export function Plugins() {
+  const navigate = useNavigate();
   const toast = useToast();
   const confirm = useConfirm();
   const plugins = useResource(() => api<PluginInfo[]>('/admin/plugins'));
@@ -120,6 +122,7 @@ export function Plugins() {
         }
       />
       {updateErrors.length > 0 && <Alert><ul className="space-y-1">{updateErrors.map((error, i) => <li key={i}>{error}</li>)}</ul></Alert>}
+      {plugins.data?.filter(p => p.connectionPolicyNotice).map(p => <Alert key={p.id} tone="amber" className="mb-4"><p className="font-semibold">{p.name} writes paused after upgrade.</p><p>Review your connections and enable confirmed business writes where needed.</p><div className="mt-2 flex flex-wrap items-center gap-3"><Link className="font-medium underline underline-offset-4" to={`/admin/plugins/${encodeURIComponent(p.id)}/connections/${encodeURIComponent(p.connectionPolicyNotice!.serviceId)}/policies`}>Review {p.name} connections</Link><Button size="sm" disabled={busy === p.id} onClick={() => run(p.id, () => api(`/admin/plugins/${encodeURIComponent(p.id)}/connection-policy-notice/acknowledge`, { body: { version: p.connectionPolicyNotice!.version } }), 'Upgrade notice acknowledged')}>Acknowledge notice</Button></div></Alert>)}
       <Tabs value={tab} onChange={setTab} tabs={[{ value: 'installed', label: 'Installed' }, { value: 'community', label: 'Community' }]} className="mb-4" />
       {plugins.error && <Alert>{plugins.error.message}<Button size="sm" variant="ghost" onClick={plugins.reload}>Try again</Button></Alert>}
       {tab === 'community' ? <CommunityPlugins installed={plugins.data ?? []} onInstall={(listings) => setChangeRequest(listings.length === 1 ? { kind: 'install', initial: listings[0] } : { kind: 'install', listings })} /> : plugins.loading && !plugins.data ? (
@@ -185,6 +188,7 @@ export function Plugins() {
                         </IconButton>
                       )}
                       items={[
+                        ...p.services.filter(s => s.connectionPolicies?.length).map(s => ({ label: p.services.filter(item => item.connectionPolicies?.length).length > 1 ? `Manage ${s.name} connection writes` : 'Manage connection writes', icon: <Settings2 />, onSelect: () => navigate(`/admin/plugins/${encodeURIComponent(p.id)}/connections/${encodeURIComponent(s.id)}/policies`) })),
                         {
                           label: upd?.updateAvailable ? 'Update now' : 'Update',
                           icon: <ArrowUpCircle />,

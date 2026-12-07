@@ -162,9 +162,10 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
           <div className="flex items-center justify-between gap-2"><span className="font-semibold">{c.name}</span><Badge>{c.dependency ? 'Dependency' : c.action === 'install' ? 'Install' : 'Update'}</Badge></div>
           <p className="mt-1 text-xs">{c.fromVersion ? `${c.fromVersion} → ${c.version}` : c.version}</p>
           <p className="mt-1 break-all text-xs text-zinc-500">{c.source.repo}{c.source.path && `/${c.source.path}`} · {pluginSourceLabel(c.source)} @{c.source.commit.slice(0, 7)}</p>
+          {c.connectionPolicyAdvisory && <Alert tone="amber" className="mt-3">{c.connectionPolicyAdvisory}</Alert>}
         </div>)}</div>
         {plan.affectedDependents.length > 0 && <p className="text-[13px] text-zinc-500">Also reloads: {plan.affectedDependents.join(', ')}.</p>}
-        {plan.requiresReview && <Alert tone="amber">This upgrades a shared dependency. Switchboard checked the version requirements of the enabled plugins that use it.</Alert>}
+        {plan.changes.some(c => c.dependency && c.action === 'update') && <Alert tone="amber">This upgrades a shared dependency. Switchboard checked the version requirements of the enabled plugins that use it.</Alert>}
       </> : <>
         {batch && request?.kind === 'install' && <div className="space-y-2">{request.listings?.map(p => <div key={p.id}><p className="text-[13px] font-semibold">{p.name}</p><p className="break-all text-xs text-zinc-500">{p.repo}{p.path && `/${p.path}`} · {p.ref || 'Latest release'}</p></div>)}</div>}
         {!updating && !batch && <>

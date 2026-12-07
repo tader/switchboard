@@ -15,6 +15,7 @@ const REQUEST_TIMEOUT = 120_000;
 const MAX_MESSAGE = PEER_MAX_MESSAGE;
 
 export interface PeerConnection {
+  connectionPolicyLabels?: { key: string; label: string }[];
   id: string; name: string; serviceId: string; serviceName: string; kind: 'http' | 'mcp';
   hasContracts?: boolean;
   contractAuthRevision?: string;
@@ -194,6 +195,7 @@ export function validatePeerCatalog(value: any): { instanceId: string; connectio
     if (!Array.isArray(c.route) || !c.route.length || c.route.length > MAX_PEER_HOPS || c.route.some((id: any) => typeof id !== 'string' || !id || id.length > 100) || new Set(c.route).size !== c.route.length || c.route.includes(instanceId()) || c.route.at(-1) !== value.instanceId) throw new Error('Peer route contains a loop');
     seen.add(c.id);
     return { id: c.id, name: c.name.slice(0, 100), serviceId: c.serviceId, serviceName: c.serviceName.slice(0, 100), kind: c.kind, status: c.status,
+      connectionPolicyLabels: Array.isArray(c.connectionPolicyLabels) ? c.connectionPolicyLabels.slice(0, 16).filter((p: any) => p && typeof p.key === 'string' && /^[a-zA-Z][a-zA-Z0-9._-]{0,99}$/.test(p.key) && typeof p.label === 'string' && p.label.length <= 200).map((p: any) => ({ key: p.key, label: p.label })) : undefined,
       credentialProvider: c.credentialProvider && c.route.length === 1 && typeof c.credentialProvider.format === 'string' && /^[a-zA-Z0-9/._-]{1,100}$/.test(c.credentialProvider.format) ? { format: c.credentialProvider.format } : undefined,
       hasContracts: c.hasContracts === true && features.includes(CONTRACT_PEER_FEATURE),
       contractAuthRevision: typeof c.contractAuthRevision === 'string' && /^[a-zA-Z0-9_-]{1,100}$/.test(c.contractAuthRevision) ? c.contractAuthRevision : undefined,
