@@ -42,8 +42,13 @@ function challenge() {
   return randomBytes(32).toString('base64url');
 }
 
+interface DesktopAdmission {
+  authorize(signal: AbortSignal, notify: (binding: string) => void): Promise<void>;
+  onSessionClosed(): void;
+}
+
 /** Attach only to an OS-authorized private acceptor. Ordinary ingress never calls this. */
-export function attachOwnerConsoleChannel(server: Server, origin: string, dispatch: OwnerConsoleDispatch) {
+export function attachOwnerConsoleChannel(server: Server, origin: string, dispatch: OwnerConsoleDispatch, desktop?: DesktopAdmission) {
   const host = new URL(origin).host;
   const channels = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024, perMessageDeflate: false });
   const upgrade = (request: IncomingMessage, socket: Duplex, head: Buffer) => {
@@ -63,6 +68,7 @@ export function attachOwnerConsoleChannel(server: Server, origin: string, dispat
     };
     let deadline = Date.now() + loginTimeout;
     let alive = true;
+    let admitted = false;
     let busy = false;
     let login: { userId: string; generation: string; key: KeyObject } | undefined;
     let nonce = challenge();
@@ -90,6 +96,7 @@ export function attachOwnerConsoleChannel(server: Server, origin: string, dispat
       unsubscribe();
       controller.abort();
       clearInterval(heartbeat);
+      if (admitted) desktop?.onSessionClosed();
     });
     channel.on('error', close);
     const send = (message: object) => {
@@ -122,6 +129,16 @@ export function attachOwnerConsoleChannel(server: Server, origin: string, dispat
           }
           loginSucceeded(throttle);
           login = { userId: user.id, generation, key };
+          if (desktop) {
+            try {
+              await desktop.authorize(controller.signal, binding => send({ type: 'desktop_proof_required', binding }));
+              assertActive();
+            } catch {
+              close();
+              return;
+            }
+            admitted = true;
+          }
           deadline = Date.now() + sessionTimeout;
           send({ type: 'signed_in', user: getUser(user.id), nonce });
           return;
@@ -171,7 +188,7 @@ export async function listenForOwnerConsole(socketPath: string, dispatch: OwnerC
     if (request.headers.host !== new URL(ownerConsoleOrigin).host ||
         request.headers['sec-fetch-site'] === 'cross-site' ||
         (request.method !== 'GET' && request.method !== 'HEAD') ||
-        !/^\/(?:assets\/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+)?(?:\?.*)?$/.test(request.url ?? '')) {
+        !isOwnerConsoleAsset(request.url)) {
       response.writeHead(404).end();
       return;
     }
@@ -197,6 +214,10 @@ export async function listenForOwnerConsole(socketPath: string, dispatch: OwnerC
     await stop();
     throw error;
   }
+}
+
+export function isOwnerConsoleAsset(url: string | undefined) {
+  return /^\/(?:assets\/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+)?(?:\?.*)?$/.test(url ?? '');
 }
 
 function matchesSignature(key: KeyObject, origin: string, nonce: string, operation: string, payload: unknown, signature: unknown) {

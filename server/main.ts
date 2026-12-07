@@ -1,7 +1,7 @@
 import { startMcpTasks, stopMcpTasks } from './mcp-tasks.ts';
 import { initOutputStore, maintainOutputs } from './activity-output.ts';
 import { PublicIngress } from './public-ingress.ts';
-import { startLocalManager, registerPublicIngress } from './local-manager.ts';
+import { startLocalManager, registerDesktopOwnerConsole, registerPublicIngress } from './local-manager.ts';
 import { ensureUpdateIdentity, lifecycle, updates, updaterApi, startUpdateChecks } from './updates/control.ts';
 import { runningBuild } from './updates/releases.ts';
 import { lockInstance } from './updates/instance-lock.ts';
@@ -13,7 +13,8 @@ import { stopWebSockets } from './websocket-transport.ts';
 import { stopWebSocketSubscriptions } from './websocket.ts';
 import fs from 'node:fs';
 import path from 'node:path';
-import { serve } from '@hono/node-server';
+import { getRequestListener, serve } from '@hono/node-server';
+import { desktopOwnerConsole } from './desktop-owner-console.ts';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { Hono } from 'hono';
 import { config } from './config.ts';
@@ -117,6 +118,18 @@ const publicIngress = new PublicIngress(request => app.fetch(request), () =>
   ownedProcess && process.env.SWITCHBOARD_INSTALL_MODE === 'runtime' && process.connected && lifecycle.state === 'open' &&
   !!one("SELECT 1 FROM users WHERE role = 'admin' AND disabled = 0 AND password_hash IS NOT NULL"));
 if (ownedProcess && process.env.SWITCHBOARD_INSTALL_MODE === 'runtime') registerPublicIngress(publicIngress);
+const privateWeb = new Hono();
+privateWeb.use('/assets/*', serveStatic({ root: path.relative(process.cwd(), config.webDir) || '.' }));
+privateWeb.get('/', c => fs.existsSync(index) ? c.html(fs.readFileSync(index, 'utf8')) : c.notFound());
+const desktopConsole = ownedProcess && process.env.SWITCHBOARD_INSTALL_MODE === 'runtime'
+  ? desktopOwnerConsole(async (authority, operation) => {
+    authority.assertActive();
+    if (operation === 'status') return { providerReady: false };
+    throw new Error('Owner console operation unavailable');
+  }, getRequestListener(privateWeb.fetch))
+  : undefined;
+if (desktopConsole) registerDesktopOwnerConsole(desktopConsole);
+
 
 let stopPeerAgent = () => {};
 let stopContracts: (() => unknown) | undefined;
@@ -170,6 +183,7 @@ lifecycle.drain = async () => {
   if (draining) return draining;
   lifecycle.state = 'draining';
   publicIngress.stop();
+  desktopConsole?.retire();
   draining = (async () => {
     for (const timer of timers) clearInterval(timer);
     stopUpdateChecks(); stopPeerAgent(); await stopContracts?.();
@@ -202,5 +216,6 @@ for (const sig of ['SIGINT', 'SIGTERM'] as const) process.once(sig, shutdownOwne
 if (ownedProcess) {
   stopOwnedServer = shutdownOwnedServer;
   if (!process.connected) void shutdownOwnedServer();
+  process.once('disconnect', () => desktopConsole?.retire());
   process.on('message', (message: any) => { if (message?.kind === 'local-manager-shutdown') void shutdownOwnedServer(); });
 }

@@ -79,9 +79,23 @@ async function sharingRequest(m: any, epoch: number) {
   }
 }
 function trackUrgent(task: Promise<void>) { urgentWork.add(task); void task.finally(() => urgentWork.delete(task)); }
+async function ownerConsoleRequest(m: { action: string; requestId: string; windowId?: string }) {
+  try {
+    if (m.action === 'openOwnerConsole' && (busy || stopping || quitting)) throw Error('Busy');
+    const result = await ipc(m.action, undefined, m.action === 'closeOwnerConsole' ? { windowId: m.windowId } : undefined);
+    emit({ event: 'owner-console-result', requestId: m.requestId, action: m.action, ...result });
+  } catch {
+    emit({ event: 'owner-console-result', requestId: m.requestId, action: m.action, error: 'Owner console unavailable' });
+  }
+}
 lines.on('line', line => {
   let m: any;
   try { m = JSON.parse(line); } catch { emit({ event: 'error', message: 'Invalid manager message' }); return; }
+  const ownerConsoleRequestId = typeof m.requestId === 'string' && m.requestId.length <= 64;
+  if (m.action === 'closeOwnerConsole' && ownerConsoleRequestId) {
+    trackUrgent(ownerConsoleRequest(m));
+    return;
+  }
   const sharing = m.action === 'public-sharing' && typeof m.requestId === 'string' && m.requestId.length <= 64;
   if (sharing && ['stop', 'revoke', 'suspend'].includes(m.payload?.operation)) {
     // Retirement bypasses both the normal newline queue and an updater tick.
@@ -99,6 +113,7 @@ lines.on('line', line => {
     if (m.action === 'start') await start(m.settings);
     else if (m.action === 'stop' || m.action === 'quit') { await retirement; quitting = m.action === 'quit'; await stop(); if (quitting && !busy) process.exit(0); }
     else if (sharing) await sharingRequest(m, epoch);
+    else if (m.action === 'openOwnerConsole' && ownerConsoleRequestId) await ownerConsoleRequest(m);
     else if (['account-users', 'account-setup', 'account-recovery'].includes(m.action) && typeof m.requestId === 'string' && m.requestId.length <= 64) {
       try {
         if (busy || stopping || quitting) throw Error('Busy');

@@ -1,3 +1,4 @@
+import type { desktopOwnerConsole } from './desktop-owner-console.ts';
 import type { PublicIngress } from './public-ingress.ts';
 import { STABLE_ENDPOINT_RECOVERY_CODE } from '../shared/public-sharing.ts';
 import { createLocalRecoveryInvite, ensureAdmin, listUsers } from './users.ts';
@@ -18,6 +19,13 @@ export function localAccountAction(action: string, userId?: unknown): unknown {
 }
 let ingress: PublicIngress | undefined;
 export function registerPublicIngress(value: PublicIngress) { ingress = value; }
+let ownerConsole: ReturnType<typeof desktopOwnerConsole> | undefined;
+export function registerDesktopOwnerConsole(value: ReturnType<typeof desktopOwnerConsole>) {
+  ownerConsole = value;
+}
+function ownerConsoleAvailable(ready: boolean) {
+  return !!ownerConsole && ready && lifecycle.state === 'open' && process.connected;
+}
 let sharingWork = Promise.resolve();
 let installed = false;
 let bootstrap: string | undefined;
@@ -34,8 +42,13 @@ export function startLocalManager(setupUrl?: string) {
       if (message.action === 'status') {
         if (ready) bootstrap = undefined;
         const count = one<{ n: number }>("SELECT COUNT(*) AS n FROM connection_attention")?.n ?? 0;
-        result = { sharing: ingress?.status(), ready, lifecycle: lifecycle.state, attention: count, ...(await localUpdateControl('status') as object) };
-      } else if (message.action === 'bootstrap') { result = { setupUrl: ready ? undefined : bootstrap, accountCapabilities: localAccountCapabilities() }; }
+        result = { sharing: ingress?.status(), ownerConsoleV1: ownerConsoleAvailable(ready), ready, lifecycle: lifecycle.state, attention: count, ...(await localUpdateControl('status') as object) };
+      } else if (message.action === 'bootstrap') { result = { setupUrl: ready ? undefined : bootstrap, accountCapabilities: localAccountCapabilities(), ownerConsoleV1: ownerConsoleAvailable(ready) }; }
+      else if (message.action === 'openOwnerConsole' && ownerConsoleAvailable(ready)) result = await ownerConsole!.open();
+      else if (message.action === 'closeOwnerConsole' && ownerConsole && typeof message.payload?.windowId === 'string') {
+        ownerConsole.close(message.payload.windowId);
+        result = { closed: true };
+      }
       else if (message.action === 'sharing-status' && ingress) result = ingress.status();
       else if (message.action === 'public-sharing-stop' && ingress) result = ingress.retireAll();
       else if (message.action === 'public-sharing' && ingress) {

@@ -116,6 +116,17 @@ const tick=Controller.prototype.tick; Controller.prototype.tick=async function()
   };
   try {
     await start();
+    send({ action: 'status' });
+    assert.equal((await wait(e => e.event === 'status')).ownerConsoleV1, true);
+    send({ action: 'openOwnerConsole', requestId: 'owner-open' });
+    const window = await wait(e => e.event === 'owner-console-result' && e.requestId === 'owner-open');
+    assert.equal(window.action, 'openOwnerConsole');
+    assert.match(window.origin, /^http:\/\/127\.0\.0\.1:\d+$/);
+    assert.equal(typeof window.challenge, 'string');
+    send({ action: 'closeOwnerConsole', requestId: 'owner-close', windowId: window.windowId });
+    const closed = await wait(e => e.event === 'owner-console-result' && e.requestId === 'owner-close');
+    assert.equal(closed.closed, true);
+    await assert.rejects(fetch(window.origin));
     let g = await sharing('prepare', { mode: 'stable', cert, key }); assert.ok(g.ingressUrl);
     rule = Object.freeze({ service: g.ingressUrl, hostname: 'stable.example.test' }); const savedRule = JSON.stringify(rule);
     assert.equal((await fetch(helperBase + '/api/info')).status, 401);
