@@ -1,3 +1,4 @@
+import { approveFolderToken, confirmFolderAccessChange } from '../folder-root-access.ts';
 import { getFolderAccessChange, listFolderAccessChanges } from '../folder-access-changes.ts';
 import {
   browseFolderDraft, cancelFolderDraft, folderMutationStatus, folderSettingsActor, openFolderDraft, renewFolderMutation, saveFolderSettings,
@@ -170,6 +171,18 @@ api.get('/connection-folder-access-changes', requireFullAccess, c => {
   c.header('cache-control', 'no-store');
   return c.json(listFolderAccessChanges(folderSettingsActor(c).userId, c.req.query('cursor')));
 });
+api.post('/connection-folder-access-changes/:id/confirm', requireFullAccess, async c => {
+  const request = await c.req.json<{ affectedRevision?: string }>();
+  if (typeof request?.affectedRevision !== 'string') throw badRequest('Affected revision required');
+  return c.json(confirmFolderAccessChange(folderSettingsActor(c).userId, c.req.param('id'), request.affectedRevision));
+});
+api.put('/connections/:ref/folder-token-grants/:tokenId', requireFullAccess, async c => {
+  const request = await c.req.json<{ mode?: string | null }>();
+  const actor = folderSettingsActor(c);
+  const target = getConnectionRow(actor.userId, c.req.param('ref'));
+  return c.json(approveFolderToken(actor.userId, target.id, c.req.param('tokenId'), request?.mode));
+});
+
 api.get('/connection-folder-access-changes/:id', requireFullAccess, c => {
   c.header('cache-control', 'no-store');
   const change = getFolderAccessChange(folderSettingsActor(c).userId, c.req.param('id'));

@@ -1,0 +1,133 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { Hono } from 'hono';
+import { filesystemProvider } from './support/filesystem-provider.ts';
+
+test('direct owner grants fence revocation against native publication and old receipt replay', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'folder-root-access-'));
+  process.env.SWITCHBOARD_DATA_DIR = dir;
+  process.env.SWITCHBOARD_PUBLIC_URL = 'http://owning.invalid';
+  process.env.SWITCHBOARD_SHARED_CONTRACTS = '1';
+  const database = await import('../server/db.ts');
+  const { initKey, encrypt } = await import('../server/crypto.ts');
+  const { createUser, createSession, createToken } = await import('../server/users.ts');
+  const { plugins } = await import('../server/plugins/manager.ts');
+  const { api } = await import('../server/routes/connections.ts');
+  const { HttpError } = await import('../server/http.ts');
+  const { proveFolderAccess } = await import('../server/folder-root-access.ts');
+  const { default: spec } = await import('../server/contracts/filesystem-v1.json', { with: { type: 'json' } });
+  initKey();
+  database.initDb();
+  t.after(async () => { database.db.close(); await rm(dir, { recursive: true, force: true }); });
+  const owner = createUser('owner', 'user');
+  const token = createToken(owner.id, 'Folder token', null);
+  const browser = { cookie: 'switchboard_session=' + createSession(owner.id), origin: 'http://owning.invalid', 'sec-fetch-site': 'same-origin' };
+  const bearer = { authorization: 'Bearer ' + token.secret };
+  const app = new Hono();
+  app.onError((error, c) => c.json({ error: error.message }, error instanceof HttpError ? error.status as 400 : 500));
+  app.route('/api', api);
+  async function call(url: string, method: string, data?: unknown, auth: Record<string, string> = browser) {
+    const response = await app.request('http://owning.invalid/api' + url, {
+      method, headers: { 'content-type': 'application/json', ...auth },
+      body: data === undefined ? undefined : JSON.stringify(data),
+    });
+    return { status: response.status, data: await response.json() as any };
+  }
+
+  const rootId = 'managed-root';
+  const schemas = Object.fromEntries(Object.entries(spec.operations).map(([name, op]) => [name, {
+    inputSchema: { ...op.input, definitions: spec.definitions }, outputSchema: { ...op.output, definitions: spec.definitions },
+  }]));
+  const native = filesystemProvider(schemas);
+  const roots = native.definition.operations['filesystem.roots.list'];
+  const list = roots.invoke;
+  roots.invoke = async (args, ctx) => {
+    assert.equal(ctx.connection.managedFolder?.rootId, rootId);
+    const result = await list(args, ctx) as { items: { rootId: string; name: string }[] };
+    return { ...result, items: result.items.map((row: any) => row.rootId === 'rw' ? { ...row, rootId, name: 'sensitive-basename' } : row) };
+  };
+  let beforeFinalCheck: (() => Promise<void>) | undefined;
+  let afterFinalCheck: (() => Promise<void>) | undefined;
+  const create = native.definition.operations['filesystem.files.create'];
+  const invoke = create.invoke;
+  const authorize = create.authorize!;
+  create.invoke = (args, ctx) => invoke({ ...args, rootId: 'rw' }, {
+    ...ctx, async checkAccess() { await beforeFinalCheck?.(); await ctx.checkAccess?.(); await afterFinalCheck?.(); },
+  });
+  create.authorize = (args, ctx) => authorize({ ...args, rootId: 'rw' }, ctx);
+  const id = 'managed-connection';
+  plugins.services.set('fixture', { pluginId: 'fixture-owner', service: {
+    id: 'fixture', name: 'Folder fixture', contracts: native.definition,
+    authMethods: [{ id: 'fixture', name: 'Fixture', folderDataPlane: true, connect() { throw Error('Unexpected Connect'); }, authorize() {} }],
+  } });
+  const time = Date.now();
+  database.run(`INSERT INTO connections(id,user_id,service_id,method_id,name,config_enc,credentials_enc,created_at,updated_at)
+    VALUES(?,?,'fixture','fixture','folder',?,?,?,?)`, id, owner.id, encrypt({}), encrypt({}), time, time);
+  database.run(`INSERT INTO folder_connection_settings(connection_id,revision,allow_write,display_label,provider_id,root_id)
+    VALUES(?,'initial',1,'Project files','fixture-owner',?)`, id, rootId);
+
+  const grant = (mode: string | null) => call(`/connections/${id}/folder-token-grants/${token.token.id}`, 'PUT', { mode });
+  const rootsPath = `/connections/${id}/contracts/v1/call`;
+  const listRoots = (auth: Record<string, string>) => call(rootsPath, 'POST', { operation: 'filesystem.roots.list', arguments: {} }, auth);
+  const publish = (name: string) => call(rootsPath, 'POST', {
+    operation: 'filesystem.files.create', arguments: { rootId, path: [name], data: '' }, idempotencyKey: name,
+  }, bearer);
+  assert.equal((await listRoots(bearer)).status, 403);
+  const ownerRoots = await listRoots(browser);
+  assert.equal(ownerRoots.status, 200);
+  assert.deepEqual(ownerRoots.data.items.map((r: any) => r.name), ['Project files']);
+  assert.throws(() => proveFolderAccess({ user: owner, peerId: 'relay', principal: 'peer', check() {} }, id, rootId, false),
+    /contract_peer_upgrade_required/);
+  assert.equal((await grant('read-only')).status, 200);
+  assert.equal((await listRoots(bearer)).data.items[0].mode, 'read-only');
+  assert.equal((await publish('revoke-wins')).status, 403);
+  assert.equal(native.counters.effects, 0);
+  assert.equal((await grant('read-write')).status, 200);
+  let release!: () => void;
+  let entered!: () => void;
+  const effects = new Promise<void>(resolve => { release = resolve; });
+  const waiting = new Promise<void>(resolve => { entered = resolve; });
+  afterFinalCheck = async () => { entered(); await effects; };
+  const inFlight = publish('publication-wins');
+  await waiting;
+  try {
+    const reduced = await grant('read-only');
+    assert.equal(reduced.status, 200);
+    const change = reduced.data.accessChange;
+    const confirm = (affectedRevision: string) => call(`/connection-folder-access-changes/${change.id}/confirm`, 'POST', { affectedRevision });
+    assert.equal((await confirm('wrong')).status, 409);
+    assert.deepEqual((await confirm(change.affectedRevision)).data, { state: 'pending' });
+    assert.equal((await publish('new-affected')).status, 403);
+    release();
+    await inFlight;
+    assert.equal(native.counters.effects, 1);
+    assert.deepEqual((await confirm(change.affectedRevision)).data, { state: 'confirmed' });
+    assert.equal((await publish('publication-wins')).status, 403);
+    assert.equal((await grant('read-write')).status, 200);
+    assert.equal((await publish('publication-wins')).status, 409);
+    assert.equal(native.counters.effects, 1);
+  } finally { release(); }
+
+  afterFinalCheck = undefined;
+  let continuePreparation!: () => void;
+  let markPreparing!: () => void;
+  const preparing = new Promise<void>(resolve => { markPreparing = resolve; });
+  const held = new Promise<void>(resolve => { continuePreparation = resolve; });
+  beforeFinalCheck = async () => { markPreparing(); await held; };
+  const losing = publish('revoke-before-native-check');
+  await preparing;
+  try {
+    const reduced = await grant('read-only');
+    const change = reduced.data.accessChange;
+    const confirm = () => call(`/connection-folder-access-changes/${change.id}/confirm`, 'POST', { affectedRevision: change.affectedRevision });
+    assert.deepEqual((await confirm()).data, { state: 'pending' });
+    continuePreparation();
+    await losing;
+    assert.equal(native.counters.effects, 1, 'revocation before the final native check prevents the second effect');
+    assert.deepEqual((await confirm()).data, { state: 'confirmed' });
+  } finally { continuePreparation(); }
+
+});

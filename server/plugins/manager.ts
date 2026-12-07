@@ -202,18 +202,10 @@ class PluginManager {
     for (const id of this.order(ids).reverse()) await this.unload(id);
   }
 
-  private fenceGeneration(id: string, instance: PluginInstance) {
-    if (!instance.retirementMustSucceed || this.nativeGenerations.has(instance)) return;
-    if (!instance.dispose) throw new Error('Native generation requires a retirement callback');
-    const generation = randomToken();
-    run('INSERT INTO plugin_retirement_fences(plugin_id,generation) VALUES(?,?)', id, generation);
-    this.nativeGenerations.set(instance, generation);
-  }
-
   private async disposeGeneration(id: string, instance: PluginInstance) {
-    this.fenceGeneration(id, instance);
-    await instance.dispose?.();
     const generation = this.nativeGenerations.get(instance);
+    if (generation && !instance.dispose) throw new Error('Native generation requires a retirement callback');
+    await instance.dispose?.();
     if (generation) run('DELETE FROM plugin_retirement_fences WHERE plugin_id = ? AND generation = ?', id, generation);
   }
 
@@ -290,13 +282,17 @@ class PluginManager {
       // directory. Relative imports inside the plugin then resolve to fresh modules too.
       const copy = path.join(runtimeDir(), `${id}-${++this.loadCounter}`);
       fs.cpSync(p.dir, copy, { recursive: true, filter: (src) => !src.split(path.sep).includes('.git') });
+      const generation = p.manifest.retirementMustSucceed === true ? randomToken() : undefined;
+      if (generation) run('INSERT INTO plugin_retirement_fences(plugin_id,generation) VALUES(?,?)', id, generation);
       const mod = await import(pathToFileURL(path.join(copy, path.relative(p.dir, entry))).href);
       const setup = typeof mod.default === 'function' ? mod.default : mod.default?.setup ?? mod.setup;
       if (typeof setup !== 'function') throw new Error('The entry module must export a setup function as default');
 
       const ctx = this.context(p);
       const pending = Promise.resolve(setup(ctx)).then((value) => {
-        candidate = value ?? {};
+        const instance = value ?? {};
+        candidate = instance;
+        if (generation) this.nativeGenerations.set(instance, generation);
         // A timeout does not cancel the factory. Dispose a late result instead
         // of leaving its helpers, listeners and locks outside manager ownership.
         if (abandoned) void cleanup();
@@ -306,11 +302,14 @@ class PluginManager {
       const services = instance.services ?? [];
       for (const s of services) {
         validateService(s);
+        if (s.authMethods.some(method => method.folderDataPlane) && !generation) {
+          throw new Error('Managed folder data requires a predeclared retirement fence');
+        }
         if(s.contracts)validateDefinition(s.contracts);
         const taken = this.services.get(s.id);
         if (taken && taken.pluginId !== id) throw new Error(`Service id "${s.id}" is already provided by plugin "${taken.pluginId}"`);
       }
-      this.fenceGeneration(id, instance);
+      if (generation && !instance.dispose) throw new Error('Native generation requires a retirement callback');
       for (const s of services) {
         s.icon = resolveIcon(s.icon, p.dir);
         this.services.set(s.id, { service: s, pluginId: id });

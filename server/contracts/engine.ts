@@ -1,8 +1,9 @@
+import { beginFolderPublication, managedFolder, proveFolderAccess } from '../folder-root-access.ts';
 import { plugins } from "../plugins/manager.ts";
 import { isDeepStrictEqual } from "node:util";
 import { negotiatePeer, selectOperation, type BindingPin } from "./negotiation.ts";
 import { ContractValidators } from "./validation.ts";
-import { db, one } from "../db.ts";
+import { db } from "../db.ts";
 import { getConnectionRow, loadConnection } from "../connections.ts";
 import { execute } from "../proxy.ts";
 import { requestPeer } from "../peers.ts";
@@ -82,10 +83,6 @@ async function prepareBinding(
   operation?: string, selector?: unknown, expectedRoute?: unknown,
 ) {
   access.check(row.id);
-  if (!row.peer_id && one('SELECT 1 FROM folder_connection_settings WHERE connection_id = ?', row.id)) {
-    // Managed folders require live root admission before provider dispatch or receipt replay.
-    throw new HttpError(403, "operation_not_available");
-  }
   if (operation !== undefined && typeof operation !== "string")
     throw badRequest("Operation required");
   const selected = operation ? selectOperation(operation, selector) : undefined;
@@ -102,13 +99,22 @@ async function prepareBinding(
   const route = [instanceId()];
   if (expectedRoute !== undefined && !isDeepStrictEqual(route, expectedRoute))
     throw new HttpError(501, "contract_peer_upgrade_required");
-  const localRevision = (current: any) => sha256(JSON.stringify([current.id, current.service_id, current.method_id, current.account_id, current.credential_id, current.binding_revision]));
+  const managed = managedFolder(row.id);
+  if (managed && selected && selected.operation.policy !== "filesystem-v1") throw new HttpError(403, "operation_not_available");
+  const needsWrite = !!selected && (selected.operation.effect !== "read" || operation === "filesystem.uploads.get");
+  const folderProof = managed ? proveFolderAccess(access, row.id, undefined, needsWrite, true) : undefined;
+  const localRevision = (current: any) => sha256(JSON.stringify([current.id, current.service_id, current.method_id, current.account_id, current.credential_id, current.binding_revision,
+    ...(folderProof ? [proveFolderAccess(access, row.id, undefined, needsWrite, true)] : []),
+  ]));
   const bindingRevision = localRevision(row);
   const { conn, service } = loadConnection(access.user.id, row.id),
     definition = service.contracts;
   if (!definition) throw new HttpError(501, "contract_not_supported");
+  if (folderProof) conn.managedFolder = { rootId: folderProof.rootId, revision: folderProof.revision, allowWrite: folderProof.mode === "read-write" };
   const names = (await definition.available(conn)).filter((n) =>
-    bindLegacyOperation(definition, n) !== undefined,
+    bindLegacyOperation(definition, n) !== undefined &&
+      (!folderProof || (legacyOperation(n)?.operation.policy === "filesystem-v1" &&
+        (folderProof.mode === "read-write" || (legacyOperation(n)?.operation.effect === "read" && n !== "filesystem.uploads.get")))),
   );
   checkBinding();
   if (operation && !names.includes(operation))
@@ -163,7 +169,7 @@ async function prepareBinding(
       throw new HttpError(409, "contract_mismatch");
   };
   check();
-  return { view, check, route, local: { conn, definition } };
+  return { view, check, route, local: { conn, definition }, folderProof };
 }
 function receipt(value: any) {
   if (!value || !["accepted", "rejected", "uncertain"].includes(value.status))
@@ -214,6 +220,8 @@ async function authorizeFilesystemOnBinding(
   const pin = bindingPin(view, binding!.contract.selector, prepared.route);
   assertBinding(expected, pin);
   prepared.check();
+  if (prepared.folderProof) proveFolderAccess(access, row.id, args?.rootId,
+    descriptor.effect !== "read" || operation === "filesystem.uploads.get", operation === "filesystem.roots.list");
   if (prepared.remote) {
     const sent = prepared.remote.upgraded ? { ...pin, route: prepared.remote.route } : undefined;
     const response = await requestPeer<{ authorized: true; binding?: BindingPin }>(row.peer_id, access.user.id, "contracts", {
@@ -372,6 +380,9 @@ async function callContractOnBinding(
       prepared.check();
       const upload = input.operation.startsWith("filesystem.uploads.");
       if (upload) plugins.retainUploadBinding(row.service_id);
+      const finishPublication = prepared.folderProof && !readOnly
+        ? beginFolderPublication(row.id, prepared.folderProof.revision) : undefined;
+      let publicationAuthorized = false;
       try {
         result = await handler.invoke(args, {
           connection: conn,
@@ -381,17 +392,33 @@ async function callContractOnBinding(
           checkAccess: async () => {
             if (filesystem) await checkAccess();
             prepared.check();
+            publicationAuthorized = true;
           },
           request: async (request) => {
             prepared.check();
             return (await execute(access.user, row.id, request, signal, undefined, prepared.check)).response;
           },
         });
+        if (result?.status !== "uncertain") finishPublication?.();
+      } catch (error: any) {
+        if (!publicationAuthorized || error?.definitive === true) finishPublication?.();
+        throw error;
       } finally {
         if (upload) plugins.retainUploadBinding(row.service_id);
       }
     }
     completed = true;
+    if (prepared.folderProof && input.operation === "filesystem.roots.list") {
+      const proof = prepared.folderProof;
+      validate(descriptor.outputSchema, result, true);
+      result = { ...result, items: result.items.filter((item: any) => item.rootId === proof.rootId).map((item: any) => ({
+        ...item, name: proof.label, mode: proof.mode,
+        ...(proof.mode === "read-only" ? {
+          operations: item.operations.filter((operation: string) => legacyOperation(operation)?.operation.effect === "read" && operation !== "filesystem.uploads.get"),
+          capabilities: { ...item.capabilities, renameKinds: [], uploadDispositions: [] },
+        } : {}),
+      })) };
+    }
     if (durable) result = receipt(result);
     if (filesystem) {
       await checkAccess();

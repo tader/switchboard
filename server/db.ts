@@ -417,6 +417,23 @@ const migrations: string[] = [
      generation TEXT NOT NULL,
      PRIMARY KEY (plugin_id, generation)
    );`,
+  `ALTER TABLE folder_connection_settings ADD COLUMN provider_id TEXT;
+   ALTER TABLE folder_connection_settings ADD COLUMN root_id TEXT;`,
+  `CREATE TABLE folder_root_token_grants (
+     connection_id TEXT NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
+     root_id TEXT NOT NULL,
+     token_id TEXT NOT NULL REFERENCES api_tokens(id) ON DELETE CASCADE,
+     read_incarnation TEXT NOT NULL,
+     write_incarnation TEXT,
+     PRIMARY KEY (connection_id, root_id, token_id)
+   );
+   CREATE TABLE folder_publication_admissions (
+     id TEXT PRIMARY KEY,
+     connection_id TEXT NOT NULL,
+     revision TEXT NOT NULL
+   );
+   CREATE INDEX folder_publication_admissions_by_revision ON folder_publication_admissions(connection_id, revision);
+   ALTER TABLE folder_access_changes ADD COLUMN direct_only INTEGER NOT NULL DEFAULT 0;`,
 ];
 
 export function initDb() {

@@ -88,6 +88,13 @@ export function resolveBaseUrl(service: ServiceDefinition, conn: Connection): st
   return b || undefined;
 }
 
+function connectionService(row: { id: string; service_id: string }) {
+  const installed = plugins.services.get(row.service_id);
+  const binding = one<{ provider_id: string | null }>('SELECT provider_id FROM folder_connection_settings WHERE connection_id = ?', row.id);
+  if (binding && (!binding.provider_id || installed?.pluginId !== binding.provider_id)) return undefined;
+  return installed?.service;
+}
+
 export function toView(r: any): ConnectionView {
   const conn = rowToConnection(r);
   if (r.peer_id) {
@@ -102,7 +109,7 @@ export function toView(r: any): ConnectionView {
       createdAt: r.created_at, updatedAt: r.updated_at, lastUsedAt: r.last_used_at,
       peer: { id: r.peer_id, name: peer?.name ?? r.peer_id, ...(remote ? { connectionName: remote.name } : {}), ...(peer?.url ? { consoleUrl: peer.url } : {}), online: !!peer?.online, lastSeenAt: peer?.lastSeenAt ?? null } };
   }
-  const service = plugins.service(conn.serviceId);
+  const service = connectionService(r);
   const method = service && findMethod(service, conn.methodId);
   let baseUrl: string | null = null;
   try {
@@ -175,7 +182,7 @@ export function loadConnection(userId: string, ref: string, management = false) 
   const row = getConnectionRow(userId, ref);
   if (row.peer_id) throw new HttpError(500, 'Peer connections must be executed through the peer transport');
   const conn = rowToConnection(row);
-  const service = plugins.service(conn.serviceId);
+  const service = connectionService(row);
   if (!service) throw new HttpError(503, `Service "${conn.serviceId}" is not available (its plugin is not active)`);
   const rawMethod = findMethod(service, conn.methodId);
   const method = rawMethod && credentialMethod(userId, rawMethod);
@@ -265,7 +272,8 @@ export async function deleteConnection(userId: string, ref: string, assertLive?:
   }
   return reserveFolderDisconnect(row.id, async () => {
     assertLive?.();
-    const accessChange = beginFolderDisconnect(userId, row.id, settings.display_label ?? row.name, settings.revision);
+    const accessChange = beginFolderDisconnect(userId, row.id, settings.display_label ?? row.name, settings.revision,
+      connectionService(row)?.authMethods.some(method => method.id === row.method_id && method.folderDataPlane === true));
     retireConnectionFolderDrafts(row.id);
     await cleanConnection(userId, row, assertLive);
     assertLive?.();
@@ -287,7 +295,7 @@ async function cleanConnection(userId: string, row: any, assertLive?: () => void
   assertLive?.();
   connectionChanged(row.id);
   const conn = rowToConnection(row);
-  const service = plugins.service(conn.serviceId);
+  const service = connectionService(row);
   const method = service && findMethod(service, conn.methodId);
   await method?.beforeDelete?.(conn);
   assertLive?.();

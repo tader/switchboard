@@ -152,6 +152,10 @@ test('ordinary owning-peer folder settings authorize drafts and commit binding a
   assert.equal(database.all('SELECT id FROM connections').length, 1);
   assert.deepEqual(decrypt(database.one('SELECT credentials_enc FROM connections WHERE id = ?', id).credentials_enc), { path: '/private/sensitive' });
   assert.equal((await call(route, 'POST', { connectionId: id }, unrelated)).status, 404);
+  const installed = plugins.services.get('fixture')!;
+  plugins.services.set('fixture', { ...installed, pluginId: 'other-provider' });
+  assert.equal((await call(route, 'POST', { connectionId: id })).status, 409);
+  plugins.services.set('fixture', installed);
 
   const exhausted = (await call(route, 'POST', service)).data;
   largeListing = true;

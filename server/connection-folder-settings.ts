@@ -13,7 +13,7 @@ import { originKey, requestOrigin } from './request-origin.ts';
 
 type Handle = { kind: 'location' | 'selection'; value: string } | { kind: 'cursor'; value: string; location: string };
 type Actor = { userId: string; issuer: string; origin: string; tokenId?: string; sessionHash?: string };
-type Target = { connectionId?: string; serviceId: string; methodId: string; revision?: string };
+type Target = { connectionId?: string; providerId: string; serviceId: string; methodId: string; revision?: string };
 type Draft = Target & {
   actor: Actor;
   provider: FolderSettings;
@@ -56,14 +56,14 @@ export function folderSettingsActor(c: Context<Env>): Actor {
 }
 
 function providerFor(serviceId: string, methodId: string) {
-  const service = plugins.service(serviceId);
-  const method = service && findMethod(service, methodId);
+  const installed = plugins.services.get(serviceId);
+  const method = installed && findMethod(installed.service, methodId);
   if (!method || method.unavailable || !method.folderSettings) throw new HttpError(409, 'folder_settings_unavailable');
-  return method.folderSettings;
+  return { provider: method.folderSettings, providerId: installed!.pluginId };
 }
 
 function saved(actor: Actor, id: string) {
-  const row = one(`SELECT c.*, f.revision, f.allow_write, f.display_label FROM connections c
+  const row = one(`SELECT c.*, f.revision, f.allow_write, f.display_label, f.provider_id, f.root_id FROM connections c
     JOIN folder_connection_settings f ON f.connection_id = c.id
     WHERE c.id = ? AND c.user_id = ? AND c.peer_id IS NULL`, id, actor.userId);
   if (!row) throw notFound('Connection not found');
@@ -94,7 +94,10 @@ export function retireConnectionFolderDrafts(connectionId: string) {
 function sweepDrafts() {
   for (const [key, draft] of drafts) {
     let current = false;
-    try { current = providerFor(draft.serviceId, draft.methodId) === draft.provider; } catch {}
+    try {
+      const currentMethod = providerFor(draft.serviceId, draft.methodId);
+      current = currentMethod.provider === draft.provider && currentMethod.providerId === draft.providerId;
+    } catch {}
     if (draft.expires <= now() || !current || !live(draft.actor)) discard(key);
   }
 }
@@ -132,7 +135,8 @@ function draftFor(actor: Actor, key: string, retireInvalid = true) {
     throw new HttpError(409, 'folder_draft_expired');
   }
   try {
-    if (providerFor(draft.serviceId, draft.methodId) !== draft.provider) throw new Error();
+    const currentMethod = providerFor(draft.serviceId, draft.methodId);
+    if (currentMethod.provider !== draft.provider || currentMethod.providerId !== draft.providerId) throw new Error();
   } catch {
     if (retireInvalid) discard(key);
     throw new HttpError(409, 'folder_draft_expired');
@@ -140,7 +144,8 @@ function draftFor(actor: Actor, key: string, retireInvalid = true) {
   if (draft.connectionId) {
     try {
       assertFolderConnected(draft.connectionId);
-      if (saved(actor, draft.connectionId).revision !== draft.revision) throw new HttpError(409, 'folder_settings_conflict');
+      const row = saved(actor, draft.connectionId);
+      if (row.revision !== draft.revision || row.provider_id !== draft.providerId) throw new HttpError(409, 'folder_settings_conflict');
     } catch (error) {
       if (retireInvalid) discard(key);
       throw error;
@@ -176,13 +181,14 @@ export async function openFolderDraft(actor: Actor, value: unknown) {
   if (row) assertFolderConnected(row.id);
   const serviceId = row?.service_id ?? required(input.serviceId);
   const methodId = row?.method_id ?? required(input.methodId);
-  const provider = providerFor(serviceId, methodId);
+  const { provider, providerId } = providerFor(serviceId, methodId);
+  if (row && row.provider_id !== providerId) throw new HttpError(409, 'folder_settings_unavailable');
   if (drafts.size >= 128 || [...drafts.values()].filter(draft => draft.actor.issuer === actor.issuer).length >= 4) {
     throw new HttpError(429, 'folder_draft_limit');
   }
   const key = randomToken();
   const draft: Draft = {
-    actor, provider, connectionId, serviceId, methodId, revision: row?.revision,
+    actor, provider, providerId, connectionId, serviceId, methodId, revision: row?.revision,
     expires: now() + draftTtl, lifetime: new AbortController(), handles: new Map(), mutationId: randomToken(), busy: false,
   };
   drafts.set(key, draft);
@@ -273,7 +279,7 @@ function resultFor(actor: Actor, connectionId: string, revision: string, accessC
   return { status: 'connected', connection: toView(saved(actor, connectionId)), revision, accessChange };
 }
 
-export async function saveFolderSettings(actor: Actor, target: Omit<Target, 'revision' | 'serviceId' | 'methodId'> &
+export async function saveFolderSettings(actor: Actor, target: Omit<Target, 'revision' | 'serviceId' | 'methodId' | 'providerId'> &
   { serviceId?: unknown; methodId?: unknown }, value: unknown, requestedName?: unknown) {
   assertActor(actor);
   const request = object(value);
@@ -341,10 +347,13 @@ export async function saveFolderSettings(actor: Actor, target: Omit<Target, 'rev
         const label = displayLabel ?? row.display_label ?? row.name;
         run('UPDATE connections SET credentials_enc = ?, updated_at = ? WHERE id = ?',
           selection && prepared ? encrypt(prepared.binding) : row.credentials_enc, now(), connectionId);
-        run('UPDATE folder_connection_settings SET revision = ?, allow_write = ?, display_label = ? WHERE connection_id = ?',
-          revision, +write, label, connectionId);
+        run('UPDATE folder_connection_settings SET revision = ?, allow_write = ?, display_label = ?, root_id = ? WHERE connection_id = ?',
+          revision, +write, label, selection ? randomToken() : row.root_id, connectionId);
+        if (selection) run('DELETE FROM folder_root_token_grants WHERE connection_id = ?', connectionId);
+        else if (row.allow_write && !write) run('UPDATE folder_root_token_grants SET write_incarnation = NULL WHERE connection_id = ?', connectionId);
         if (selection || (row.allow_write && !write)) {
-          accessChange = recordFolderAccessChange(actor.userId, connectionId, label, selection ? 'replace' : 'reduce', row.revision);
+          accessChange = recordFolderAccessChange(actor.userId, connectionId, label, selection ? 'replace' : 'reduce', row.revision,
+            plugins.service(draft.serviceId)?.authMethods.some(method => method.id === draft.methodId && method.folderDataPlane === true));
         }
       } else {
         connectionId = randomId('c');
@@ -353,8 +362,8 @@ export async function saveFolderSettings(actor: Actor, target: Omit<Target, 'rev
         run(`INSERT INTO connections(id,user_id,service_id,method_id,name,config_enc,credentials_enc,created_at,updated_at,kind)
           VALUES(?,?,?,?,?,?,?,?,?,?)`, connectionId, actor.userId, draft.serviceId, draft.methodId, name,
           encrypt({}), encrypt(prepared!.binding), stamp, stamp, plugins.service(draft.serviceId)?.kind ?? 'http');
-        run('INSERT INTO folder_connection_settings(connection_id,revision,allow_write,display_label) VALUES(?,?,?,?)',
-          connectionId, revision, +write, displayLabel ?? name);
+        run('INSERT INTO folder_connection_settings(connection_id,revision,allow_write,display_label,provider_id,root_id) VALUES(?,?,?,?,?,?)',
+          connectionId, revision, +write, displayLabel ?? name, draft.providerId, randomToken());
       }
       result = resultFor(actor, connectionId, revision, accessChange);
       run(`INSERT INTO folder_settings_receipts(user_id,mutation_id,issuer,request_digest,connection_id,revision,response)

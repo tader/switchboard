@@ -21,11 +21,11 @@ export async function reserveFolderDisconnect<T>(connectionId: string, operation
 type AccessChangeKind = 'reduce' | 'replace' | 'disconnect';
 
 /** Record within the same transaction as the settings change or removal. */
-export function recordFolderAccessChange(userId: string, connectionId: string, label: string, kind: AccessChangeKind, affectedRevision: string) {
+export function recordFolderAccessChange(userId: string, connectionId: string, label: string, kind: AccessChangeKind, affectedRevision: string, directOnly = false) {
   const id = randomToken();
   const createdAt = now();
-  run('INSERT INTO folder_access_changes(id,user_id,connection_id,label,kind,created_at,affected_revision) VALUES(?,?,?,?,?,?,?)',
-    id, userId, connectionId, label, kind, createdAt, affectedRevision);
+  run('INSERT INTO folder_access_changes(id,user_id,connection_id,label,kind,created_at,affected_revision,direct_only) VALUES(?,?,?,?,?,?,?,?)',
+    id, userId, connectionId, label, kind, createdAt, affectedRevision, +directOnly);
   return { id, connectionId, label, kind, createdAt, affectedRevision, state: 'pending' as const };
 }
 
@@ -51,9 +51,9 @@ export function getFolderAccessChange(userId: string, id: string) {
 }
 
 /** A failed or interrupted disconnect retries the existing access-change record. */
-export function beginFolderDisconnect(userId: string, connectionId: string, label: string, affectedRevision: string) {
+export function beginFolderDisconnect(userId: string, connectionId: string, label: string, affectedRevision: string, directOnly = false) {
   const change = one<AccessChangeRow>(`${select}
     AND connection_id = ? AND kind = 'disconnect' AND confirmed_at IS NULL ORDER BY created_at DESC LIMIT 1`,
     userId, connectionId);
-  return change ? { ...change, state: 'pending' as const } : recordFolderAccessChange(userId, connectionId, label, 'disconnect', affectedRevision);
+  return change ? { ...change, state: 'pending' as const } : recordFolderAccessChange(userId, connectionId, label, 'disconnect', affectedRevision, directOnly);
 }

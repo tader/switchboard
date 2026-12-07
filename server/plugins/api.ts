@@ -22,6 +22,8 @@ export interface PluginManifest {
   name: string;
   version: string;
   description?: string;
+  /** Reserve a generation before startup and require definitive disposal before replacement. */
+  retirementMustSucceed?: true;
   /** Entry module relative to the plugin directory. Defaults to index.ts, then index.js. */
   main?: string;
   /** Ids of plugins whose exports this plugin uses via ctx.require(). */
@@ -94,8 +96,6 @@ export interface PluginInstance {
   services?: ServiceDefinition[];
   /** Made available to dependent plugins via ctx.require(). */
   exports?: unknown;
-  /** A replacement must stay fenced unless dispose definitively retires this generation. */
-  retirementMustSucceed?: true;
   dispose?(): void | Promise<void>;
 }
 
@@ -113,6 +113,7 @@ export interface AccountInfo {
 export type ConnectionKind = 'http' | 'mcp';
 
 export interface Connection {
+  managedFolder?: { rootId: string; allowWrite: boolean; revision: string };
   /** Core-owned account/target binding. Absent on older cores and credential sources. */
   bindingRevision?: string;
   /** Omitted by older plugins; defaults to HTTP. */
@@ -305,6 +306,8 @@ export interface AuthMethod {
   /** When set, the method is shown but cannot be used (e.g. "Not configured by an administrator"). */
   unavailable?: string;
   folderSettings?: FolderSettings;
+  /** Set only on a qualified native method that honors the managed root supplied by core. */
+  folderDataPlane?: true;
   /** Keep existing connections usable without offering this legacy method in setup. */
   hidden?: boolean;
   connect(args: ConnectArgs): Promise<ConnectStep> | ConnectStep;
