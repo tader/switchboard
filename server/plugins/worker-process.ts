@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync, readlinkSync } from 'node:fs';
-import { windowsWorkerProcessIdentity } from './windows-worker-retirement.ts';
+import { windowsWorkerProcessIdentity, windowsWorkerProcessRetired } from './windows-worker-retirement.ts';
 
 function linuxContext() {
   if (process.platform !== 'linux') return;
@@ -49,9 +49,7 @@ export function workerProcessIdentity() {
 }
 
 export function workerProcessRetired(value: string) {
-  // Dismount can release file sharing state while the original core lives.
-  // Leave the fence until a separate process-lifetime check is available.
-  if (process.platform === 'win32') return false;
+  if (process.platform === 'win32') return windowsWorkerProcessRetired(value);
   if (process.platform === 'darwin') {
     const boot = darwinBootSession();
     if (!boot) return false;

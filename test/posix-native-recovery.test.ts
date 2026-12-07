@@ -10,16 +10,18 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { workerProcessRetired } from '../server/plugins/worker-process.ts';
 
-const provider = process.env.SWITCHBOARD_DARWIN_FIXTURE_PROVIDER;
-const addon = process.env.SWITCHBOARD_DARWIN_FIXTURE_ADDON;
+const platform = process.platform;
+const prefix = platform === 'linux' ? 'SWITCHBOARD_LINUX_FIXTURE_' : 'SWITCHBOARD_DARWIN_FIXTURE_';
+const provider = process.env[prefix + 'PROVIDER'];
+const addon = process.env[prefix + 'ADDON'];
 
-test('an installed Darwin fixture recovers a lost native reply after exact core retirement', {
+test(`an installed ${platform} fixture recovers a lost native reply after exact core retirement`, {
   timeout: 45000,
-  skip: process.platform !== 'darwin' || !provider || !addon ? 'Requires the pinned provider source and a compiled Darwin addon' : false,
+  skip: !['darwin', 'linux'].includes(platform) || !provider || !addon
+    ? 'Requires the pinned provider source and a compiled Linux or Darwin addon' : false,
 }, async t => {
-  const base = await mkdtemp(path.join(await realpath(tmpdir()), 'switchboard-darwin-core-'));
+  const base = await mkdtemp(path.join(await realpath(tmpdir()), `switchboard-${platform}-core-`));
   const stopChildren: (() => Promise<unknown>)[] = [];
   t.after(async () => {
     await Promise.all(stopChildren.map(stop => stop()));
@@ -29,7 +31,7 @@ test('an installed Darwin fixture recovers a lost native reply after exact core 
   const root = path.join(base, 'managed');
   const stage = path.join(base, 'staging');
   const published = path.join(base, 'publication-marker');
-  const pluginId = 'darwin-recovery-fixture';
+  const pluginId = 'posix-recovery-fixture';
   const installed = path.join(data, 'plugins', pluginId);
   const moduleName = 'modules/fixture.node';
   await mkdir(installed, { recursive: true });
@@ -41,7 +43,7 @@ test('an installed Darwin fixture recovers a lost native reply after exact core 
   await writeFile(path.join(installed, 'native', moduleName), binary);
   await writeFile(path.join(installed, 'native', 'manifest.json'), JSON.stringify({
     protocolVersion: 1,
-    targets: [{ platform: 'darwin', arch: process.arch, runtime: 'darwin', napiVersion: 8,
+    targets: [{ platform, arch: process.arch, runtime: platform === 'linux' ? 'linux-glibc' : platform, napiVersion: 8,
       module: moduleName, sha256: createHash('sha256').update(binary).digest('hex') }],
   }));
   await writeFile(path.join(installed, 'plugin.json'), JSON.stringify({
@@ -52,7 +54,7 @@ test('an installed Darwin fixture recovers a lost native reply after exact core 
     import { appendFile } from 'node:fs/promises';
     import { spawnNativeFolderWorker } from './native/client.ts';
     import { nativeFolderSettings } from './native/folder-settings.ts';
-    import { publishInline } from './native/darwin/publication.ts';
+    import { publishInline } from './native/inline-publication.ts';
     import { folderPublicationRecovery } from './native/publication-recovery.ts';
     import spec from './filesystem-v1.json' with { type: 'json' };
     const options = ${JSON.stringify({ roots: [root], privatePaths: [stage], stagingPath: stage })};
@@ -100,6 +102,7 @@ test('an installed Darwin fixture recovers a lost native reply after exact core 
     SWITCHBOARD_BUILTIN_PLUGINS_DIR: path.join(base, 'no-builtins'),
   };
   Object.assign(process.env, env);
+  const { workerProcessRetired } = await import('../server/plugins/worker-process.ts');
   const database = await import('../server/db.ts');
   (await import('../server/crypto.ts')).initKey();
   database.initDb();
@@ -163,9 +166,15 @@ test('an installed Darwin fixture recovers a lost native reply after exact core 
   const places = await browse(draft.location);
   const selected = await browse(places.children[0].location);
   const saved = await call('/connections', 'POST', { name: 'Project files', service: pluginId, method: 'folder',
-    folderSettings: { draftId: draft.draftId, mutationId: draft.mutationId, selection: selected.selection, allowWrite: true },
+    folderSettings: { draftId: draft.draftId, mutationId: draft.mutationId, selection: selected.selection, allowWrite: platform === "darwin" },
   });
   const id = saved.connection.id;
+  if (platform === 'linux') {
+    // The test alone enables this already-verified binding. Linux setup keeps write mode unavailable.
+    const db = new DatabaseSync(path.join(data, 'switchboard.db'));
+    try { db.prepare('UPDATE folder_connection_settings SET allow_write = 1 WHERE connection_id = ?').run(id); }
+    finally { db.close(); }
+  }
   const rootId = query('SELECT root_id FROM folder_connection_settings WHERE connection_id = ?', id)?.root_id;
   assert.equal(typeof rootId, 'string');
   const request = call(`/connections/${id}/contracts/v1/call`, 'POST', {
@@ -178,6 +187,8 @@ test('an installed Darwin fixture recovers a lost native reply after exact core 
     if (!publicationId) await delay(40);
   }
   assert.match(publicationId ?? '', /^[a-f0-9]{64}$/);
+  const durableKey = query('SELECT receipt_key FROM folder_publication_admissions WHERE id = ?', publicationId!)?.receipt_key;
+  assert.equal(typeof durableKey, 'string');
   const visible = path.join(root, 'published.txt');
   const visibleBefore = await stat(visible, { bigint: true });
   const pending = (await call(`/connections/${id}`, 'DELETE')).accessChange;
@@ -206,6 +217,7 @@ test('an installed Darwin fixture recovers a lost native reply after exact core 
   assert.equal((await confirm()).state, 'confirmed');
   assert.equal(query('SELECT state FROM folder_publication_settlements WHERE id = ?', publicationId!)?.state, 'completed');
   assert.equal(query('SELECT id FROM folder_publication_admissions WHERE id = ?', publicationId!), undefined);
+  assert.ok(query('SELECT 1 FROM contract_receipts WHERE connection = ? AND key = ?', id, String(durableKey)));
   assert.equal(query('SELECT generation FROM plugin_retirement_fences WHERE generation = ?', generation), undefined);
   assert.equal((await stat(visible, { bigint: true })).ino, visibleBefore.ino);
   assert.equal(await readFile(visible, 'utf8'), 'published once');

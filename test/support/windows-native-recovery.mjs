@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { execFileSync, fork } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { copyFile, cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { copyFile, cp, mkdir, mkdtemp, open, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,6 +30,25 @@ async function core() {
     const fence = getFence();
     assert.equal(fence.generation, process.env.FIXTURE_PREVIOUS_GENERATION);
     assert.equal(workerProcessRetired(fence.worker_process), false);
+    // Model restored access after volume dismount by making the old-format
+    // proof fully reopenable while its publishing process is still alive.
+    const publisher = JSON.parse(fence.worker_process);
+    const proofDir = join(process.env.SWITCHBOARD_DATA_DIR, "worker-process-proofs");
+    const id = "1".repeat(64), token = "2".repeat(64);
+    const proofPath = join(proofDir, id);
+    await mkdir(proofDir);
+    await writeFile(proofPath, token);
+    const proofFile = await open(proofPath, constants.O_RDONLY | 0x10000000);
+    try {
+      const info = await proofFile.stat({ bigint: true });
+      assert.equal(await proofFile.readFile("utf8"), token);
+      assert.equal(workerProcessRetired(JSON.stringify({
+        platform: "win32", format: 1, pid: publisher.pid, id, token,
+        device: String(info.dev), inode: String(info.ino), created: String(info.birthtimeNs),
+      })), false);
+    } finally {
+      await proofFile.close();
+    }
     db.close();
     await report({});
     return;
@@ -36,7 +56,7 @@ async function core() {
   let originalProof;
   if (process.env.FIXTURE_INVALID_PROOF === "1") {
     originalProof = getFence().worker_process;
-    const invalid = { ...JSON.parse(originalProof), token: "0".repeat(64) };
+    const invalid = { ...JSON.parse(originalProof), boot: "0".repeat(64) };
     run("UPDATE plugin_retirement_fences SET worker_process = ? WHERE plugin_id = ?", JSON.stringify(invalid), providerId);
   }
   await plugins.start();
@@ -82,6 +102,7 @@ async function core() {
     if (process.env.FIXTURE_ABRUPT === "1") {
       const proof = JSON.parse(getFence().worker_process);
       assert.equal(proof.platform, "win32");
+      assert.equal(proof.format, 2);
       assert.equal(proof.pid, process.pid);
       const exitWhenRequested = once(process, "message");
       await new Promise((ok, fail) => process.send({ pid: process.pid, generation: admission.provider_generation, key: admission.receipt_key },
@@ -264,14 +285,14 @@ if (mode) {
       if (abrupt) {
         await start({ ...recoveryEnv(old), FIXTURE_EXPECT_PENDING: "1", FIXTURE_INVALID_PROOF: "1" }, "recover");
       }
-      const fresh = await start({ ...recoveryEnv(old), ...(abrupt ? { FIXTURE_EXPECT_PENDING: "1" } : {}) }, "recover");
-      assert.equal(fresh.state, abrupt ? "pending" : "confirmed");
+      const fresh = await start(recoveryEnv(old), "recover");
+      assert.equal(fresh.state, "confirmed");
       const unchanged = await stat(target, { bigint: true });
       assert.equal(unchanged.ino, installed.ino);
       assert.equal(unchanged.ctimeNs, installed.ctimeNs);
       assert.equal(await readFile(target, "utf8"), "after");
       assert.deepEqual(await readdir(staging), evidence);
-      console.log(abrupt ? "Windows unacknowledged retirement stayed fenced despite intact file evidence" :
+      console.log(abrupt ? "Windows kernel retirement proof settled the original admission after an abrupt exit" :
         "Windows acknowledged restart settled the real native rename without another effect");
     } finally {
       await rm(scratch, { recursive: true, force: true });
