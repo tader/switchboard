@@ -103,8 +103,12 @@ async function prepareBinding(
   if (managed && selected && selected.operation.policy !== "filesystem-v1") throw new HttpError(403, "operation_not_available");
   const needsWrite = !!selected && (selected.operation.effect !== "read" || operation === "filesystem.uploads.get");
   const folderProof = managed ? proveFolderAccess(access, row.id, undefined, needsWrite, true) : undefined;
+  const folderIncarnation = () => {
+    const { rootId, incarnation } = proveFolderAccess(access, row.id, undefined, needsWrite, true);
+    return [rootId, incarnation];
+  };
   const localRevision = (current: any) => sha256(JSON.stringify([current.id, current.service_id, current.method_id, current.account_id, current.credential_id, current.binding_revision,
-    ...(folderProof ? [proveFolderAccess(access, row.id, undefined, needsWrite, true)] : []),
+    ...(folderProof ? [folderIncarnation()] : []),
   ]));
   const bindingRevision = localRevision(row);
   const { conn, service } = loadConnection(access.user.id, row.id),
@@ -334,6 +338,24 @@ async function callContractOnBinding(
     }
   }
   let completed = false;
+  let publicationAuthorized = false;
+  let finishPublication: (() => unknown) | undefined;
+  const recordOutcome = (outcome: unknown) => {
+    if (!finishPublication) {
+      if (durable) store.receipt(row.id, key, outcome);
+      return;
+    }
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      if (durable) store.receipt(row.id, key, outcome);
+      finishPublication();
+      db.exec("COMMIT");
+      finishPublication = undefined;
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  };
   try {
     let result: any,
       status: 200 | 202 = 200;
@@ -380,9 +402,10 @@ async function callContractOnBinding(
       prepared.check();
       const upload = input.operation.startsWith("filesystem.uploads.");
       if (upload) plugins.retainUploadBinding(row.service_id);
-      const finishPublication = prepared.folderProof && !readOnly
-        ? beginFolderPublication(row.id, prepared.folderProof.revision) : undefined;
-      let publicationAuthorized = false;
+      if (prepared.folderProof && !readOnly) {
+        const live = proveFolderAccess(access, row.id, args.rootId, true);
+        finishPublication = beginFolderPublication(row.id, live.revision, access.principal, input.operation, durable ? key : undefined);
+      }
       try {
         result = await handler.invoke(args, {
           connection: conn,
@@ -399,9 +422,11 @@ async function callContractOnBinding(
             return (await execute(access.user, row.id, request, signal, undefined, prepared.check)).response;
           },
         });
-        if (result?.status !== "uncertain") finishPublication?.();
       } catch (error: any) {
-        if (!publicationAuthorized || error?.definitive === true) finishPublication?.();
+        if (finishPublication) {
+          const rejection = filesystemRejection(error);
+          if (!publicationAuthorized || rejection) recordOutcome(rejection ?? { status: "uncertain" });
+        }
         throw error;
       } finally {
         if (upload) plugins.retainUploadBinding(row.service_id);
@@ -409,7 +434,7 @@ async function callContractOnBinding(
     }
     completed = true;
     if (prepared.folderProof && input.operation === "filesystem.roots.list") {
-      const proof = prepared.folderProof;
+      const proof = proveFolderAccess(access, row.id, undefined, false, true);
       validate(descriptor.outputSchema, result, true);
       result = { ...result, items: result.items.filter((item: any) => item.rootId === proof.rootId).map((item: any) => ({
         ...item, name: proof.label, mode: proof.mode,
@@ -420,15 +445,16 @@ async function callContractOnBinding(
       })) };
     }
     if (durable) result = receipt(result);
-    if (filesystem) {
-      await checkAccess();
-      filesystemEnvelope({ status, result }, true);
-    }
+    if (filesystem) filesystemEnvelope({ status, result }, true);
     validate(descriptor.outputSchema, result, true);
     if (providerOutputSchema) validate(providerOutputSchema, result, true);
     if (filesystem) filesystemValue(input.operation, result, true, args);
+    const managedPublication = !!finishPublication;
+    if (managedPublication && !publicationAuthorized) throw new HttpError(502, "invalid_contract_response");
+    if (managedPublication && status === 200 && result?.status !== "uncertain") recordOutcome(result);
+    if (filesystem) await checkAccess();
     prepared.check();
-    if (durable) store.receipt(row.id, key, result);
+    if (!managedPublication && durable) store.receipt(row.id, key, result);
     return { status, result };
   } catch (error: any) {
     checkBinding();

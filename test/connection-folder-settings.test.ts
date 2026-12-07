@@ -156,6 +156,20 @@ test('ordinary owning-peer folder settings authorize drafts and commit binding a
   plugins.services.set('fixture', { ...installed, pluginId: 'other-provider' });
   assert.equal((await call(route, 'POST', { connectionId: id })).status, 409);
   plugins.services.set('fixture', installed);
+  const { loadConnection } = await import('../server/connections.ts');
+  assert.equal(loadConnection(owner.id, id).service, installed.service);
+  plugins.plugins.set('fixture', {
+    id: 'fixture', dir, origin: 'installed', overridesBuiltin: false, enabled: true, status: 'active',
+    services: [installed.service], logs: [], manifest: {
+      id: 'fixture', name: 'Folder fixture', version: '1.0.0', contractDependencies: [{
+        packageId: 'withdrawn-filesystem', id: 'filesystem', major: 1, range: '^1.0.0', digests: ['0'.repeat(64)],
+      }],
+    },
+  });
+  assert.equal(plugins.services.get('fixture'), installed);
+  assert.throws(() => loadConnection(owner.id, id), /is not available/);
+  assert.equal((await call(route, 'POST', { connectionId: id })).status, 409);
+  plugins.plugins.delete('fixture');
 
   const exhausted = (await call(route, 'POST', service)).data;
   largeListing = true;

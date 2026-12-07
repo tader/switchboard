@@ -5,18 +5,18 @@ import { HttpError, badRequest, notFound } from './http.ts';
 import { plugins } from './plugins/manager.ts';
 import type { WebSocketAccess } from './websocket-access.ts';
 
-type Folder = { root_id: string | null; provider_id: string | null; allow_write: number; revision: string; display_label: string | null };
+type Folder = { root_id: string | null; provider_id: string | null; allow_write: number; revision: string; display_label: string | null; owner_write_incarnation: string | null };
 type Mode = 'read-only' | 'read-write';
 
 export function managedFolder(connectionId: string) {
-  return one<Folder>('SELECT root_id,provider_id,allow_write,revision,display_label FROM folder_connection_settings WHERE connection_id = ?', connectionId);
+  return one<Folder>('SELECT root_id,provider_id,allow_write,revision,display_label,owner_write_incarnation FROM folder_connection_settings WHERE connection_id = ?', connectionId);
 }
 
 function activeFolder(connectionId: string, userId: string) {
   const row = one<{ service_id: string; method_id: string }>('SELECT service_id,method_id FROM connections WHERE id = ? AND user_id = ? AND peer_id IS NULL', connectionId, userId);
   if (!row) throw notFound('Connection not found');
   const folder = managedFolder(connectionId);
-  const installed = plugins.services.get(row.service_id);
+  const installed = plugins.serviceOwner(row.service_id);
   if (!folder?.root_id || !folder.provider_id || installed?.pluginId !== folder.provider_id ||
       !installed.service.authMethods.some(method => method.id === row.method_id && method.folderDataPlane === true)) {
     throw new HttpError(403, 'operation_not_available');
@@ -44,7 +44,7 @@ export function approveFolderToken(userId: string, connectionId: string, tokenId
     let accessChange: ReturnType<typeof recordFolderAccessChange> | undefined;
     if (previous && (requested === null || (previous.write_incarnation && requested === 'read-only'))) {
       run('UPDATE folder_connection_settings SET revision = ? WHERE connection_id = ?', randomToken(), connectionId);
-      accessChange = recordFolderAccessChange(userId, connectionId, folder.display_label ?? 'Local folder', 'reduce', folder.revision, true);
+      accessChange = recordFolderAccessChange(userId, connectionId, folder.display_label ?? 'Local folder', 'reduce', folder.revision, true, 'token:' + tokenId);
     }
     if (requested === null) {
       run('DELETE FROM folder_root_token_grants WHERE connection_id = ? AND root_id = ? AND token_id = ?', connectionId, folder.rootId, tokenId);
@@ -68,7 +68,7 @@ export function proveFolderAccess(access: WebSocketAccess, connectionId: string,
   const folder = activeFolder(connectionId, access.user.id);
   if (!listing && root !== folder.rootId) throw new HttpError(403, 'operation_not_available');
   let writable = !!folder.allow_write;
-  let incarnation = 'owner';
+  let incarnation = write ? folder.owner_write_incarnation ?? folder.rootId : 'owner';
   if (access.principal.startsWith('token:')) {
     const grant = one<{ read_incarnation: string; write_incarnation: string | null }>(
       'SELECT read_incarnation,write_incarnation FROM folder_root_token_grants WHERE connection_id = ? AND root_id = ? AND token_id = ?',
@@ -88,11 +88,12 @@ export function proveFolderAccess(access: WebSocketAccess, connectionId: string,
 }
 
 /** Insert before invoking native work. Ambiguous publication deliberately keeps its record. */
-export function beginFolderPublication(connectionId: string, revision: string) {
+export function beginFolderPublication(connectionId: string, revision: string, principal: string, operation: string, receiptKey?: string) {
   assertFolderConnected(connectionId);
   if (managedFolder(connectionId)?.revision !== revision) throw new HttpError(409, 'folder_settings_conflict');
   const id = randomToken();
-  run('INSERT INTO folder_publication_admissions(id,connection_id,revision) VALUES(?,?,?)', id, connectionId, revision);
+  run(`INSERT INTO folder_publication_admissions(id,connection_id,revision,principal,operation,receipt_key)
+    VALUES(?,?,?,?,?,?)`, id, connectionId, revision, principal, operation, receiptKey ?? null);
   return () => run('DELETE FROM folder_publication_admissions WHERE id = ?', id);
 }
 
@@ -104,7 +105,7 @@ export function confirmFolderAccessChange(userId: string, id: string, affectedRe
   if (!change.direct_only) throw new HttpError(409, 'folder_confirmation_unavailable');
   if (change.affected_revision !== affectedRevision) throw new HttpError(409, 'folder_settings_conflict');
   if (managedFolder(change.connection_id)?.revision === affectedRevision ||
-      one('SELECT 1 FROM folder_publication_admissions WHERE connection_id = ? AND revision = ?', change.connection_id, affectedRevision)) {
+      one('SELECT 1 FROM folder_access_change_admissions WHERE change_id = ?', id)) {
     return { state: 'pending' as const };
   }
   if (change.confirmed_at === null) run('UPDATE folder_access_changes SET confirmed_at = ? WHERE id = ?', now(), id);

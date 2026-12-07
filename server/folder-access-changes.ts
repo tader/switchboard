@@ -21,11 +21,15 @@ export async function reserveFolderDisconnect<T>(connectionId: string, operation
 type AccessChangeKind = 'reduce' | 'replace' | 'disconnect';
 
 /** Record within the same transaction as the settings change or removal. */
-export function recordFolderAccessChange(userId: string, connectionId: string, label: string, kind: AccessChangeKind, affectedRevision: string, directOnly = false) {
+export function recordFolderAccessChange(userId: string, connectionId: string, label: string, kind: AccessChangeKind, affectedRevision: string, directOnly = false, principal?: string) {
   const id = randomToken();
   const createdAt = now();
   run('INSERT INTO folder_access_changes(id,user_id,connection_id,label,kind,created_at,affected_revision,direct_only) VALUES(?,?,?,?,?,?,?,?)',
     id, userId, connectionId, label, kind, createdAt, affectedRevision, +directOnly);
+  run(`INSERT INTO folder_access_change_admissions(change_id,admission_id)
+    SELECT ?, id FROM folder_publication_admissions
+    WHERE connection_id = ? AND (? IS NULL OR principal IS NULL OR principal = ?)`,
+    id, connectionId, principal ?? null, principal ?? null);
   return { id, connectionId, label, kind, createdAt, affectedRevision, state: 'pending' as const };
 }
 

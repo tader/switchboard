@@ -434,6 +434,19 @@ const migrations: string[] = [
    );
    CREATE INDEX folder_publication_admissions_by_revision ON folder_publication_admissions(connection_id, revision);
    ALTER TABLE folder_access_changes ADD COLUMN direct_only INTEGER NOT NULL DEFAULT 0;`,
+  `ALTER TABLE folder_connection_settings ADD COLUMN owner_write_incarnation TEXT;
+   ALTER TABLE folder_publication_admissions ADD COLUMN principal TEXT;
+   ALTER TABLE folder_publication_admissions ADD COLUMN operation TEXT;
+   ALTER TABLE folder_publication_admissions ADD COLUMN receipt_key TEXT;
+   CREATE TABLE folder_access_change_admissions (
+     change_id TEXT NOT NULL REFERENCES folder_access_changes(id) ON DELETE CASCADE,
+     admission_id TEXT NOT NULL REFERENCES folder_publication_admissions(id) ON DELETE CASCADE,
+     PRIMARY KEY (change_id, admission_id)
+   );
+   INSERT INTO folder_access_change_admissions(change_id, admission_id)
+     SELECT c.id, a.id FROM folder_access_changes c
+     JOIN folder_publication_admissions a ON a.connection_id = c.connection_id
+     WHERE c.confirmed_at IS NULL;`,
 ];
 
 export function initDb() {

@@ -89,7 +89,7 @@ export function resolveBaseUrl(service: ServiceDefinition, conn: Connection): st
 }
 
 function connectionService(row: { id: string; service_id: string }) {
-  const installed = plugins.services.get(row.service_id);
+  const installed = plugins.serviceOwner(row.service_id);
   const binding = one<{ provider_id: string | null }>('SELECT provider_id FROM folder_connection_settings WHERE connection_id = ?', row.id);
   if (binding && (!binding.provider_id || installed?.pluginId !== binding.provider_id)) return undefined;
   return installed?.service;

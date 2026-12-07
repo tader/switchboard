@@ -503,11 +503,15 @@ class PluginManager {
   }
 
   service(id: string) {
+    return this.serviceOwner(id)?.service;
+  }
+
+  serviceOwner(id: string) {
     const owner = this.services.get(id);
     if (!owner) return;
     try { this.checkContractAuthority(owner.pluginId); }
     catch { return; }
-    return owner.service;
+    return owner;
   }
 
   private checkContractAuthority(id: string) {

@@ -13,7 +13,7 @@ test('direct owner grants fence revocation against native publication and old re
   process.env.SWITCHBOARD_SHARED_CONTRACTS = '1';
   const database = await import('../server/db.ts');
   const { initKey, encrypt } = await import('../server/crypto.ts');
-  const { createUser, createSession, createToken } = await import('../server/users.ts');
+  const { createUser, createSession, createToken, updateToken } = await import('../server/users.ts');
   const { plugins } = await import('../server/plugins/manager.ts');
   const { api } = await import('../server/routes/connections.ts');
   const { HttpError } = await import('../server/http.ts');
@@ -49,14 +49,18 @@ test('direct owner grants fence revocation against native publication and old re
     const result = await list(args, ctx) as { items: { rootId: string; name: string }[] };
     return { ...result, items: result.items.map((row: any) => row.rootId === 'rw' ? { ...row, rootId, name: 'sensitive-basename' } : row) };
   };
+  let malformed = false;
   let beforeFinalCheck: (() => Promise<void>) | undefined;
   let afterFinalCheck: (() => Promise<void>) | undefined;
   const create = native.definition.operations['filesystem.files.create'];
   const invoke = create.invoke;
   const authorize = create.authorize!;
-  create.invoke = (args, ctx) => invoke({ ...args, rootId: 'rw' }, {
-    ...ctx, async checkAccess() { await beforeFinalCheck?.(); await ctx.checkAccess?.(); await afterFinalCheck?.(); },
-  });
+  create.invoke = async (args, ctx) => {
+    const result = await invoke({ ...args, rootId: 'rw' }, {
+      ...ctx, async checkAccess() { await beforeFinalCheck?.(); await ctx.checkAccess?.(); await afterFinalCheck?.(); },
+    });
+    return malformed ? { status: 'invalid' } : result;
+  };
   create.authorize = (args, ctx) => authorize({ ...args, rootId: 'rw' }, ctx);
   const id = 'managed-connection';
   plugins.services.set('fixture', { pluginId: 'fixture-owner', service: {
@@ -72,9 +76,9 @@ test('direct owner grants fence revocation against native publication and old re
   const grant = (mode: string | null) => call(`/connections/${id}/folder-token-grants/${token.token.id}`, 'PUT', { mode });
   const rootsPath = `/connections/${id}/contracts/v1/call`;
   const listRoots = (auth: Record<string, string>) => call(rootsPath, 'POST', { operation: 'filesystem.roots.list', arguments: {} }, auth);
-  const publish = (name: string) => call(rootsPath, 'POST', {
+  const publish = (name: string, auth: Record<string, string> = bearer) => call(rootsPath, 'POST', {
     operation: 'filesystem.files.create', arguments: { rootId, path: [name], data: '' }, idempotencyKey: name,
-  }, bearer);
+  }, auth);
   assert.equal((await listRoots(bearer)).status, 403);
   const ownerRoots = await listRoots(browser);
   assert.equal(ownerRoots.status, 200);
@@ -94,6 +98,7 @@ test('direct owner grants fence revocation against native publication and old re
   const inFlight = publish('publication-wins');
   await waiting;
   try {
+    database.run("UPDATE folder_connection_settings SET revision = 'after-label-edit', display_label = 'New label' WHERE connection_id = ?", id);
     const reduced = await grant('read-only');
     assert.equal(reduced.status, 200);
     const change = reduced.data.accessChange;
@@ -130,4 +135,38 @@ test('direct owner grants fence revocation against native publication and old re
     assert.deepEqual((await confirm()).data, { state: 'confirmed' });
   } finally { continuePreparation(); }
 
+  beforeFinalCheck = undefined;
+  assert.equal((await grant('read-write')).status, 200);
+  assert.equal((await publish('prior-to-scope-edit')).status, 200);
+  updateToken(owner.id, token.token.id, { connectionIds: [] });
+  updateToken(owner.id, token.token.id, { connectionIds: null });
+  assert.equal((await listRoots(bearer)).status, 403);
+  assert.equal((await grant('read-write')).status, 200);
+  assert.equal((await publish('prior-to-scope-edit')).status, 409);
+
+  let finishOwner!: () => void;
+  let ownerAuthorized!: () => void;
+  const ownerHold = new Promise<void>(resolve => { finishOwner = resolve; });
+  const ownerReady = new Promise<void>(resolve => { ownerAuthorized = resolve; });
+  afterFinalCheck = async () => { ownerAuthorized(); await ownerHold; };
+  const unrelated = publish('unrelated-owner-publication', browser);
+  await ownerReady;
+  try {
+    const { data: { accessChange } } = await grant('read-only');
+    assert.deepEqual((await call(`/connection-folder-access-changes/${accessChange.id}/confirm`, 'POST',
+      { affectedRevision: accessChange.affectedRevision })).data, { state: 'confirmed' });
+    finishOwner();
+    assert.equal((await unrelated).status, 200);
+    assert.equal((await publish('unrelated-owner-publication', browser)).status, 200);
+  } finally { finishOwner(); }
+
+  afterFinalCheck = undefined;
+  assert.equal((await grant('read-write')).status, 200);
+  malformed = true;
+  assert.deepEqual(await publish('malformed-after-effect'), { status: 202, data: { status: 'uncertain' } });
+  const { data: { accessChange } } = await grant('read-only');
+  database.db.close();
+  database.initDb();
+  assert.deepEqual((await call(`/connection-folder-access-changes/${accessChange.id}/confirm`, 'POST',
+    { affectedRevision: accessChange.affectedRevision })).data, { state: 'pending' });
 });

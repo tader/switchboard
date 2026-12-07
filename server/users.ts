@@ -1,3 +1,4 @@
+import { recordFolderAccessChange } from './folder-access-changes.ts';
 import { assertOriginActive, originKey, requestOrigin } from './request-origin.ts';
 import { accessChanged } from './access-events.ts';
 import { all, db, now, one, run } from './db.ts';
@@ -271,9 +272,29 @@ export function createToken(
 
 export function updateToken(userId: string, id: string, patch: { name?: string; connectionIds?: string[] | null }) {
   if (!one('SELECT 1 FROM api_tokens WHERE id = ? AND user_id = ?', id, userId)) throw notFound();
-  if (patch.name !== undefined) run('UPDATE api_tokens SET name = ? WHERE id = ?', patch.name.trim(), id);
-  if (patch.connectionIds !== undefined) {
-    run('UPDATE api_tokens SET connection_ids = ? WHERE id = ?', patch.connectionIds ? JSON.stringify(patch.connectionIds) : null, id);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (patch.name !== undefined) run('UPDATE api_tokens SET name = ? WHERE id = ?', patch.name.trim(), id);
+    if (patch.connectionIds !== undefined) {
+      if (patch.connectionIds !== null) {
+        const retained = new Set(patch.connectionIds);
+        const grants = all<{ connection_id: string; revision: string; display_label: string | null }>(
+          `SELECT g.connection_id, f.revision, f.display_label FROM folder_root_token_grants g
+           JOIN folder_connection_settings f ON f.connection_id = g.connection_id WHERE g.token_id = ?`, id);
+        for (const grant of grants) {
+          if (retained.has(grant.connection_id)) continue;
+          run('DELETE FROM folder_root_token_grants WHERE token_id = ? AND connection_id = ?', id, grant.connection_id);
+          run('UPDATE folder_connection_settings SET revision = ? WHERE connection_id = ?', randomToken(), grant.connection_id);
+          recordFolderAccessChange(userId, grant.connection_id, grant.display_label ?? 'Local folder',
+            'reduce', grant.revision, true, 'token:' + id);
+        }
+      }
+      run('UPDATE api_tokens SET connection_ids = ? WHERE id = ?', patch.connectionIds ? JSON.stringify(patch.connectionIds) : null, id);
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
   }
   accessChanged();
   return toToken(one('SELECT * FROM api_tokens WHERE id = ?', id));

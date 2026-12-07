@@ -56,14 +56,14 @@ export function folderSettingsActor(c: Context<Env>): Actor {
 }
 
 function providerFor(serviceId: string, methodId: string) {
-  const installed = plugins.services.get(serviceId);
+  const installed = plugins.serviceOwner(serviceId);
   const method = installed && findMethod(installed.service, methodId);
   if (!method || method.unavailable || !method.folderSettings) throw new HttpError(409, 'folder_settings_unavailable');
   return { provider: method.folderSettings, providerId: installed!.pluginId };
 }
 
 function saved(actor: Actor, id: string) {
-  const row = one(`SELECT c.*, f.revision, f.allow_write, f.display_label, f.provider_id, f.root_id FROM connections c
+  const row = one(`SELECT c.*, f.revision, f.allow_write, f.display_label, f.provider_id, f.root_id, f.owner_write_incarnation FROM connections c
     JOIN folder_connection_settings f ON f.connection_id = c.id
     WHERE c.id = ? AND c.user_id = ? AND c.peer_id IS NULL`, id, actor.userId);
   if (!row) throw notFound('Connection not found');
@@ -347,8 +347,9 @@ export async function saveFolderSettings(actor: Actor, target: Omit<Target, 'rev
         const label = displayLabel ?? row.display_label ?? row.name;
         run('UPDATE connections SET credentials_enc = ?, updated_at = ? WHERE id = ?',
           selection && prepared ? encrypt(prepared.binding) : row.credentials_enc, now(), connectionId);
-        run('UPDATE folder_connection_settings SET revision = ?, allow_write = ?, display_label = ?, root_id = ? WHERE connection_id = ?',
-          revision, +write, label, selection ? randomToken() : row.root_id, connectionId);
+        run('UPDATE folder_connection_settings SET revision = ?, allow_write = ?, display_label = ?, root_id = ?, owner_write_incarnation = ? WHERE connection_id = ?',
+          revision, +write, label, selection ? randomToken() : row.root_id,
+          row.allow_write && !write ? randomToken() : row.owner_write_incarnation, connectionId);
         if (selection) run('DELETE FROM folder_root_token_grants WHERE connection_id = ?', connectionId);
         else if (row.allow_write && !write) run('UPDATE folder_root_token_grants SET write_incarnation = NULL WHERE connection_id = ?', connectionId);
         if (selection || (row.allow_write && !write)) {
