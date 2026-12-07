@@ -95,8 +95,11 @@ export interface PluginContext {
 }
 
 export interface PluginInstance {
-  /** Reconcile a retired generation's publication using the original private binding. Never dispatch a write. */
-  reconcileFolderPublication?(request: { publicationId: string; currentBinding: unknown }): Promise<"completed" | "fenced" | "unresolved">;
+  /**
+   * Reconcile a retired generation using the original private binding. Never dispatch a write.
+   * neverDispatched attests the final check was never granted. Native must still prove cleanup.
+   */
+  reconcileFolderPublication?(request: { publicationId: string; currentBinding: unknown; neverDispatched?: boolean }): Promise<"completed" | "fenced" | "unresolved">;
   services?: ServiceDefinition[];
   /** Made available to dependent plugins via ctx.require(). */
   exports?: unknown;

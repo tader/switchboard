@@ -517,7 +517,7 @@ class PluginManager {
     try {
       release = admitContract(id);
       this.checkContractAuthority(id);
-      const result = await instance.reconcileFolderPublication(request);
+      const result = await instance.reconcileFolderPublication(neverDispatched ? { ...request, neverDispatched: true } : request);
       if (p.instance !== instance || p.status !== 'active') return;
       if (result === 'completed') return neverDispatched ? undefined : result;
       if (result === 'fenced') return result;

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { cp, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -16,10 +16,10 @@ const prefix = platform === 'linux' ? 'SWITCHBOARD_LINUX_FIXTURE_' : 'SWITCHBOAR
 const provider = process.env[prefix + 'PROVIDER'];
 const addon = process.env[prefix + 'ADDON'];
 const phase = process.env[prefix + 'PHASE'] ?? 'published';
-assert.ok(['published', 'before-dispatch', 'preparing'].includes(phase));
+assert.ok(['published', 'before-dispatch', 'preparing', 'authorized'].includes(phase));
 const publishedBeforeExit = phase === 'published';
 
-test(`an installed ${platform} fixture settles ${phase} after exact core retirement`, {
+test(`an installed ${platform} fixture reconciles ${phase} after exact core retirement`, {
   timeout: 45000,
   skip: !['darwin', 'linux'].includes(platform) || !provider || !addon
     ? 'Requires the pinned provider source and a compiled Linux or Darwin addon' : false,
@@ -34,6 +34,7 @@ test(`an installed ${platform} fixture settles ${phase} after exact core retirem
   const root = path.join(base, 'managed');
   const stage = path.join(base, 'staging');
   const published = path.join(base, 'publication-marker');
+  const recoveryUnavailable = path.join(base, 'recovery-unavailable');
   const pluginId = 'posix-recovery-fixture';
   const installed = path.join(data, 'plugins', pluginId);
   const moduleName = 'modules/fixture.node';
@@ -54,7 +55,7 @@ test(`an installed ${platform} fixture settles ${phase} after exact core retirem
   }));
   await writeFile(path.join(installed, 'filesystem-v1.json'), await readFile(new URL('../server/contracts/filesystem-v1.json', import.meta.url)));
   await writeFile(path.join(installed, 'index.js'), `
-    import { appendFile } from 'node:fs/promises';
+    import { appendFile, stat } from 'node:fs/promises';
     import { spawnNativeFolderWorker } from './native/client.ts';
     import { nativeFolderSettings } from './native/folder-settings.ts';
     import { publishInline } from './native/inline-publication.ts';
@@ -67,7 +68,12 @@ test(`an installed ${platform} fixture settles ${phase} after exact core retirem
       const schema = spec.operations[operation];
       return {
         dispose: () => worker.close(),
-        reconcileFolderPublication: folderPublicationRecovery(options),
+        reconcileFolderPublication: folderPublicationRecovery(options, process.platform, async options => {
+          if (await stat(${JSON.stringify(recoveryUnavailable)}).then(() => true, () => false)) {
+            throw Error('Recovery worker unavailable');
+          }
+          return spawnNativeFolderWorker(options);
+        }),
         services: [{
           id: ${JSON.stringify(pluginId)}, name: 'Native recovery fixture',
           authMethods: [{ id: 'folder', name: 'Folder', folderSettings: nativeFolderSettings(worker),
@@ -86,9 +92,13 @@ test(`an installed ${platform} fixture settles ${phase} after exact core retirem
                   await mark();
                   return new Promise(() => {});
                 }
-                const publishing = phase === 'preparing' ? { ...worker, async invoke(operation, input) {
+                const publishing = (phase === 'preparing' || phase === 'authorized') ? { ...worker, async invoke(operation, input) {
+                  if (phase === 'authorized' && operation === 'publication.publish') {
+                    await mark();
+                    return new Promise(() => {});
+                  }
                   const value = await worker.invoke(operation, input);
-                  if (operation === 'publication.prepare') {
+                  if (phase === 'preparing' && operation === 'publication.prepare') {
                     await mark();
                     return new Promise(() => {});
                   }
@@ -194,10 +204,11 @@ test(`an installed ${platform} fixture settles ${phase} after exact core retirem
   }
   const rootId = query('SELECT root_id FROM folder_connection_settings WHERE connection_id = ?', id)?.root_id;
   assert.equal(typeof rootId, 'string');
-  const request = call(`/connections/${id}/contracts/v1/call`, 'POST', {
+  const invoke = () => call(`/connections/${id}/contracts/v1/call`, 'POST', {
     operation: 'filesystem.files.create', arguments: { rootId, path: ['published.txt'], data: Buffer.from('published once').toString('base64') },
     idempotencyKey: 'fixture-publication',
-  }).then(() => false, () => true);
+  });
+  const request = invoke().then(() => false, () => true);
   let publicationId: string | undefined;
   for (let count = 0; count < 150 && !publicationId; count++) {
     publicationId = (await readFile(published, 'utf8').catch(() => '')).trim() || undefined;
@@ -207,13 +218,11 @@ test(`an installed ${platform} fixture settles ${phase} after exact core retirem
   const admission = query('SELECT receipt_key,dispatch_authorized FROM folder_publication_admissions WHERE id = ?', publicationId!);
   const durableKey = admission?.receipt_key;
   assert.equal(typeof durableKey, 'string');
-  assert.equal(admission?.dispatch_authorized, publishedBeforeExit ? 1 : 0);
+  assert.equal(admission?.dispatch_authorized, publishedBeforeExit || phase === 'authorized' ? 1 : 0);
   const visible = path.join(root, 'published.txt');
   const visibleBefore = publishedBeforeExit ? await stat(visible, { bigint: true }) : undefined;
   if (!publishedBeforeExit) await assert.rejects(stat(visible), { code: 'ENOENT' });
-  const pending = (await call(`/connections/${id}`, 'DELETE')).accessChange;
-  const confirm = () => call(`/connection-folder-access-changes/${pending.id}/confirm`, 'POST', { affectedRevision: pending.affectedRevision });
-  assert.equal((await confirm()).state, 'pending');
+  assert.deepEqual(await invoke(), { status: 'uncertain' });
 
   const fence = query('SELECT generation,worker_process FROM plugin_retirement_fences WHERE plugin_id = ?', pluginId);
   const identity = fence?.worker_process as string;
@@ -227,13 +236,54 @@ test(`an installed ${platform} fixture settles ${phase} after exact core retirem
   const unverifiable = JSON.stringify({ ...JSON.parse(identity), boot: '00000000-0000-0000-0000-000000000000' });
   setIdentity(generation, unverifiable);
   const blocked = await start();
-  assert.equal((await confirm()).state, 'pending');
+  await assert.rejects(invoke, /returned 403.*contract_binding_unavailable/);
   assert.equal(query('SELECT worker_process FROM plugin_retirement_fences WHERE generation = ?', generation)?.worker_process, unverifiable);
   await blocked.stop();
   setIdentity(generation, identity);
 
+  if (phase === 'preparing') {
+    await writeFile(recoveryUnavailable, '');
+    const unavailable = await start();
+    await assert.rejects(invoke, /returned 503.*source_unavailable/);
+    assert.ok(query('SELECT id FROM folder_publication_admissions WHERE id = ?', publicationId!));
+    assert.ok(await stat(path.join(stage, 'stage-' + publicationId)));
+    await unavailable.stop();
+    await rm(recoveryUnavailable);
+  }
+  if (platform === 'linux' && (phase === 'authorized' || phase === 'published')) {
+    // Hide the native journal through one restart, then restore it. An
+    // unresolved worker result must preserve the admission and stage.
+    const journal = path.join(stage, 'evidence-' + publicationId);
+    await rename(journal, journal + '.held');
+    const unresolved = await start();
+    assert.deepEqual(await invoke(), { status: 'uncertain' });
+    assert.ok(query('SELECT id FROM folder_publication_admissions WHERE id = ?', publicationId!));
+    if (!publishedBeforeExit) assert.ok(await stat(path.join(stage, 'stage-' + publicationId)));
+    await unresolved.stop();
+    await rename(journal + '.held', journal);
+  }
+  if (platform === 'linux' && phase === 'before-dispatch') {
+    // An empty replacement staging directory cannot establish absence.
+    await rename(stage, stage + '.held');
+    await mkdir(stage, { mode: 0o700 });
+    const replaced = await start();
+    await assert.rejects(invoke, /returned 503.*source_unavailable/);
+    assert.ok(query('SELECT id FROM folder_publication_admissions WHERE id = ?', publicationId!));
+    await replaced.stop();
+    await rm(stage, { recursive: true });
+    await rename(stage + '.held', stage);
+  }
   await start();
-  assert.equal((await confirm()).state, 'confirmed');
+  if (platform === 'darwin' && phase === 'before-dispatch') {
+    await assert.rejects(invoke, /returned 503.*source_unavailable/);
+    assert.ok(query('SELECT id FROM folder_publication_admissions WHERE id = ?', publicationId!));
+    assert.equal((await readFile(published, 'utf8')).trim(), publicationId);
+    return;
+  }
+  if (publishedBeforeExit) assert.deepEqual(await invoke(), { status: 'uncertain' });
+  else await assert.rejects(invoke, /returned 503.*source_unavailable/);
+  const pending = (await call(`/connections/${id}`, 'DELETE')).accessChange;
+  const confirm = () => call(`/connection-folder-access-changes/${pending.id}/confirm`, 'POST', { affectedRevision: pending.affectedRevision });
   assert.equal((await confirm()).state, 'confirmed');
   assert.equal(query('SELECT state FROM folder_publication_settlements WHERE id = ?', publicationId!)?.state, publishedBeforeExit ? 'completed' : 'fenced');
   assert.equal(query('SELECT id FROM folder_publication_admissions WHERE id = ?', publicationId!), undefined);
