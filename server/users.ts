@@ -84,6 +84,7 @@ export function updateUser(id: string, patch: { role?: Role; disabled?: boolean;
     run('UPDATE users SET disabled = ? WHERE id = ?', patch.disabled ? 1 : 0, id);
     if (patch.disabled) { run('DELETE FROM sessions WHERE user_id = ?', id); connectionChanged(); }
   }
+  if (patch.role || patch.disabled !== undefined) accessChanged();
   return getUser(id)!;
 }
 
@@ -98,16 +99,21 @@ export async function deleteUser(id: string) {
   const user = getUser(id);
   if (!user) throw notFound();
   if (user.role === 'admin' && activeAdminCount(id) === 0) throw badRequest('At least one active administrator is required');
-  const { assertUserConnectionsCanBeDeleted, cancelFlow, deleteConnection } = await import('./connections.ts');
-  assertUserConnectionsCanBeDeleted(id);
-  connectionChanged();
+  const { assertUserConnectionsCanBeDeleted, cancelFlow, deleteConnectionDuringCleanup, withConnectionDeletion } = await import('./connections.ts');
   const { collectBrowserProfile } = await import('./browser-profiles.ts');
-  for (const flow of all('SELECT id FROM connect_flows WHERE user_id = ?', id)) await cancelFlow(flow.id, user, true);
-  for (const row of all('SELECT id FROM connections WHERE user_id = ? AND peer_id IS NULL', id)) await deleteConnection(id, row.id);
-  run('DELETE FROM connections WHERE user_id = ?', id);
-  for (const row of all('SELECT id FROM browser_profiles WHERE user_id = ?', id)) await collectBrowserProfile(row.id);
-  run('DELETE FROM credentials WHERE user_id = ?', id);
-  run('DELETE FROM users WHERE id = ?', id);
+  await withConnectionDeletion(id, async () => {
+    assertUserConnectionsCanBeDeleted(id);
+    connectionChanged();
+    for (const flow of all('SELECT id FROM connect_flows WHERE user_id = ?', id)) await cancelFlow(flow.id, user, true);
+    for (const row of all('SELECT id FROM connections WHERE user_id = ? AND peer_id IS NULL', id)) await deleteConnectionDuringCleanup(id, row.id);
+    assertUserConnectionsCanBeDeleted(id);
+    run('DELETE FROM connections WHERE user_id = ?', id);
+    for (const row of all('SELECT id FROM browser_profiles WHERE user_id = ?', id)) await collectBrowserProfile(row.id);
+    assertUserConnectionsCanBeDeleted(id);
+    run('DELETE FROM credentials WHERE user_id = ?', id);
+    run('DELETE FROM users WHERE id = ?', id);
+    accessChanged();
+  });
 }
 
 // --- passwords & sessions ---
@@ -115,6 +121,7 @@ export async function deleteUser(id: string) {
 export function setPassword(userId: string, password: string) {
   if (password.length < 8) throw badRequest('Use at least 8 characters');
   run('UPDATE users SET password_hash = ? WHERE id = ?', hashPassword(password), userId);
+  accessChanged();
 }
 
 export function checkLogin(username: string, password: string): User | undefined {

@@ -30,12 +30,27 @@ test('private owner console requires an isolated channel, fresh login and one-us
   }
   const socketPath = path.join(await realpath(dir), 'owner.sock');
   let calls = 0;
+  let commits = 0;
+  let markPrepared!: () => void;
+  let releaseCommit!: () => void;
+  let markCompleted!: () => void;
+  const prepared = new Promise<void>(resolve => { markPrepared = resolve; });
+  const continueCommit = new Promise<void>(resolve => { releaseCommit = resolve; });
+  const completed = new Promise<void>(resolve => { markCompleted = resolve; });
   let activeSignal: AbortSignal | undefined;
   const start = () => listenForOwnerConsole(socketPath, async (authority, operation, input) => {
     authority.assertActive();
     activeSignal = authority.signal;
     calls++;
     if (operation === 'fail') throw new Error('private fixture path');
+    if (operation === 'prepare') {
+      markPrepared();
+      await continueCommit;
+      try {
+        authority.assertActive();
+        commits++;
+      } finally { markCompleted(); }
+    }
     return { userId: authority.userId, operation, input };
   }, (_req, res) => res.end('fixture'));
   await chmod(dir, 0o755);
@@ -125,8 +140,29 @@ test('private owner console requires an isolated channel, fresh login and one-us
   assert.equal(calls, 2);
   const backup = createUser('backup', 'admin');
   setPassword(backup.id, 'backup fixture');
-  updateUser(owner.id, { disabled: true });
-  send(third.socket, call(failure.nonce));
-  await once(third.socket, 'close');
+  const thirdClosed = once(third.socket, 'close');
+  updateUser(owner.id, { role: 'user' });
+  updateUser(owner.id, { role: 'admin' });
+  await thirdClosed;
   assert.equal(calls, 2);
+
+  const fourth = await login();
+  // Exercise an entitlement change that bypasses in-process access events.
+  database.run('UPDATE users SET role = ? WHERE id = ?', 'user', owner.id);
+  database.run('UPDATE users SET role = ? WHERE id = ?', 'admin', owner.id);
+  const fourthClosed = once(fourth.socket, 'close');
+  send(fourth.socket, call(fourth.nonce));
+  await fourthClosed;
+  assert.equal(calls, 2);
+
+  const fifth = await login();
+  send(fifth.socket, { type: 'call', operation: 'prepare', payload, signature: proof(fifth.nonce, 'prepare', payload) });
+  await prepared;
+  assert.ok(activeSignal);
+  const aborted = once(activeSignal, 'abort');
+  fifth.socket.close();
+  await aborted;
+  releaseCommit();
+  await completed;
+  assert.equal(commits, 0);
 });

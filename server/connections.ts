@@ -13,6 +13,7 @@ import { HttpError, badRequest, notFound } from './http.ts';
 import type { AuthMethod, ConnectArgs, ConnectStep, Connected, Connection, DeviceAuthorization, Field, ServiceDefinition } from './plugins/api.ts';
 import { plugins } from './plugins/manager.ts';
 import type { User } from './users.ts';
+import type { OwnerConsoleAuthority } from './owner-console.ts';
 import { getPeer, parseRemoteServiceId, peerConnection, syncPeerConnections } from './peers.ts';
 
 export interface ConnectionView {
@@ -252,6 +253,34 @@ export function denyPrivateTokenExpansion(userId: string, previous: string[] | n
   for (const id of targets) if (!existing.has(id)) denyPrivateSavedTarget(userId, id);
 }
 
+const deletingConnections = new Set<string>();
+
+/** Check synchronously inside private creation/migration and before its final write. */
+export function assertConnectionLifecycleAvailable(userId: string) {
+  if (deletingConnections.has(userId)) throw new HttpError(409, 'Connection cleanup is in progress');
+}
+
+/** Keep asynchronous cleanup exclusive with connection creation and classification. */
+export async function withConnectionDeletion<T>(userId: string, operation: () => Promise<T>): Promise<T> {
+  assertConnectionLifecycleAvailable(userId);
+  deletingConnections.add(userId);
+  try { return await operation(); }
+  finally { deletingConnections.delete(userId); }
+}
+
+/** Call inside the same transaction that stores verified host state and grants. */
+export function classifyPrivateConnection(authority: OwnerConsoleAuthority, id: string) {
+  authority.assertActive();
+  assertConnectionLifecycleAvailable(authority.userId);
+  const row = one('SELECT service_id, method_id FROM connections WHERE id = ? AND user_id = ? AND peer_id IS NULL', id, authority.userId);
+  if (!row) throw notFound('Connection not found');
+  const service = plugins.service(row.service_id);
+  if (!service || !findMethod(service, row.method_id)?.privateManagement) {
+    throw new HttpError(409, 'Private connection setup is unavailable');
+  }
+  run('UPDATE connections SET private_management = 1 WHERE id = ?', id);
+}
+
 export function assertUserConnectionsCanBeDeleted(userId: string) {
   for (const row of all('SELECT service_id, method_id, private_management FROM connections WHERE user_id = ? AND peer_id IS NULL', userId)) {
     denyPrivateConnectionMutation(row);
@@ -268,7 +297,13 @@ export function renameConnection(userId: string, ref: string, name: string) {
   return toView(one('SELECT * FROM connections WHERE id = ?', row.id));
 }
 
-export async function deleteConnection(userId: string, ref: string) {
+export function deleteConnection(userId: string, ref: string) {
+  return withConnectionDeletion(userId, () => deleteConnectionDuringCleanup(userId, ref));
+}
+
+/** The account-removal path holds the same deletion reservation through its final cascade. */
+export async function deleteConnectionDuringCleanup(userId: string, ref: string) {
+  if (!deletingConnections.has(userId)) throw new Error('Connection deletion requires a reservation');
   const row = getConnectionRow(userId, ref);
   if (row.peer_id) {
     let shared = false;
@@ -282,16 +317,19 @@ export async function deleteConnection(userId: string, ref: string) {
   }
   denyPrivateConnectionMutation(row);
   for (const flow of all('SELECT id FROM connect_flows WHERE user_id = ? AND connection_id = ?', userId, row.id)) await cancelFlow(flow.id, { id: userId } as User, true);
+  denyPrivateSavedTarget(userId, row.id);
   connectionChanged(row.id);
   const conn = rowToConnection(row);
   const service = plugins.service(conn.serviceId);
   const method = service && findMethod(service, conn.methodId);
   await method?.beforeDelete?.(conn);
+  denyPrivateSavedTarget(userId, row.id);
   try {
     if (!row.credential_id) await method?.revoke?.(conn);
   } catch (e: any) {
     console.warn(`revoke failed for ${conn.id}: ${e.message}`);
   }
+  denyPrivateSavedTarget(userId, row.id);
   run('DELETE FROM connections WHERE id = ?', row.id);
   errorRevisions.delete(row.id);
   run('UPDATE saved_calls SET connection_id = NULL WHERE connection_id = ?', row.id);
@@ -429,6 +467,7 @@ export async function startConnect(
     : parseRemoteServiceId(existingRow?.service_id ?? input.service ?? '');
   if (existingRow?.peer_id || remoteParsed) throw new HttpError(403, 'Create and manage peer connections on the peer, then explicitly share them');
   if (existingRow) denyPrivateConnectionMutation(existingRow);
+  assertConnectionLifecycleAvailable(user.id);
   const existing = existingRow ? rowToConnection(existingRow) : undefined;
   const serviceId = existing?.serviceId ?? input.service;
   const service = plugins.service(serviceId);
@@ -568,6 +607,8 @@ function handleStep(user: User, step: ConnectStep, f: FlowInfo): FlowResult {
 
 function saveFlow(user: User, f: FlowInfo, kind: string, pending: unknown, ttlSecs: number) {
   assertOriginActive();
+  assertConnectionLifecycleAvailable(user.id);
+  denyPrivateSavedTarget(user.id, f.connectionId);
   browserFlowDeadline(f.flowId, now() + ttlSecs * 1000);
   run(
     `INSERT INTO connect_flows (id, user_id, service_id, method_id, connection_id, name, config_enc, pending_enc, kind, expires_at, created_at, redirect_uri, origin_key, redirect_override)
@@ -715,7 +756,8 @@ function storeConnection(user: User, f: FlowInfo, result: Connected): Connection
 function storeConnectionUnchecked(user: User, f: FlowInfo, result: Connected): ConnectionView {
   const currentService = plugins.service(f.service.id);
   denyPrivateManagement(currentService && findMethod(currentService, f.method.id));
-  denyPrivateSavedTarget(user.id, f.connectionId);
+  assertConnectionLifecycleAvailable(user.id);
+  if (!one('SELECT 1 FROM users WHERE id = ?', user.id)) throw notFound('User not found');
   if (!result || result.credentials === undefined) throw badRequest('The plugin did not return credentials');
   const cfg = { ...(result.config ?? f.cfg) };
   const request = f.cfg.__credentialRequest;
@@ -733,6 +775,7 @@ function storeConnectionUnchecked(user: User, f: FlowInfo, result: Connected): C
   }
   const original = id ? one('SELECT * FROM connections WHERE id = ? AND user_id = ?', id, user.id) : undefined;
   if (id && !original) throw badRequest('The connection was deleted during sign-in');
+  if (original) denyPrivateConnectionMutation(original);
   if (f.connectionId && usesProviderBrowser(f.method)) {
     if (!original?.account_id) throw badRequest(missingReconnectIdentity);
     if (account?.id !== original.account_id) throw badRequest(`Choose ${original.account_label ?? original.name} to reconnect.`);

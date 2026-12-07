@@ -378,6 +378,14 @@ const migrations: string[] = [
    INSERT INTO contract_generations VALUES (0, '[]');
    INSERT INTO active_contract_generation VALUES (1, 0);`,
   `ALTER TABLE connections ADD COLUMN private_management INTEGER NOT NULL DEFAULT 0 CHECK (private_management IN (0, 1));`,
+  `ALTER TABLE users ADD COLUMN private_login_generation TEXT NOT NULL DEFAULT '';
+   CREATE TRIGGER rotate_private_login_generation
+   AFTER UPDATE OF role, disabled, password_hash, peer_shadow ON users
+   WHEN OLD.role IS NOT NEW.role OR OLD.disabled IS NOT NEW.disabled
+     OR OLD.password_hash IS NOT NEW.password_hash OR OLD.peer_shadow IS NOT NEW.peer_shadow
+   BEGIN
+     UPDATE users SET private_login_generation = lower(hex(randomblob(16))) WHERE id = NEW.id;
+   END;`,
 ];
 
 export function initDb() {

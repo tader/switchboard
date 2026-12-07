@@ -288,7 +288,7 @@ test('additive migration starts legacy rows disabled; repeated startup preserves
   // Rehearse the schema before connection policies on this isolated synthetic database.
   const version = one('PRAGMA user_version').user_version;
   run('INSERT INTO plugins(id,settings_enc) VALUES(?,?)', 'fixture-plugin', encrypt({ legacyWrites: true }));
-  database.db.exec(`DROP TABLE contract_receipt_bindings; DROP TABLE active_contract_generation; DROP TABLE contract_generations; DROP TABLE connection_policy_notices; DROP TRIGGER connection_binding_revision; DROP TABLE connection_policies; ALTER TABLE connections DROP COLUMN binding_revision; ALTER TABLE connections DROP COLUMN policy_identity_enc; ALTER TABLE connections DROP COLUMN private_management; PRAGMA user_version = ${version - 5}`);
+  database.db.exec(`DROP TABLE contract_receipt_bindings; DROP TABLE active_contract_generation; DROP TABLE contract_generations; DROP TABLE connection_policy_notices; DROP TRIGGER connection_binding_revision; DROP TABLE connection_policies; ALTER TABLE connections DROP COLUMN binding_revision; ALTER TABLE connections DROP COLUMN policy_identity_enc; ALTER TABLE connections DROP COLUMN private_management; DROP TRIGGER rotate_private_login_generation; ALTER TABLE users DROP COLUMN private_login_generation; PRAGMA user_version = ${version - 6}`);
   database.db.close(); initDb();
   const rows = all('SELECT * FROM connections');
   for (const item of rows) { assert.ok(item.binding_revision); assert.equal(item.private_management, 0); assert.equal(enabled(item.id), false); }

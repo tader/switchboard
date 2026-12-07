@@ -20,7 +20,7 @@ test('owner bootstrap stops at Connect without a profile, flow, connection or up
   await fs.writeFile(path.join(fixture, 'index.js'), `
     export default ctx => {
       if (!ctx.capabilities?.freshLocalBrowserProfiles || !ctx.capabilities?.ownerBootstrapPreflight) throw Error('Missing capability');
-      const legacy = { id: 'legacy', name: 'Legacy', authorize() {}, connect: () => ({ credentials: {} }) };
+      const legacy = { id: 'legacy', name: 'Legacy', authorize() {}, connect: () => ({ credentials: {}, account: { id: 'fixture-account' } }) };
       const browser = {
         ...legacy, id: 'browser', browserProfile: { freshLocal: true },
         connect({ browserProfile }) {
@@ -46,7 +46,7 @@ test('owner bootstrap stops at Connect without a profile, flow, connection or up
   const { createUser, createSession, createToken, deleteUser, setPassword, updateToken } = await import('../server/users.ts');
   const { plugins } = await import('../server/plugins/manager.ts');
   const { api } = await import('../server/routes/connections.ts');
-  const { cancelFlow, completeRedirect, listServices, pollDevice } = await import('../server/connections.ts');
+  const { cancelFlow, classifyPrivateConnection, completeRedirect, deleteConnection, listServices, pollDevice } = await import('../server/connections.ts');
   const { setConnectionShares } = await import('../server/peer-settings.ts');
   const { encrypt } = await import('../server/crypto.ts');
   const { HttpError } = await import('../server/http.ts');
@@ -128,7 +128,12 @@ test('owner bootstrap stops at Connect without a profile, flow, connection or up
   const ordinary = await connect({ service: 'fixture' }, { authorization: bearer });
   assert.equal(ordinary.data.connection.methodId, 'legacy');
   const id = ordinary.data.connection.id;
-  run('UPDATE connections SET method_id = ?, private_management = 1 WHERE id = ?', 'private', id);
+  run('UPDATE connections SET private_management = 1 WHERE id = ?', id);
+  assert.deepEqual(await connect({ service: 'fixture', method: 'legacy' }), forbidden);
+  run('UPDATE connections SET method_id = ?, private_management = 0 WHERE id = ?', 'private', id);
+  const fixtureAuthority = { userId: user.id, signal: new AbortController().signal, assertActive() {} };
+  classifyPrivateConnection(fixtureAuthority, id);
+  assert.equal(all('SELECT private_management FROM connections WHERE id = ?', id)[0].private_management, 1);
   const target = '/api/connections/' + id;
   assert.deepEqual(await connect({ method: 'legacy' }, {}, target + '/reconnect'), forbidden);
   assert.deepEqual(await connect({ name: 'changed' }, {}, target, 'PATCH'), forbidden);
@@ -165,6 +170,21 @@ test('owner bootstrap stops at Connect without a profile, flow, connection or up
   assert.deepEqual(await connect({ ...body, browserProfileId: profiles[0].id }), denied);
   assert.deepEqual(all('SELECT id FROM browser_profiles'), profiles);
   assert.equal(fetch.mock.callCount(), 0);
+  const ordinaryId = legacy.data.connection.id;
+  const liveMethod = plugins.service('fixture')!.authMethods.find(method => method.id === 'legacy')!;
+  let releaseCleanup!: () => void;
+  let markCleanupStarted!: () => void;
+  const cleanupStarted = new Promise<void>(resolve => { markCleanupStarted = resolve; });
+  const allowCleanup = new Promise<void>(resolve => { releaseCleanup = resolve; });
+  liveMethod.beforeDelete = async () => { markCleanupStarted(); await allowCleanup; };
+  const deleting = deleteConnection(user.id, ordinaryId);
+  await cleanupStarted;
+  try {
+    assert.throws(() => classifyPrivateConnection(fixtureAuthority, ordinaryId), /cleanup is in progress/);
+    await assert.rejects(deleteUser(user.id), /cleanup is in progress/);
+  } finally { releaseCleanup(); }
+  await deleting;
+  assert.equal(all('SELECT id FROM connections WHERE id = ?', ordinaryId).length, 0);
   await plugins.stop();
   assert.equal(plugins.service('fixture'), undefined);
   assert.deepEqual(await connect({}, {}, target, 'DELETE'), forbidden);

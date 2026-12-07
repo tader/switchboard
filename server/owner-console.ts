@@ -4,6 +4,7 @@ import { chmod, lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { type Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
+import { onAccessChange } from './access-events.ts';
 import { loginAllowed, loginFailed, loginSucceeded } from './auth.ts';
 import { one } from './db.ts';
 import { requestOrigin } from './request-origin.ts';
@@ -23,11 +24,11 @@ export interface OwnerConsoleAuthority {
 
 export type OwnerConsoleDispatch = (authority: OwnerConsoleAuthority, operation: string, input: unknown) => Promise<unknown>;
 
-function credentialVersion(userId: string): string | undefined {
-  return one<{ password_hash: string }>(
-    'SELECT password_hash FROM users WHERE id = ? AND password_hash IS NOT NULL AND disabled = 0 AND COALESCE(peer_shadow, 0) = 0 AND role = ?',
+function privateLoginGeneration(userId: string): string | undefined {
+  return one<{ private_login_generation: string }>(
+    'SELECT private_login_generation FROM users WHERE id = ? AND password_hash IS NOT NULL AND disabled = 0 AND COALESCE(peer_shadow, 0) = 0 AND role = ?',
     userId, 'admin',
-  )?.password_hash;
+  )?.private_login_generation;
 }
 
 function readPublicKey(value: unknown): KeyObject {
@@ -63,12 +64,12 @@ export function attachOwnerConsoleChannel(server: Server, origin: string, dispat
     let deadline = Date.now() + loginTimeout;
     let alive = true;
     let busy = false;
-    let login: { userId: string; version: string; key: KeyObject } | undefined;
+    let login: { userId: string; generation: string; key: KeyObject } | undefined;
     let nonce = challenge();
 
     const assertActive = () => {
       if (controller.signal.aborted || channel.readyState !== WebSocket.OPEN || Date.now() >= deadline ||
-          !login || credentialVersion(login.userId) !== login.version) {
+          !login || privateLoginGeneration(login.userId) !== login.generation) {
         close();
         throw new Error('Private session lost');
       }
@@ -82,7 +83,11 @@ export function attachOwnerConsoleChannel(server: Server, origin: string, dispat
       channel.ping();
     }, 5_000);
     channel.on('pong', () => { alive = true; });
+    const unsubscribe = onAccessChange(() => {
+      if (login && privateLoginGeneration(login.userId) !== login.generation) close();
+    });
     channel.once('close', () => {
+      unsubscribe();
       controller.abort();
       clearInterval(heartbeat);
     });
@@ -109,14 +114,14 @@ export function attachOwnerConsoleChannel(server: Server, origin: string, dispat
           const throttle = 'owner-console|' + message.username.trim().toLowerCase();
           if (!loginAllowed(throttle)) { close(); return; }
           const user = checkLogin(message.username, message.password);
-          const version = user && credentialVersion(user.id);
-          if (!user || !version) {
+          const generation = user && privateLoginGeneration(user.id);
+          if (!user || generation === undefined) {
             loginFailed(throttle);
             send({ type: 'error', code: 'sign_in_failed', nonce });
             return;
           }
           loginSucceeded(throttle);
-          login = { userId: user.id, version, key };
+          login = { userId: user.id, generation, key };
           deadline = Date.now() + sessionTimeout;
           send({ type: 'signed_in', user: getUser(user.id), nonce });
           return;
