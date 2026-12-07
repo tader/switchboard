@@ -1,3 +1,4 @@
+import { supportsContractEvents } from "./registry.ts";
 import { randomUUID } from "node:crypto";
 import { db } from "../db.ts";
 import { getPeer, requestPeer } from "../peers.ts";
@@ -51,7 +52,7 @@ function parsed(
   } catch {}
 }
 function viewCategories(view: ContractView) {
-  return [...new Set(view.operations.map((o) => o.category))];
+  return [...new Set(view.operations.map((o) => o.category).filter(supportsContractEvents))];
 }
 export function peerContractSource(
   connection: string,

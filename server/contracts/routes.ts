@@ -14,7 +14,7 @@ import { getConnectionRow, listConnections } from "../connections.ts";
 import { websocketAccess } from "../websocket-access.ts";
 import { HttpError, badRequest } from "../http.ts";
 import { ContractStore } from "./store.ts";
-import { CATEGORIES } from "./model.ts";
+import { contractDescriptor } from "./registry.ts";
 async function json(c: any) {
   try {
     return await c.req.json();
@@ -79,7 +79,7 @@ contracts.onError((error, c) => {
 });
 contracts.get("/contracts/v1/connections", async (c) => {
   const category = c.req.query("category");
-  if (category && !CATEGORIES.includes(category as any))
+  if (category && !contractDescriptor(category))
     throw badRequest("Invalid category");
   const out = [];
   for (const row of listConnections(

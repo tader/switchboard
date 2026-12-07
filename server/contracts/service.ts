@@ -1,3 +1,4 @@
+import { hasEventRead } from "./registry.ts";
 import { peerConnection } from "../peers.ts";
 import { contractCredentialsChanged } from "./auth-revision.ts";
 import { sharedConnection } from "../peer-settings.ts";
@@ -116,7 +117,7 @@ export function collectors() {
             code: "collector_not_supported",
           });
         const available = await definition.available(conn);
-        if (!available.some((name) => definition.operations[name]?.readOnly))
+        if (!hasEventRead(definition, available))
           return failure("collector_not_supported");
         try {
           return await definition.collect(
@@ -166,9 +167,7 @@ export function pushSources() {
                 peerRoute.exit(async () => {
                   const available = await definition.available(conn);
                   if (
-                    !available.some(
-                      (name) => definition.operations[name]?.readOnly,
-                    )
+                    !hasEventRead(definition, available)
                   )
                     return failure("watch_not_supported");
                   try {
