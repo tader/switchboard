@@ -349,6 +349,23 @@ const migrations: string[] = [
    ALTER TABLE api_tokens ADD COLUMN origin_key TEXT;`,
   `ALTER TABLE connect_flows ADD COLUMN redirect_override TEXT;
    UPDATE connect_flows SET redirect_override = redirect_uri WHERE origin_key IS NULL;`,
+  `ALTER TABLE connections ADD COLUMN binding_revision TEXT NOT NULL DEFAULT '';
+   ALTER TABLE connections ADD COLUMN policy_identity_enc TEXT;
+   UPDATE connections SET binding_revision = lower(hex(randomblob(16)));
+   CREATE TRIGGER connection_binding_revision AFTER INSERT ON connections
+   BEGIN UPDATE connections SET binding_revision = lower(hex(randomblob(16))) WHERE id = NEW.id; END;
+   CREATE TABLE connection_policies (
+     connection_id TEXT NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
+     key TEXT NOT NULL,
+     binding_revision TEXT NOT NULL,
+     value TEXT NOT NULL,
+     PRIMARY KEY(connection_id, key)
+   );`,
+  `CREATE TABLE connection_policy_notices (
+     plugin_id TEXT NOT NULL, version TEXT NOT NULL, service_id TEXT NOT NULL,
+     legacy_enabled INTEGER NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY(plugin_id, version)
+   );`,
 ];
 
 export function initDb() {

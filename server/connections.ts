@@ -1,4 +1,5 @@
 import { assertOriginActive, originKey, requestOrigin } from './request-origin.ts';
+import { bindConnectionPolicies, effectiveConnectionPolicies } from './connection-policies.ts';
 import { authenticationFailed, authenticationRecovered } from './attention.ts';
 import { browserProfileView, browserFlowDeadline, registerBrowserProfile, reserveBrowserProfile, flowBrowserProfile, commitBrowserProfile, releaseBrowserFlow, collectBrowserProfile } from './browser-profiles.ts';
 import { isDeepStrictEqual } from 'node:util';
@@ -15,6 +16,9 @@ import type { User } from './users.ts';
 import { getPeer, parseRemoteServiceId, peerConnection, syncPeerConnections } from './peers.ts';
 
 export interface ConnectionView {
+  connectionPolicyLabels?: { key: string; label: string }[];
+  bindingRevision?: string;
+  connectionPolicies?: Record<string, boolean>;
   browserProfile?: ReturnType<typeof browserProfileView>;
   kind: 'http' | 'mcp';
   icon?: string;
@@ -57,6 +61,7 @@ function rowToConnection(r: any): Connection {
   const method = source ? plugins.service(r.service_id)?.authMethods.find(method => method.id === r.method_id) : undefined;
   const credentials = decrypt(source ? source.credentials_enc : r.credentials_enc);
   return {
+    bindingRevision: r.binding_revision || undefined,
     browserProfileId: r.browser_profile_id ?? undefined, id: r.id, kind: r.kind ?? 'http', name: r.name, serviceId: r.service_id, methodId: r.method_id,
     config: { ...inheritedConfig, ...localConfig },
     credentials: source && method ? importCredential(method, credentials) : credentials,
@@ -86,7 +91,7 @@ export function toView(r: any): ConnectionView {
     try { peer = getPeer(r.peer_id); remote = peerConnection(r.user_id, r.peer_id, r.remote_connection_id); } catch {}
     const unavailable = !peer?.online || !remote || remote.status !== 'ok';
     return { kind: r.kind ?? 'http', readOnly: true, canRemove: !remote, id: conn.id, name: conn.name, serviceId: conn.serviceId,
-      icon: remote?.icon, serviceName: remote?.serviceName ?? conn.serviceId.split('/').at(-1)!.split('-').map(part => part.charAt(0).toUpperCase() + part.slice(1)).join(' '), methodId: 'shared', methodName: 'Shared connection', account: null, config: {},
+      icon: remote?.icon, connectionPolicyLabels: remote?.connectionPolicyLabels, serviceName: remote?.serviceName ?? conn.serviceId.split('/').at(-1)!.split('-').map(part => part.charAt(0).toUpperCase() + part.slice(1)).join(' '), methodId: 'shared', methodName: 'Shared connection', account: null, config: {},
       status: unavailable ? 'unavailable' : 'ok', statusMessage: !remote ? 'This connection is no longer shared with you' : !peer?.online ? `${peer.name} is offline` : remote.status !== 'ok' ? 'The connection is unavailable on its peer' : null,
       baseUrl: null, hasOpenapi: !!remote?.hasOpenapi, hasWebSocket: !!remote?.hasWebSocket, canIssueToken: false, redirectUri: null,
       createdAt: r.created_at, updatedAt: r.updated_at, lastUsedAt: r.last_used_at,
@@ -100,6 +105,9 @@ export function toView(r: any): ConnectionView {
   } catch {}
   const unavailable = !service ? 'The plugin providing this service is not active' : !method ? 'This sign-in method is no longer offered' : null;
   return {
+    bindingRevision: r.binding_revision,
+    connectionPolicies: effectiveConnectionPolicies(r),
+    connectionPolicyLabels: service?.connectionPolicies?.map(({ key, label }) => ({ key, label })),
     browserProfile: r.browser_profile_id ? browserProfileView(r.user_id, r.browser_profile_id) : undefined,
     credential: r.credential_id ? (() => { const source = getCredential(r.user_id, r.credential_id); return { id: source.id, name: source.name, kind: source.kind, version: source.version }; })() : null,
     reusable: !!method?.reusable && (method.reusable.kind !== 'oauth' || (service?.kind !== 'mcp' && !service?.websocket)),
@@ -314,6 +322,7 @@ export function withLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
 // --- connect flows ---
 
 export interface ServiceView {
+  connectionPolicies?: ServiceDefinition['connectionPolicies'];
   kind: 'http' | 'mcp';
   id: string;
   name: string;
@@ -334,6 +343,7 @@ export function listServices(userId?: string): ServiceView[] {
       description: s.description,
       icon: s.icon,
       docsUrl: s.docsUrl,
+      connectionPolicies: s.connectionPolicies,
       pluginId,
       methods: s.authMethods.filter((m) => !m.hidden).map((m) => ({ id: m.id, name: m.name, description: m.description, fields: m.fields ?? [], unavailable: m.unavailable, redirect: !!m.callback, ...(m.deviceVerification ? { deviceVerification: true } : {}), browserProfile: !!m.browserProfile && !m.browserProfile.freshLocal, reusable: !!m.reusable && (m.reusable.kind !== 'oauth' || (s.kind !== 'mcp' && !s.websocket)) })),
     }))
@@ -741,9 +751,20 @@ function storeConnectionUnchecked(user: User, f: FlowInfo, result: Connected): C
     );
   }
   if (sharedSource) {
-    if (!request?.reuseOnly && !providerReuseOnly) replaceCredential(sharedSource, exportCredential(f.method, result.credentials), sharedSource.kind === 'oauth' ? cfg : undefined, sharedSource.kind === 'oauth' ? account : undefined, true);
-    run('UPDATE connections SET credential_id = ?, credentials_enc = NULL, credential_binding_enc = ?, config_enc = ? WHERE id = ?', sharedSource.id, encrypt(binding({ ...rowToConnection(one('SELECT * FROM connections WHERE id = ?', id)), config: cfg }, f.method)), encrypt(privateConfig(cfg, JSON.parse(sharedSource.config_keys))), id);
-  } else if (request?.independent) run('UPDATE connections SET credential_id = NULL, credential_binding_enc = NULL WHERE id = ?', id);
+    // Materialize the final consumer config before evaluating policy continuity.
+    // The source may retain config/credentials instead of using the sign-in result.
+    run('UPDATE connections SET credential_id = ?, credentials_enc = NULL, credential_binding_enc = NULL, config_enc = ? WHERE id = ?', sharedSource.id, encrypt(privateConfig(cfg, JSON.parse(sharedSource.config_keys))), id);
+    if (!request?.reuseOnly && !providerReuseOnly) {
+      replaceCredential(sharedSource, exportCredential(f.method, result.credentials), sharedSource.kind === 'oauth' ? cfg : undefined, sharedSource.kind === 'oauth' ? account : undefined, true, { connectionId: id, previous: original, account });
+    } else {
+      const final = rowToConnection(one('SELECT * FROM connections WHERE id = ?', id));
+      run('UPDATE connections SET credential_binding_enc = ? WHERE id = ?', encrypt(binding(final, f.method)), id);
+      bindConnectionPolicies(id, original, { ...final, account }, f.method);
+    }
+  } else {
+    if (request?.independent) run('UPDATE connections SET credential_id = NULL, credential_binding_enc = NULL WHERE id = ?', id);
+    bindConnectionPolicies(id, original, { ...rowToConnection(one('SELECT * FROM connections WHERE id = ?', id)), account }, f.method);
+  }
   if (f.method.browserProfile) commitBrowserProfile(f.flowId, id);
   const saved = one('SELECT * FROM connections WHERE id = ?', id);
   if (!isDeepStrictEqual(previousCredentials, rowToConnection(saved).credentials)) credentialsChanged(id);
