@@ -1,4 +1,4 @@
-# Shared Calendar, Email and Messaging contracts
+# Shared Calendar, Email, Messaging and Filesystem contracts
 
 Status: staged implementation, disabled by default (`SWITCHBOARD_SHARED_CONTRACTS=1` enables it).
 The v1 surface is provisional until the provider adapters and conformance suite land.
@@ -46,7 +46,7 @@ contracts through explicitly shared links. A hop without the negotiated `contrac
 feature returns `501 contract_peer_upgrade_required`; classic peer operations remain
 available without this extension.
 
-- `GET /contracts/v1/connections?category=calendar|email|messaging`: effective operations.
+- `GET /contracts/v1/connections?category=calendar|email|messaging|filesystem`: effective operations.
 - `GET /connections/:ref/contracts/v1`: operation schemas and mutation classification.
 - `POST /connections/:ref/contracts/v1/call`: `{operation, arguments, idempotencyKey?}`.
 - `POST /contracts/v1/subscriptions`: `{connections: [connectionId, ...]}` -> `{id,cursor}`.
@@ -95,7 +95,7 @@ and 128 MiB of event payload/identifier bytes. A monotonic eviction watermark ma
 gaps detectable. Do not embed message bodies, tokens or provider error text in events.
 Transport delivery is at least once; consumers must tolerate duplicate replay.
 
-A write requires a caller-generated key (max 128 characters), reused for the exact
+Except for staged filesystem upload chunks (see below), a write requires a caller-generated key (max 128 characters), reused for the exact
 same operation/arguments on retry. The key and canonical argument hash are committed
 before invoking the provider. A duplicate returns the saved receipt; a changed payload
 returns 409. Interrupted/ambiguous dispatch stays `uncertain`, never automatically
@@ -316,3 +316,10 @@ an HTTP `Retry-After` header (one second to 24 hours). The negotiated contract p
 path preserves that metadata across relays. Consumers must honor the delay; it does
 not authorize resending an uncertain mutation. Failure payloads contain sanitized
 codes and timing metadata, never raw provider error bodies.
+
+## Filesystem
+
+The versioned [filesystem v1 contract](filesystem-v1.md) defines named roots,
+portable paths, ranged content, optional mutations, resumable staged uploads,
+caller-scoped receipts and per-hop authorization. Its synthetic conformance
+runner can be reused by provider implementations.
