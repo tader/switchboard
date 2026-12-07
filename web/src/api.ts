@@ -58,7 +58,7 @@ export interface Field {
 }
 
 export interface AuthMethod {
-  folderSettings?: { disabledReason?: string };
+  folderSettings?: true;
   reusable?: boolean;
   id: string;
   name: string;
@@ -96,7 +96,6 @@ export interface Credential {
 export interface BrowserProfile { id: string; name: string | null; connections: {id:string;name:string;serviceId:string}[] }
 
 export interface Connection {
-  canManageFolderSettings?: boolean;
   connectionPolicyLabels?: ConnectionPolicy[];
   bindingRevision?: string;
   connectionPolicies?: Record<string, boolean>;

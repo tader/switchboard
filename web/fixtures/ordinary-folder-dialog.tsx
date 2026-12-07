@@ -8,7 +8,7 @@ import '../src/index.css';
 
 const service: Service = {
   id: 'fixture-folder', kind: 'http', name: 'Local folders', pluginId: 'fixture',
-  guides: [], methods: [{ id: 'folder', name: 'Folder', redirect: false, fields: [], folderSettings: {} }],
+  guides: [], methods: [{ id: 'folder', name: 'Folder', redirect: false, fields: [], folderSettings: true }],
 };
 const ordinary: Service = {
   id: 'fixture-ordinary', kind: 'http', name: 'Sample service', pluginId: 'fixture',
@@ -22,7 +22,7 @@ const session: Session = {
 
 function connection(id: string, name: string, type = service): Connection {
   return {
-    id, name, readOnly: false, canManageFolderSettings: type === service,
+    id, name, readOnly: false,
     kind: 'http', serviceId: type.id, serviceName: type.name, methodId: type.methods[0].id, methodName: type.methods[0].name,
     account: null, config: {}, status: 'ok', statusMessage: null, baseUrl: null, hasOpenapi: false, hasWebSocket: false,
     canIssueToken: false, redirectUri: null, createdAt: 0, updatedAt: 0, lastUsedAt: null, peer: null,
@@ -30,23 +30,25 @@ function connection(id: string, name: string, type = service): Connection {
 }
 
 const folders = new Map([
-  ['start', { path: '/Storage', children: [
+  ['start', { name: 'Storage', path: '/Storage', children: [
     { name: 'Documents', location: 'docs', selectable: false },
     { name: 'Reference files', location: 'reference', selectable: true },
   ] }],
-  ['docs', { path: '/Storage/Documents', parent: 'start', children: [
+  ['docs', { name: 'Documents', path: '/Storage/Documents', parent: 'start', children: [
     { name: 'Project files', location: 'project', selectable: true },
   ] }],
-  ['project', { path: '/Storage/Documents/Confidential-project-source', parent: 'docs', selection: 'project-selection', children: [] }],
-  ['reference', { path: '/Storage/Reference files', parent: 'start', selection: 'reference-selection', children: [] }],
+  ['project', { name: 'Project files', path: '/Storage/Documents/Confidential-project-source', parent: 'docs', selection: 'project-selection', children: [] }],
+  ['reference', { name: 'Reference files', path: '/Storage/Reference files', parent: 'start', selection: 'reference-selection', children: [] }],
 ]);
 const connections = new Map<string, Connection>();
 const settings = new Map<string, { path: string; allowWrite: boolean }>();
 const drafts = new Map<string, { connectionId?: string; mutationId: string }>();
-const receipts = new Map<string, { status: 'connected'; connection: Connection; accessChange?: 'pending' | 'confirmed' }>();
+const receipts = new Map<string, { status: 'connected'; connection: Connection; revision: string; accessChange?: 'pending' | 'confirmed' }>();
 let sequence = 0;
 let expire = false;
 let loseReply = false;
+let loseRequest = false;
+let unknownReceipt = false;
 let pendRevocation = false;
 let confirmRevocation = false;
 
@@ -61,12 +63,24 @@ window.fetch = async (input, init) => {
   if (path === '/api/services') return json([service, ordinary]);
   if (path === '/api/browser-profiles') return json([]);
   if (path === '/api/connections' && request.method === 'GET') return json([...connections.values()]);
+  if (request.method === 'GET' && path.startsWith('/api/connections/')) {
+    const row = connections.get(path.split('/').at(-1)!);
+    return row ? json(row) : json({ error: 'Connection not found' }, 404);
+  }
   if (path === '/api/connection-folder-drafts') {
     const draftId = `draft-${++sequence}`;
     const mutationId = `mutation-${sequence}`;
     drafts.set(draftId, { connectionId: body.connectionId, mutationId });
-    return json({ draftId, mutationId, location: 'start', revision: body.connectionId ? 'r1' : undefined,
-      saved: settings.get(body.connectionId) });
+    const saved = settings.get(body.connectionId);
+    return json({ draftId, mutationId, location: 'start',
+      saved: saved ? { ...saved, revision: 'r1' } : undefined }, 201);
+  }
+  const renew = /^\/api\/connection-folder-drafts\/([^/]+)\/mutation$/.exec(path);
+  if (renew) {
+    const draft = drafts.get(renew[1]);
+    if (!draft) return json({ error: 'folder_draft_expired' }, 409);
+    draft.mutationId = `mutation-${++sequence}`;
+    return json({ mutationId: draft.mutationId });
   }
   const browse = /^\/api\/connection-folder-drafts\/([^/]+)(\/browse)?$/.exec(path);
   if (browse) {
@@ -77,15 +91,18 @@ window.fetch = async (input, init) => {
     if (!drafts.has(browse[1]) || expire) {
       expire = false;
       drafts.delete(browse[1]);
-      return json({ code: 'draft_expired' }, 409);
+      return json({ error: 'folder_draft_expired' }, 409);
     }
-    return folders.has(body.location) ? json(folders.get(body.location)) : json({ code: 'invalid_handle' }, 400);
+    return folders.has(body.location) ? json(folders.get(body.location)) : json({ error: 'Invalid folder handle' }, 400);
   }
   const lookup = /^\/api\/connection-folder-mutations\/([^/]+)$/.exec(path);
   if (lookup) {
     const result = receipts.get(lookup[1]);
     if (result?.accessChange === 'pending' && confirmRevocation) result.accessChange = 'confirmed';
-    return json(result ? { status: 'committed', result } : { status: 'unknown' });
+    if (unknownReceipt) { unknownReceipt = false; return json({ state: 'unknown' }); }
+    return json(result
+      ? { state: 'committed', connectionId: result.connection.id, revision: result.revision, accessChange: result.accessChange }
+      : { state: [...drafts.values()].some(draft => draft.mutationId === lookup[1]) ? 'uncommitted' : 'unknown' });
   }
   const edit = /^\/api\/connections\/([^/]+)\/reconnect$/.exec(path);
   if (request.method === 'POST' && (path === '/api/connections' || edit)) {
@@ -94,14 +111,19 @@ window.fetch = async (input, init) => {
       connections.set(connected.id, connected);
       return json({ status: 'connected', connection: connected });
     }
+    if (loseRequest) {
+      loseRequest = false;
+      unknownReceipt = true;
+      throw new TypeError('Fixture dropped request');
+    }
     const change = body.folderSettings;
     const draft = drafts.get(change?.draftId);
-    if (!draft || draft.mutationId !== change.mutationId || draft.connectionId !== edit?.[1]) return json({ code: 'draft_expired' }, 409);
+    if (!draft || draft.mutationId !== change.mutationId || draft.connectionId !== edit?.[1]) return json({ error: 'folder_draft_expired' }, 409);
     const selected = [...folders.values()].find(folder => 'selection' in folder && folder.selection === change.selection);
     const saved = change.keepCurrent && edit ? settings.get(edit[1]) : undefined;
-    if (!selected && !saved) return json({ code: 'reselection_required' }, 422);
+    if (!selected && !saved) return json({ error: 'folder_selection_unavailable' }, 409);
     const connected = connection(edit?.[1] ?? `connection-${++sequence}`, body.name);
-    const result = { status: 'connected' as const, connection: connected, accessChange: pendRevocation ? 'pending' as const : undefined };
+    const result = { status: 'connected' as const, connection: connected, revision: 'r1', accessChange: pendRevocation ? 'pending' as const : undefined };
     connections.set(connected.id, connected);
     settings.set(connected.id, { path: (selected ?? saved)!.path, allowWrite: change.allowWrite });
     drafts.delete(change.draftId);
@@ -121,6 +143,7 @@ createRoot(document.getElementById('root')!).render(<SessionCtx.Provider value={
     <div className="flex flex-wrap gap-2" aria-label="Fixture controls">
       <Button onClick={() => { expire = true; }}>Expire next browse</Button>
       <Button onClick={() => { loseReply = true; }}>Drop next save reply</Button>
+      <Button onClick={() => { loseRequest = true; }}>Drop next save request</Button>
       <Button onClick={() => { pendRevocation = true; confirmRevocation = false; }}>Hold next access change</Button>
       <Button onClick={() => { confirmRevocation = true; }}>Confirm access change</Button>
     </div>

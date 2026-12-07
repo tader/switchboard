@@ -108,7 +108,7 @@ export function Connections() {
     { label: 'Share with peers', icon: <Server />, onSelect: () => setSharing(c) },
     { label: 'Browser profile', icon: <Laptop />, onSelect: () => setProfileConnection(c), hidden: c.readOnly || !c.browserProfile },
     { label: c.peer ? 'Rename locally' : 'Rename', icon: <Pencil />, onSelect: () => setRename(c), hidden: c.readOnly && !c.peer },
-    { label: 'Folder settings', icon: <Pencil />, onSelect: () => setConnect({ service, connection: c }), hidden: !service || !!c.peer || c.canManageFolderSettings !== true },
+    { label: 'Folder settings', icon: <Pencil />, onSelect: () => setConnect({ service, connection: c }), hidden: !service || !!c.peer || c.readOnly || !service.methods.some(m => m.id === c.methodId && m.folderSettings) },
     { label: c.credential?.kind === 'static' ? 'Rotate shared credential' : 'Reconnect', icon: <RefreshCw />, onSelect: () => c.credential?.kind === 'static' ? navigate(`/credentials?credential=${c.credential.id}`) : setConnect({ service, connection: c }), hidden: !service || c.readOnly || service.methods.some(m => m.id === c.methodId && m.folderSettings) },
     { label: 'Reconnect on owning Switchboard', icon: <RefreshCw />, onSelect: () => setPeerSignIn(c), hidden: !c.peer },
     { label: 'Manage credentials', icon: <KeyRound />, onSelect: () => navigate(`/credentials?connection=${c.id}`), hidden: c.readOnly || !c.reusable },
@@ -590,8 +590,8 @@ export function ConnectDialog({
               <p>Open Connections on {(service.peer ?? reconnecting?.peer)?.name} to manage this folder.</p>
               {connectionsAddress((service.peer ?? reconnecting?.peer)?.consoleUrl) && <a className="underline" href={connectionsAddress((service.peer ?? reconnecting?.peer)?.consoleUrl)}>Open owning Switchboard</a>}
               <Button variant="ghost" onClick={initial.service ? close : () => setStep({ kind: 'pick' })}>Back</Button>
-            </div> : method.unavailable || method.folderSettings.disabledReason || (reconnecting && !reconnecting.canManageFolderSettings) ? <div className="space-y-3">
-              <Alert tone="amber">{method.folderSettings.disabledReason ?? method.unavailable ?? 'Folder settings are unavailable for this connection.'}</Alert>
+            </div> : method.unavailable || reconnecting?.readOnly ? <div className="space-y-3">
+              <Alert tone="amber">{method.unavailable ?? 'Folder settings are unavailable for this connection.'}</Alert>
               <Button variant="ghost" onClick={initial.service ? close : () => setStep({ kind: 'pick' })}>Back</Button>
             </div> : <FolderSettingsForm key={method.id} service={service} methodId={method.id}
               connection={reconnecting} onBack={initial.service ? close : () => setStep({ kind: 'pick' })} onConnected={onConnected} />

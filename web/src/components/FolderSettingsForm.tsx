@@ -6,25 +6,29 @@ interface Draft {
   draftId: string;
   location: string;
   mutationId: string;
-  revision?: string;
-  saved?: { path: string; allowWrite: boolean; unavailable?: boolean };
+  saved?: { path?: string; allowWrite: boolean; revision: string };
 }
 
 interface Page {
-  path: string;
+  name: string;
+  path?: string;
   parent?: string;
   children: { name: string; location: string; selectable: boolean }[];
   selection?: string;
   nextCursor?: string;
 }
 
-type SaveResult = { status: 'connected'; connection: Connection; accessChange?: 'pending' | 'confirmed' };
-type Receipt = { status: 'unknown' } | { status: 'committed'; result: SaveResult };
+type AccessChange = 'pending' | 'confirmed';
+type SaveResult = { status: 'connected'; connection: Connection; revision: string; accessChange?: AccessChange };
+type Receipt = { state: 'unknown' | 'uncommitted' }
+  | { state: 'committed'; connectionId: string; revision: string; accessChange?: AccessChange };
 
 const draftEndpoint = '/connection-folder-drafts';
 const draftPath = (draft: Draft) => `${draftEndpoint}/${encodeURIComponent(draft.draftId)}`;
 const cancelDraft = (draft: Draft) => api(draftPath(draft), { method: 'DELETE' }).catch(() => {});
-const expired = (error: unknown) => error instanceof ApiError && ['draft_expired', 'draft_exhausted'].includes(error.code ?? '');
+const errorCode = (error: unknown) => error instanceof ApiError ? error.code ?? error.message : undefined;
+const expired = (error: unknown) => ['folder_draft_expired', 'folder_draft_exhausted'].includes(errorCode(error) ?? '');
+const invalidSelection = (error: unknown) => ['folder_selection_unavailable', 'Invalid folder selection'].includes(errorCode(error) ?? '');
 
 export function FolderSettingsForm({ service, methodId, connection, onBack, onConnected }: {
   service: Service;
@@ -44,7 +48,7 @@ export function FolderSettingsForm({ service, methodId, connection, onBack, onCo
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState<SaveResult>();
-  const [uncertain, setUncertain] = useState(false);
+  const [outcome, setOutcome] = useState<'unknown' | 'uncommitted'>();
   const intent = useRef<object | undefined>(undefined);
   const active = useRef(false);
   const inFlight = useRef(false);
@@ -65,7 +69,7 @@ export function FolderSettingsForm({ service, methodId, connection, onBack, onCo
 
   useEffect(() => {
     if (picker) heading.current?.focus();
-  }, [picker, page?.path]);
+  }, [picker, location]);
 
   async function run(action: () => Promise<void>) {
     if (inFlight.current) return;
@@ -84,20 +88,22 @@ export function FolderSettingsForm({ service, methodId, connection, onBack, onCo
         setPage(undefined);
         setLocation(undefined);
         intent.current = undefined;
-        if (previous) void cancelDraft(previous);
+        if (previous) await cancelDraft(previous);
         setError('Folder selection expired. Choose the folder again.');
-      } else if (failure instanceof ApiError && ['invalid_handle', 'reselection_required'].includes(failure.code ?? '')) {
+      } else if (invalidSelection(failure)) {
         setError('Choose the folder again.');
-      } else if (failure instanceof ApiError && failure.code === 'listing_limit') {
+      } else if (errorCode(failure) === 'folder_listing_limit') {
         setError('This location has too many folders to list. Choose another location.');
       } else if (failure instanceof ApiError && failure.status === 401) {
         setSelection(undefined);
         setPicker(false);
         setError('Sign in again before choosing a folder.');
       } else {
-        setError(failure instanceof ApiError && failure.status === 409
+        const message = errorCode(failure);
+        setError(message === 'folder_settings_conflict'
           ? 'Folder settings changed. Close this form and reopen it to load the latest settings.'
-          : 'Could not complete the request. Try again.');
+          : message === 'Invalid connection name' || message === 'Connection name already exists'
+            ? message : 'Could not complete the request. Try again.');
       }
     } finally {
       inFlight.current = false;
@@ -151,38 +157,62 @@ export function FolderSettingsForm({ service, methodId, connection, onBack, onCo
   function applyResult(result: SaveResult) {
     liveDraft.current = undefined;
     intent.current = undefined;
-    setUncertain(false);
+    setOutcome(undefined);
     if (result.accessChange === 'pending') setPending(result);
     else onConnected(result.connection);
   }
 
   async function reconcile(mutationId: string) {
     const receipt = await api<Receipt>(`/connection-folder-mutations/${encodeURIComponent(mutationId)}`);
-    if (active.current && receipt.status === 'committed') applyResult(receipt.result);
-    return receipt.status;
+    if (!active.current) return;
+    if (receipt.state !== 'committed') {
+      if (!pending) setOutcome(receipt.state);
+      return;
+    }
+    const result = await api<Connection>(`/connections/${encodeURIComponent(receipt.connectionId)}`);
+    if (active.current) applyResult({
+      status: 'connected', connection: result, revision: receipt.revision, accessChange: receipt.accessChange,
+    });
   }
 
-  async function send(body: object) {
+  async function renewMutation(current: Draft) {
+    const next = await api<{ mutationId: string }>(`${draftPath(current)}/mutation`, { method: 'POST' });
+    if (!active.current) return;
+    const renewed = { ...current, mutationId: next.mutationId };
+    liveDraft.current = renewed;
+    setDraft(renewed);
+    intent.current = undefined;
+    setOutcome(undefined);
+  }
+
+  async function send(body: object, current: Draft) {
     const endpoint = connection ? `/connections/${encodeURIComponent(connection.id)}/reconnect` : '/connections';
     try {
       const result = await api<SaveResult>(endpoint, { body });
       if (active.current) applyResult(result);
     } catch (failure) {
-      if (failure instanceof ApiError && failure.status < 500) {
-        intent.current = undefined;
-        setUncertain(false);
-        if (failure.code === 'invalid_handle' || failure.code === 'reselection_required') setSelection(undefined);
+      if (!active.current) return;
+      if (failure instanceof ApiError && failure.status < 500 && errorCode(failure) !== 'folder_draft_busy') {
+        const code = errorCode(failure);
+        if (invalidSelection(failure)) setSelection(undefined);
+        if (code === 'folder_selection_unavailable' || code === 'Connection name already exists') {
+          // These rejections occur after the server arms the attempted payload.
+          setOutcome('unknown');
+          await reconcile(current.mutationId);
+        } else {
+          intent.current = undefined;
+          setOutcome(undefined);
+        }
         throw failure;
       }
-      if (!active.current) return;
-      setUncertain(true);
-      await reconcile(draft!.mutationId);
+      setOutcome('unknown');
+      await reconcile(current.mutationId);
     }
   }
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (!draft || (!selection && !draft.saved) || !name.trim() || pending || uncertain) return;
+    if (!draft || (!selection && !draft.saved) || !name.trim() || pending || outcome) return;
     void run(async () => {
       if (connection && (selection || (draft.saved?.allowWrite && !allowWrite))) {
         const accepted = await confirm({
@@ -196,11 +226,11 @@ export function FolderSettingsForm({ service, methodId, connection, onBack, onCo
         service: service.id, method: methodId, config: {}, name: name.trim(),
         folderSettings: {
           draftId: draft.draftId, ...(selection ? { selection: selection.handle } : { keepCurrent: true }),
-          allowWrite, mutationId: draft.mutationId, expectedRevision: draft.revision,
+          allowWrite, mutationId: draft.mutationId, ...(draft.saved ? { expectedRevision: draft.saved.revision } : {}),
         },
       };
       intent.current = body;
-      await send(body);
+      await send(body, draft);
     });
   }
 
@@ -210,7 +240,7 @@ export function FolderSettingsForm({ service, methodId, connection, onBack, onCo
     event.stopPropagation();
     if (!inFlight.current) closePicker();
   }}>
-    <h3 ref={heading} tabIndex={-1} className="font-semibold [overflow-wrap:anywhere]">{page?.path ?? 'Choose folder'}</h3>
+    <h3 ref={heading} tabIndex={-1} className="font-semibold [overflow-wrap:anywhere]">{page?.path ?? page?.name ?? 'Choose folder'}</h3>
     {busy && <p role="status">Loading folders…</p>}
     {error && <div role="alert"><Alert>{error}</Alert></div>}
     {!page && error && <Button disabled={busy} onClick={openPicker}>Try again</Button>}
@@ -231,20 +261,20 @@ export function FolderSettingsForm({ service, methodId, connection, onBack, onCo
       <Button disabled={busy} onClick={closePicker}>Cancel</Button>
       <Button variant="primary" disabled={busy || !page?.selection} onClick={() => {
         if (!page?.selection) return;
-        setSelection({ handle: page.selection, path: page.path });
+        setSelection({ handle: page.selection, path: page.path ?? page.name });
         if (connection && selection?.handle !== page.selection) setAllowWrite(false);
         closePicker();
       }}>Use this folder</Button>
     </div>
   </section>;
 
-  const locked = busy || uncertain || !!pending;
+  const locked = busy || !!outcome || !!pending;
   const path = selection?.path ?? draft?.saved?.path;
   return <form onSubmit={submit} className="space-y-4">
     <section aria-label="Host folder" aria-describedby={error ? errorId : undefined} className="space-y-2">
       <h3 className="text-sm font-medium">Host folder</h3>
       <p className="text-sm [overflow-wrap:anywhere]">{path ?? 'No folder selected'}</p>
-      {draft?.saved?.unavailable && !selection && <p>Folder unavailable</p>}
+      {draft?.saved && !path && <p>Folder unavailable</p>}
       <Button ref={choose} disabled={locked} onClick={openPicker}>Choose folder…</Button>
     </section>
     <label className="flex items-center gap-2"><Checkbox checked={allowWrite} disabled={locked} onChange={setAllowWrite} /> Allow write</label>
@@ -252,16 +282,22 @@ export function FolderSettingsForm({ service, methodId, connection, onBack, onCo
       <Input id={nameId} value={name} required disabled={locked} onChange={event => setName(event.target.value)} />
     </FormField>
     {error && <div id={errorId} role="alert"><Alert>{error}</Alert></div>}
-    {uncertain && <p role="status">The save could not be confirmed.</p>}
+    {outcome === 'unknown' && <p role="status">The save could not be confirmed.</p>}
+    {outcome === 'uncommitted' && <p role="status">The settings were not saved.</p>}
     {pending && <p role="status">Access change pending</p>}
-    {(uncertain || pending) && draft && <Button disabled={busy} onClick={() => void run(async () => {
-      const state = await reconcile(draft.mutationId);
-      if (state === 'unknown' && uncertain && intent.current) await send(intent.current);
-    })}>{uncertain ? 'Check and retry save' : 'Check access status'}</Button>}
+    {(outcome === 'unknown' || pending) && draft && <Button disabled={busy}
+      onClick={() => void run(() => reconcile(draft.mutationId))}>{pending ? 'Check access status' : 'Check save status'}</Button>}
+    {outcome === 'uncommitted' && draft && <div className="flex flex-wrap gap-2">
+      {selection || draft.saved ? <Button disabled={busy} onClick={() => {
+        const body = intent.current;
+        if (body) void run(() => send(body, draft));
+      }}>Retry save</Button> : null}
+      <Button disabled={busy} onClick={() => void run(() => renewMutation(draft))}>Edit settings</Button>
+    </div>}
     <div className="flex flex-wrap justify-between gap-2">
       <Button variant="ghost" disabled={busy} onClick={onBack}>{connection ? 'Cancel' : 'Back'}</Button>
-      <Button variant="primary" type="submit" disabled={locked || !path || !name.trim()}>
-        {busy && !uncertain && !pending ? 'Working…' : connection ? 'Save changes' : 'Connect'}
+      <Button variant="primary" type="submit" disabled={locked || (!selection && !draft?.saved) || !name.trim()}>
+        {busy && !outcome && !pending ? 'Working…' : connection ? 'Save changes' : 'Connect'}
       </Button>
     </div>
   </form>;
