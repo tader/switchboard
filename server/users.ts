@@ -99,9 +99,9 @@ export async function deleteUser(id: string) {
   const user = getUser(id);
   if (!user) throw notFound();
   if (user.role === 'admin' && activeAdminCount(id) === 0) throw badRequest('At least one active administrator is required');
-  const { assertUserConnectionsCanBeDeleted, cancelFlow, deleteConnectionDuringCleanup, withConnectionDeletion } = await import('./connections.ts');
+  const { assertUserConnectionsCanBeDeleted, cancelFlow, deleteConnectionDuringCleanup, withAccountConnectionDeletion } = await import('./connections.ts');
   const { collectBrowserProfile } = await import('./browser-profiles.ts');
-  await withConnectionDeletion(id, async () => {
+  await withAccountConnectionDeletion(id, async () => {
     assertUserConnectionsCanBeDeleted(id);
     connectionChanged();
     for (const flow of all('SELECT id FROM connect_flows WHERE user_id = ?', id)) await cancelFlow(flow.id, user, true);

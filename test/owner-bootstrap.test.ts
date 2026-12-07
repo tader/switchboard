@@ -172,6 +172,13 @@ test('owner bootstrap stops at Connect without a profile, flow, connection or up
   assert.equal(fetch.mock.callCount(), 0);
   const ordinaryId = legacy.data.connection.id;
   const liveMethod = plugins.service('fixture')!.authMethods.find(method => method.id === 'legacy')!;
+  liveMethod.callback = async () => ({ credentials: {}, account: { id: 'redirect-b', label: 'Redirect target' } });
+  liveMethod.poll = async () => ({ credentials: {}, account: { id: 'device-b', label: 'Device target' } });
+  for (const kind of ['redirect', 'device']) {
+    run(`INSERT INTO connect_flows(id, user_id, service_id, method_id, config_enc, pending_enc, kind,
+      expires_at, created_at, origin_key) VALUES (?, ?, 'fixture', 'legacy', ?, ?, ?, ?, ?, 'local')`,
+      kind + '-b', user.id, encrypt({}), encrypt({}), kind, Date.now() + 30_000, Date.now());
+  }
   let releaseCleanup!: () => void;
   let markCleanupStarted!: () => void;
   const cleanupStarted = new Promise<void>(resolve => { markCleanupStarted = resolve; });
@@ -182,6 +189,13 @@ test('owner bootstrap stops at Connect without a profile, flow, connection or up
   try {
     assert.throws(() => classifyPrivateConnection(fixtureAuthority, ordinaryId), /cleanup is in progress/);
     await assert.rejects(deleteUser(user.id), /cleanup is in progress/);
+    const redirected = await completeRedirect('redirect-b', {}, user);
+    const polled = await pollDevice('device-b', user);
+    assert.notEqual(redirected.id, ordinaryId);
+    assert.equal(polled.status, 'connected');
+    assert.equal(all('SELECT id FROM connections WHERE account_id IN (?, ?)', 'redirect-b', 'device-b').length, 2);
+    await assert.rejects(completeRedirect('redirect-b', {}, user), /expired/);
+    await assert.rejects(pollDevice('device-b', user), /expired/);
   } finally { releaseCleanup(); }
   await deleting;
   assert.equal(all('SELECT id FROM connections WHERE id = ?', ordinaryId).length, 0);
