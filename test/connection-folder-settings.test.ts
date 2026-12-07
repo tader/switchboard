@@ -12,6 +12,9 @@ test('ordinary owning-peer folder settings authorize drafts and commit binding a
   const database = await import('../server/db.ts');
   const { initKey, decrypt } = await import('../server/crypto.ts');
   const { createUser, createSession, createToken, deleteToken } = await import('../server/users.ts');
+  const { createPeer } = await import('../server/peers.ts');
+  const { setConnectionShares } = await import('../server/peer-settings.ts');
+  const { sharedCatalogue } = await import('../server/peer-agent.ts');
   const { plugins } = await import('../server/plugins/manager.ts');
   const { api } = await import('../server/routes/connections.ts');
   const { HttpError } = await import('../server/http.ts');
@@ -47,9 +50,13 @@ test('ordinary owning-peer folder settings authorize drafts and commit binding a
           };
           return { name: 'Files', path: '/private/sensitive', selection: 'native-selection', children: [] };
         },
-        async prepare({ selection }) {
+        async prepare(input) {
           preparations++;
-          assert.equal(selection, 'native-selection');
+          if ('selection' in input) assert.equal(input.selection, 'native-selection');
+          else {
+            assert.equal(input.allowWrite, true);
+            assert.deepEqual(input.currentBinding, { path: '/private/sensitive' });
+          }
           await hold?.();
           if (rejectSelection) throw new Error('/private/sensitive moved');
           return { binding: { path: '/private/sensitive' }, assertCurrent() {}, release() { releases++; } };
@@ -98,11 +105,11 @@ test('ordinary owning-peer folder settings authorize drafts and commit binding a
   const draft = await choose(service);
   assert.equal((await call(`${route}/${draft.draftId}/browse`, 'POST', { location: draft.location }, unrestricted)).status, 409);
   const payload = {
-    service: 'fixture', method: 'folder', name: 'Project-files',
+    service: 'fixture', method: 'folder', name: 'Project files',
     folderSettings: { draftId: draft.draftId, mutationId: draft.mutationId, selection: draft.selection, allowWrite: false },
   };
   const mutation = '/connection-folder-mutations/' + draft.mutationId;
-  assert.equal((await call(mutation, 'GET')).data.state, 'uncommitted');
+  assert.equal((await call(mutation, 'GET')).data.state, 'unknown');
   rejectSelection = true;
   const rejected = await call('/connections', 'POST', payload);
   assert.deepEqual(rejected, { status: 409, data: { error: 'folder_selection_unavailable' } });
@@ -114,8 +121,31 @@ test('ordinary owning-peer folder settings authorize drafts and commit binding a
   assert.equal(releases, 1);
   assert.ok(!JSON.stringify(first.data).includes('sensitive'));
   const id = first.data.connection.id;
+  assert.equal(first.data.connection.displayLabel, 'Project files');
+  assert.match(first.data.connection.name, /^Local-folder-/);
+  const peer = createPeer('Folder recipient', owner.id).peer;
+  setConnectionShares(owner.id, id, { peerIds: [peer.id] });
+  const catalogue = sharedCatalogue(peer.id);
+  assert.equal(catalogue.connections[0].name, 'Project files');
+  assert.ok(!JSON.stringify(catalogue).includes('sensitive'));
   assert.equal((await call(mutation, 'GET')).data.state, 'committed');
   assert.equal((await call(mutation, 'GET', undefined, unrelated)).data.state, 'unknown');
+  const newLogin = { ...browser, cookie: 'switchboard_session=' + createSession(owner.id) };
+  assert.deepEqual((await call(mutation, 'GET', undefined, newLogin)).data,
+    { state: 'committed', connectionId: id, revision: first.data.revision });
+  assert.equal((await call('/connections', 'POST', payload, newLogin)).status, 409);
+
+  const rotated = await choose(service);
+  const delayed = { ...payload, folderSettings: { ...payload.folderSettings,
+    draftId: rotated.draftId, mutationId: rotated.mutationId, selection: rotated.selection } };
+  const oldMutation = '/connection-folder-mutations/' + rotated.mutationId;
+  assert.equal((await call(oldMutation, 'GET')).data.state, 'unknown');
+  const replacement = await call(`${route}/${rotated.draftId}/mutation`, 'POST');
+  assert.equal(replacement.status, 200);
+  assert.equal((await call(oldMutation, 'GET')).data.state, 'uncommitted');
+  assert.equal((await call('/connections', 'POST', delayed)).status, 409);
+  await call(`${route}/${rotated.draftId}`, 'DELETE');
+
   assert.equal((await call('/connections', 'POST', payload)).data.connection.id, id);
   assert.equal((await call('/connections', 'POST', { ...payload, folderSettings: { ...payload.folderSettings, allowWrite: true } })).status, 409);
   assert.equal(preparations, 2);
@@ -139,14 +169,26 @@ test('ordinary owning-peer folder settings authorize drafts and commit binding a
 
   const firstEdit = (await call(route, 'POST', { connectionId: id })).data;
   const staleEdit = (await call(route, 'POST', { connectionId: id })).data;
-  const edit = (draft: any) => ({ folderSettings: {
-    draftId: draft.draftId, mutationId: draft.mutationId, expectedRevision: draft.saved.revision, keepCurrent: true, allowWrite: true,
+  const edit = (draft: any, allowWrite = true) => ({ folderSettings: {
+    draftId: draft.draftId, mutationId: draft.mutationId, expectedRevision: draft.saved.revision, keepCurrent: true, allowWrite,
   } });
   assert.equal(firstEdit.saved.allowWrite, false);
+  rejectSelection = true;
+  assert.equal((await call(`/connections/${id}/reconnect`, 'POST', edit(firstEdit))).status, 409);
+  assert.equal(database.one('SELECT revision FROM folder_connection_settings WHERE connection_id = ?', id).revision, firstEdit.saved.revision);
+  rejectSelection = false;
   assert.equal((await call(`/connections/${id}/reconnect`, 'POST', edit(firstEdit))).status, 200);
   assert.equal((await call(`/connections/${id}/reconnect`, 'POST', edit(staleEdit))).status, 409);
   assert.equal(database.one('SELECT allow_write FROM folder_connection_settings WHERE connection_id = ?', id).allow_write, 1);
   assert.deepEqual((await call('/connections', 'POST', payload)).data, first.data);
+  const reduction = (await call(route, 'POST', { connectionId: id })).data;
+  rejectSelection = true;
+  const reduced = await call(`/connections/${id}/reconnect`, 'POST', edit(reduction, false));
+  assert.equal(reduced.status, 200);
+  assert.equal(reduced.data.accessChange.state, 'pending');
+  assert.equal((await call('/connection-folder-mutations/' + reduction.mutationId, 'GET', undefined, newLogin)).data.accessChange.id,
+    reduced.data.accessChange.id);
+  rejectSelection = false;
 
   const interrupted = await choose(service, unrestricted);
   const pending = { ...payload, name: 'Interrupted', folderSettings: { ...payload.folderSettings,
@@ -164,5 +206,40 @@ test('ordinary owning-peer folder settings authorize drafts and commit binding a
   release();
   assert.equal((await inFlight).status, 401);
   assert.equal(database.all('SELECT id FROM connections').length, 1);
-  assert.equal(releases, 2);
+  assert.equal(releases, 3);
+
+  const overlap = (await call(route, 'POST', { connectionId: id })).data;
+  const independent = await choose(service);
+  let deleting!: () => void;
+  let finishDelete!: () => void;
+  const deleteStarted = new Promise<void>(resolve => { deleting = resolve; });
+  const deletingAwait = new Promise<void>(resolve => { finishDelete = resolve; });
+  const method = plugins.service('fixture')!.authMethods[0];
+  method.beforeDelete = async () => { deleting(); await deletingAwait; };
+  hold = undefined;
+  const disconnect = call(`/connections/${id}`, 'DELETE');
+  await deleteStarted;
+  let pendingDisconnect: any;
+  try {
+    pendingDisconnect = (await call('/connection-folder-access-changes', 'GET')).data.find((item: any) => item.kind === 'disconnect');
+    assert.equal(pendingDisconnect?.state, 'pending');
+    assert.equal((await call(route, 'POST', { connectionId: id })).status, 409);
+    assert.equal((await call(`/connections/${id}/reconnect`, 'POST', edit(overlap))).status, 409);
+    assert.equal((await call('/connection-folder-mutations/' + overlap.mutationId, 'GET')).data.state, 'uncommitted');
+    const second = await call('/connections', 'POST', { ...payload, name: 'Other project', folderSettings: {
+      draftId: independent.draftId, mutationId: independent.mutationId, selection: independent.selection, allowWrite: false,
+    } });
+    assert.equal(second.status, 200);
+    assert.notEqual(second.data.connection.id, id);
+  } finally { finishDelete(); }
+  const disconnected = await disconnect;
+  assert.equal(disconnected.status, 200);
+  assert.equal(disconnected.data.accessChange.label, 'Project files');
+  assert.equal(disconnected.data.accessChange.id, pendingDisconnect.id);
+  assert.equal(database.one('SELECT id FROM connections WHERE id = ?', id), undefined);
+  database.db.close();
+  database.initDb();
+  const changes = (await call('/connection-folder-access-changes', 'GET', undefined, newLogin)).data;
+  assert.equal(changes.find((item: any) => item.id === disconnected.data.accessChange.id)?.state, 'pending');
+  assert.equal((await call('/connection-folder-access-changes/' + disconnected.data.accessChange.id, 'GET', undefined, unrelated)).status, 404);
 });

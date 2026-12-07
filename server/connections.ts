@@ -15,6 +15,9 @@ import { plugins } from './plugins/manager.ts';
 import type { User } from './users.ts';
 import { getPeer, parseRemoteServiceId, peerConnection, syncPeerConnections } from './peers.ts';
 
+import { beginFolderDisconnect, reserveFolderDisconnect } from './folder-access-changes.ts';
+import { retireConnectionFolderDrafts } from './connection-folder-settings.ts';
+
 export interface ConnectionView {
   connectionPolicyLabels?: { key: string; label: string }[];
   bindingRevision?: string;
@@ -27,6 +30,7 @@ export interface ConnectionView {
   canRemove?: boolean;
   id: string;
   name: string;
+  displayLabel?: string;
   serviceId: string;
   serviceName: string;
   methodId: string;
@@ -103,6 +107,7 @@ export function toView(r: any): ConnectionView {
   try {
     baseUrl = (service && resolveBaseUrl(service, conn)) ?? null;
   } catch {}
+  const displayLabel = one<{ display_label: string | null }>('SELECT display_label FROM folder_connection_settings WHERE connection_id = ?', conn.id)?.display_label;
   const unavailable = !service ? 'The plugin providing this service is not active' : !method ? 'This sign-in method is no longer offered' : null;
   return {
     bindingRevision: r.binding_revision,
@@ -116,6 +121,7 @@ export function toView(r: any): ConnectionView {
     id: conn.id,
     kind: r.kind ?? 'http',
     name: conn.name,
+    ...(displayLabel ? { displayLabel } : {}),
     serviceId: conn.serviceId,
     icon: service?.icon,
     serviceName: service?.name ?? conn.serviceId,
@@ -236,7 +242,7 @@ export function renameConnection(userId: string, ref: string, name: string) {
   return toView(one('SELECT * FROM connections WHERE id = ?', row.id));
 }
 
-export async function deleteConnection(userId: string, ref: string) {
+export async function deleteConnection(userId: string, ref: string, assertLive?: () => void) {
   const row = getConnectionRow(userId, ref);
   if (row.peer_id) {
     let shared = false;
@@ -248,21 +254,52 @@ export async function deleteConnection(userId: string, ref: string) {
     run('UPDATE saved_calls SET connection_id = NULL WHERE connection_id = ?', row.id);
     return;
   }
+  const settings = one<{ display_label: string | null }>('SELECT display_label FROM folder_connection_settings WHERE connection_id = ?', row.id);
+  if (!settings) {
+    await cleanConnection(userId, row);
+    removeConnection(row.id);
+    if (row.browser_profile_id) await collectBrowserProfile(row.browser_profile_id);
+    return;
+  }
+  return reserveFolderDisconnect(row.id, async () => {
+    assertLive?.();
+    const accessChange = beginFolderDisconnect(userId, row.id, settings.display_label ?? row.name);
+    retireConnectionFolderDrafts(row.id);
+    await cleanConnection(userId, row, assertLive);
+    assertLive?.();
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      removeConnection(row.id);
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    if (row.browser_profile_id) await collectBrowserProfile(row.browser_profile_id);
+    return { accessChange };
+  });
+}
+
+async function cleanConnection(userId: string, row: any, assertLive?: () => void) {
   for (const flow of all('SELECT id FROM connect_flows WHERE user_id = ? AND connection_id = ?', userId, row.id)) await cancelFlow(flow.id, { id: userId } as User, true);
+  assertLive?.();
   connectionChanged(row.id);
   const conn = rowToConnection(row);
   const service = plugins.service(conn.serviceId);
   const method = service && findMethod(service, conn.methodId);
   await method?.beforeDelete?.(conn);
+  assertLive?.();
   try {
     if (!row.credential_id) await method?.revoke?.(conn);
   } catch (e: any) {
     console.warn(`revoke failed for ${conn.id}: ${e.message}`);
   }
-  run('DELETE FROM connections WHERE id = ?', row.id);
-  errorRevisions.delete(row.id);
-  run('UPDATE saved_calls SET connection_id = NULL WHERE connection_id = ?', row.id);
-  if (row.browser_profile_id) await collectBrowserProfile(row.browser_profile_id);
+}
+
+function removeConnection(id: string) {
+  run('DELETE FROM connections WHERE id = ?', id);
+  errorRevisions.delete(id);
+  run('UPDATE saved_calls SET connection_id = NULL WHERE connection_id = ?', id);
 }
 
 export function saveCredentials(id: string, credentials: unknown) {

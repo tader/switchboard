@@ -30,7 +30,7 @@ export function sharedCatalogue(peerId: string, targetInstance?: string) {
       catch { return []; }
     }
     if (route.length > MAX_PEER_HOPS || new Set(route).size !== route.length || (targetInstance && route.includes(targetInstance))) return [];
-    return [{ id: row.id, name: c.name, serviceId: c.serviceId, serviceName: c.serviceName, kind: c.kind,
+    return [{ id: row.id, name: c.displayLabel ?? c.name, serviceId: c.serviceId, serviceName: c.serviceName, kind: c.kind,
       connectionPolicyLabels: c.connectionPolicyLabels,
       icon: row.peer_id ? peerConnection(row.user_id, row.peer_id, row.remote_connection_id).icon : plugins.service(c.serviceId)?.icon,
       credentialProvider: !row.peer_id && one('SELECT 1 FROM connection_credential_shares WHERE connection_id = ? AND peer_id = ?', row.id, peerId) ? (() => { const method = loadConnection(row.user_id, row.id, true).method; return method.credentialProvider ? { format: method.credentialProvider.format } : undefined; })() : undefined,

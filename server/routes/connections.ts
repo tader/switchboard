@@ -1,3 +1,4 @@
+import { getFolderAccessChange, listFolderAccessChanges } from '../folder-access-changes.ts';
 import {
   browseFolderDraft, cancelFolderDraft, folderMutationStatus, folderSettingsActor, openFolderDraft, renewFolderMutation, saveFolderSettings,
 } from '../connection-folder-settings.ts';
@@ -165,6 +166,16 @@ api.post('/connection-folder-drafts/:id/mutation', requireFullAccess, c =>
   c.json(renewFolderMutation(folderSettingsActor(c), c.req.param('id'))));
 api.delete('/connection-folder-drafts/:id', requireFullAccess, c =>
   c.json(cancelFolderDraft(folderSettingsActor(c), c.req.param('id'))));
+api.get('/connection-folder-access-changes', requireFullAccess, c => {
+  c.header('cache-control', 'no-store');
+  return c.json(listFolderAccessChanges(folderSettingsActor(c).userId));
+});
+api.get('/connection-folder-access-changes/:id', requireFullAccess, c => {
+  c.header('cache-control', 'no-store');
+  const change = getFolderAccessChange(folderSettingsActor(c).userId, c.req.param('id'));
+  if (!change) throw notFound('Access change not found');
+  return c.json(change);
+});
 api.get('/connection-folder-mutations/:id', requireFullAccess, c => {
   c.header('cache-control', 'no-store');
   return c.json(folderMutationStatus(folderSettingsActor(c), c.req.param('id')));
@@ -201,8 +212,8 @@ api.patch('/connections/:ref', requireFullAccess, async (c) => {
 });
 
 api.delete('/connections/:ref', requireFullAccess, async (c) => {
-  await deleteConnection(c.get('user').id, c.req.param('ref'));
-  return c.json({ ok: true });
+  const result = await deleteConnection(c.get('user').id, c.req.param('ref'), () => { folderSettingsActor(c); });
+  return c.json({ ok: true, ...result });
 });
 
 const tokenHandler = async (c: Context<Env>) => {
