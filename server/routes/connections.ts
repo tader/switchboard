@@ -1,3 +1,6 @@
+import {
+  browseFolderDraft, cancelFolderDraft, folderMutationStatus, folderSettingsActor, openFolderDraft, renewFolderMutation, saveFolderSettings,
+} from '../connection-folder-settings.ts';
 import { readOutput } from '../activity-output.ts';
 import { listBrowserProfiles, renameBrowserProfile } from '../browser-profiles.ts';
 import { contracts } from '../contracts/routes.ts';
@@ -148,8 +151,31 @@ function isLoopbackBrowserRequest(c: Context<Env>): boolean {
   } catch { return false; }
 }
 
+api.use('/connection-folder-drafts/*', async (c, next) => {
+  c.header('cache-control', 'no-store');
+  await next();
+});
+api.post('/connection-folder-drafts', requireFullAccess, async c => {
+  c.header('cache-control', 'no-store');
+  return c.json(await openFolderDraft(folderSettingsActor(c), await c.req.json()), 201);
+});
+api.post('/connection-folder-drafts/:id/browse', requireFullAccess, async c =>
+  c.json(await browseFolderDraft(folderSettingsActor(c), c.req.param('id'), await c.req.json())));
+api.post('/connection-folder-drafts/:id/mutation', requireFullAccess, c =>
+  c.json(renewFolderMutation(folderSettingsActor(c), c.req.param('id'))));
+api.delete('/connection-folder-drafts/:id', requireFullAccess, c =>
+  c.json(cancelFolderDraft(folderSettingsActor(c), c.req.param('id'))));
+api.get('/connection-folder-mutations/:id', requireFullAccess, c => {
+  c.header('cache-control', 'no-store');
+  return c.json(folderMutationStatus(folderSettingsActor(c), c.req.param('id')));
+});
+
 api.post('/connections', requireFullAccess, async (c) => {
   const body = await c.req.json();
+  if (body && Object.hasOwn(body, 'folderSettings')) {
+    return c.json(await saveFolderSettings(folderSettingsActor(c), { serviceId: body.service, methodId: body.method },
+      body.folderSettings, body.name));
+  }
   const result = await startConnect(c.get('user'), body, {
     localBrowserRequest: isLoopbackBrowserRequest(c),
     consoleSession: Boolean(c.get('sessionToken')),
@@ -160,6 +186,10 @@ api.post('/connections', requireFullAccess, async (c) => {
 
 api.post('/connections/:ref/reconnect', requireFullAccess, async (c) => {
   const body = await c.req.json().catch(() => ({}));
+  if (body && Object.hasOwn(body, 'folderSettings')) {
+    const row = getConnectionRow(c.get('user').id, c.req.param('ref'));
+    return c.json(await saveFolderSettings(folderSettingsActor(c), { connectionId: row.id }, body.folderSettings, body.name));
+  }
   const result = await startConnect(c.get('user'), { ...body, connection: c.req.param('ref') });
   if ('stage' in result) return c.json(result, result.stage === 'denied' ? 403 : 503);
   return c.json(result);

@@ -377,6 +377,21 @@ const migrations: string[] = [
    );
    INSERT INTO contract_generations VALUES (0, '[]');
    INSERT INTO active_contract_generation VALUES (1, 0);`,
+  `CREATE TABLE folder_connection_settings (
+     connection_id TEXT PRIMARY KEY REFERENCES connections(id) ON DELETE CASCADE,
+     revision TEXT NOT NULL,
+     allow_write INTEGER NOT NULL CHECK (allow_write IN (0, 1))
+   );
+   CREATE TABLE folder_settings_receipts (
+     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     mutation_id TEXT NOT NULL,
+     issuer TEXT NOT NULL,
+     request_digest TEXT NOT NULL,
+     connection_id TEXT NOT NULL,
+     revision TEXT NOT NULL,
+     response TEXT NOT NULL,
+     PRIMARY KEY (user_id, mutation_id)
+   );`,
 ];
 
 export function initDb() {

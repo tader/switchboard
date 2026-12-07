@@ -330,7 +330,7 @@ export interface ServiceView {
   icon?: string;
   docsUrl?: string;
   pluginId: string;
-  methods: { id: string; name: string; description?: string; fields: Field[]; unavailable?: string; redirect: boolean; deviceVerification?: boolean; browserProfile?: boolean; reusable?: boolean }[];
+  methods: { id: string; name: string; description?: string; fields: Field[]; unavailable?: string; redirect: boolean; deviceVerification?: boolean; browserProfile?: boolean; reusable?: boolean; folderSettings?: true }[];
   peer?: { id: string; name: string; online: boolean };
 }
 
@@ -345,7 +345,7 @@ export function listServices(userId?: string): ServiceView[] {
       docsUrl: s.docsUrl,
       connectionPolicies: s.connectionPolicies,
       pluginId,
-      methods: s.authMethods.filter((m) => !m.hidden).map((m) => ({ id: m.id, name: m.name, description: m.description, fields: m.fields ?? [], unavailable: m.unavailable, redirect: !!m.callback, ...(m.deviceVerification ? { deviceVerification: true } : {}), browserProfile: !!m.browserProfile && !m.browserProfile.freshLocal, reusable: !!m.reusable && (m.reusable.kind !== 'oauth' || (s.kind !== 'mcp' && !s.websocket)) })),
+      methods: s.authMethods.filter((m) => !m.hidden).map((m) => ({ id: m.id, name: m.name, description: m.description, fields: m.fields ?? [], ...(m.folderSettings ? { folderSettings: true as const } : {}), unavailable: m.unavailable, redirect: !!m.callback, ...(m.deviceVerification ? { deviceVerification: true } : {}), browserProfile: !!m.browserProfile && !m.browserProfile.freshLocal, reusable: !!m.reusable && (m.reusable.kind !== 'oauth' || (s.kind !== 'mcp' && !s.websocket)) })),
     }))
   return local.sort((a, b) => a.name.localeCompare(b.name));
 }
@@ -403,6 +403,9 @@ export async function startConnect(
   const methodId = input.method ?? existing?.methodId ?? service.authMethods.find((m) => !m.hidden && !m.unavailable)?.id;
   const method = methodId ? findMethod(service, methodId) : undefined;
   if (!method) throw badRequest(`Unknown sign-in method "${methodId}"`);
+  if (method.folderSettings || (existingRow && one('SELECT 1 FROM folder_connection_settings WHERE connection_id = ?', existingRow.id))) {
+    throw badRequest('Folder settings are required');
+  }
   if (method.ownerBootstrap) {
     // Preflight ships without a provider. Stop before reserving a profile or calling plugin code.
     const { acknowledgementField } = method.ownerBootstrap;

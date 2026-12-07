@@ -1,0 +1,324 @@
+import type { Context } from 'hono';
+import type { Env } from './auth.ts';
+import { onAccessChange } from './access-events.ts';
+import { findMethod, toView } from './connections.ts';
+import { decrypt, encrypt, randomId, randomToken, sha256 } from './crypto.ts';
+import { db, now, one, run } from './db.ts';
+import { HttpError, badRequest, notFound } from './http.ts';
+import { plugins } from './plugins/manager.ts';
+import type { FolderSettings } from './plugins/api.ts';
+import { originKey, requestOrigin } from './request-origin.ts';
+
+type Handle = { kind: 'location' | 'selection'; value: string } | { kind: 'cursor'; value: string; location: string };
+type Actor = { userId: string; issuer: string; origin: string; tokenId?: string; sessionHash?: string };
+type Target = { connectionId?: string; serviceId: string; methodId: string; revision?: string };
+type Draft = Target & {
+  actor: Actor;
+  provider: FolderSettings;
+  expires: number;
+  lifetime: AbortController;
+  handles: Map<string, Handle>;
+  mutationId: string;
+  armedDigest?: string;
+  busy: boolean;
+};
+
+const drafts = new Map<string, Draft>();
+const maxHandles = 2048;
+const draftTtl = 5 * 60_000;
+
+function live(actor: Actor) {
+  if (actor.tokenId) return !!one(`SELECT 1 FROM api_tokens t JOIN users u ON u.id = t.user_id
+    WHERE t.id = ? AND t.user_id = ? AND t.connection_ids IS NULL AND (t.audience IS NULL OR t.audience != 'mcp')
+      AND (t.origin_key IS NULL OR t.origin_key = ?)
+      AND (t.expires_at IS NULL OR t.expires_at > ?) AND u.disabled = 0`, actor.tokenId, actor.userId, actor.origin, now());
+  return !!one(`SELECT 1 FROM sessions s JOIN users u ON u.id = s.user_id
+    WHERE s.token_hash = ? AND s.user_id = ? AND COALESCE(s.origin_key, 'local') = ?
+      AND s.expires_at > ? AND u.disabled = 0`, actor.sessionHash, actor.userId, actor.origin, now());
+}
+
+function assertActor(actor: Actor) {
+  if (!live(actor) || requestOrigin.getStore()?.signal.aborted) throw new HttpError(401, 'Sign in again');
+}
+
+export function folderSettingsActor(c: Context<Env>): Actor {
+  const token = c.get('token');
+  if (token?.connectionIds) throw new HttpError(403, 'This token is limited to specific connections');
+  const userId = c.get('user').id;
+  const origin = originKey();
+  const session = c.get('sessionToken');
+  const sessionHash = session ? sha256(session) : undefined;
+  const actor = { userId, tokenId: token?.id, sessionHash, origin, issuer: sha256(JSON.stringify([userId, origin, token?.id, sessionHash])) };
+  assertActor(actor);
+  return actor;
+}
+
+function providerFor(serviceId: string, methodId: string) {
+  const service = plugins.service(serviceId);
+  const method = service && findMethod(service, methodId);
+  if (!method || method.unavailable || !method.folderSettings) throw new HttpError(409, 'folder_settings_unavailable');
+  return method.folderSettings;
+}
+
+function saved(actor: Actor, id: string) {
+  const row = one(`SELECT c.*, f.revision, f.allow_write FROM connections c
+    JOIN folder_connection_settings f ON f.connection_id = c.id
+    WHERE c.id = ? AND c.user_id = ? AND c.peer_id IS NULL`, id, actor.userId);
+  if (!row) throw notFound('Connection not found');
+  return row;
+}
+
+function discard(key: string) {
+  const draft = drafts.get(key);
+  if (!draft) return;
+  drafts.delete(key);
+  draft.lifetime.abort();
+  draft.handles.clear();
+}
+
+function sweepDrafts() {
+  for (const [key, draft] of drafts) {
+    let current = false;
+    try { current = providerFor(draft.serviceId, draft.methodId) === draft.provider; } catch {}
+    if (draft.expires <= now() || !current || !live(draft.actor)) discard(key);
+  }
+}
+
+export function startFolderSettingsCleanup() {
+  const timer = setInterval(sweepDrafts, 5_000);
+  timer.unref();
+  const unsubscribe = onAccessChange(sweepDrafts);
+  return () => {
+    clearInterval(timer);
+    unsubscribe();
+    for (const key of drafts.keys()) discard(key);
+  };
+}
+
+function required(input: unknown): string {
+  if (typeof input !== 'string' || !input || input.length > 200) throw badRequest('Invalid folder settings request');
+  return input;
+}
+
+function object(input: unknown): Record<string, unknown> {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw badRequest('Invalid folder settings request');
+  return input as Record<string, unknown>;
+}
+
+function draftFor(actor: Actor, key: string) {
+  assertActor(actor);
+  const draft = drafts.get(key);
+  if (!draft || draft.actor.issuer !== actor.issuer) throw new HttpError(409, 'folder_draft_expired');
+  if (draft.expires <= now()) {
+    discard(key);
+    throw new HttpError(409, 'folder_draft_expired');
+  }
+  try {
+    if (providerFor(draft.serviceId, draft.methodId) !== draft.provider) throw new Error();
+  } catch {
+    discard(key);
+    throw new HttpError(409, 'folder_draft_expired');
+  }
+  if (draft.connectionId && saved(actor, draft.connectionId).revision !== draft.revision) {
+    discard(key);
+    throw new HttpError(409, 'folder_settings_conflict');
+  }
+  return draft;
+}
+
+function handle(key: string, draft: Draft, value: Handle) {
+  if (draft.handles.size >= maxHandles) {
+    discard(key);
+    throw new HttpError(409, 'folder_draft_exhausted');
+  }
+  const opaque = randomToken();
+  draft.handles.set(opaque, value);
+  return opaque;
+}
+
+async function native<T>(actor: Actor, key: string, work: () => Promise<T>): Promise<T> {
+  try { return await work(); }
+  catch {
+    draftFor(actor, key);
+    throw new HttpError(409, 'folder_selection_unavailable');
+  }
+}
+
+export async function openFolderDraft(actor: Actor, value: unknown) {
+  assertActor(actor);
+  sweepDrafts();
+  const input = object(value);
+  const connectionId = input.connectionId === undefined ? undefined : required(input.connectionId);
+  const row = connectionId ? saved(actor, connectionId) : undefined;
+  const serviceId = row?.service_id ?? required(input.serviceId);
+  const methodId = row?.method_id ?? required(input.methodId);
+  const provider = providerFor(serviceId, methodId);
+  if (drafts.size >= 128 || [...drafts.values()].filter(draft => draft.actor.issuer === actor.issuer).length >= 4) {
+    throw new HttpError(429, 'folder_draft_limit');
+  }
+  const key = randomToken();
+  const draft: Draft = {
+    actor, provider, connectionId, serviceId, methodId, revision: row?.revision,
+    expires: now() + draftTtl, lifetime: new AbortController(), handles: new Map(), mutationId: randomToken(), busy: false,
+  };
+  drafts.set(key, draft);
+  const publicEntry = requestOrigin.getStore()?.signal;
+  if (publicEntry) {
+    const retire = () => discard(key);
+    publicEntry.addEventListener('abort', retire, { once: true });
+    draft.lifetime.signal.addEventListener('abort', () => publicEntry.removeEventListener('abort', retire), { once: true });
+  }
+  try {
+    const location = await native(actor, key, () => provider.open({
+      currentBinding: row ? decrypt(row.credentials_enc) : undefined, signal: draft.lifetime.signal,
+    }));
+    draftFor(actor, key);
+    return {
+      draftId: key, location: handle(key, draft, { kind: 'location', value: location.location }),
+      mutationId: draft.mutationId, saved: row ? { path: location.path, allowWrite: !!row.allow_write, revision: row.revision } : undefined,
+    };
+  } catch (error) {
+    discard(key);
+    throw error;
+  }
+}
+
+export async function browseFolderDraft(actor: Actor, key: string, value: unknown) {
+  const input = object(value);
+  const draft = draftFor(actor, key);
+  const locationKey = required(input.location);
+  const location = draft.handles.get(locationKey);
+  const cursor = input.cursor === undefined ? undefined : draft.handles.get(required(input.cursor));
+  if (location?.kind !== 'location' || (input.cursor !== undefined && (cursor?.kind !== 'cursor' || cursor.location !== locationKey))) {
+    throw badRequest('Invalid folder handle');
+  }
+  if (draft.busy) throw new HttpError(409, 'folder_draft_busy');
+  draft.busy = true;
+  try {
+    const page = await native(actor, key, () => draft.provider.browse({ location: location.value, cursor: cursor?.value, signal: draft.lifetime.signal }));
+    draftFor(actor, key);
+    if (page.children.length > 100) throw new HttpError(409, 'folder_listing_limit');
+    return {
+      name: page.name, path: page.path,
+      parent: page.parent === undefined ? undefined : handle(key, draft, { kind: 'location', value: page.parent }),
+      selection: page.selection === undefined ? undefined : handle(key, draft, { kind: 'selection', value: page.selection }),
+      children: page.children.map(child => ({
+        name: child.name, selectable: child.selectable, location: handle(key, draft, { kind: 'location', value: child.location }),
+      })),
+      nextCursor: page.nextCursor === undefined ? undefined : handle(key, draft, { kind: 'cursor', value: page.nextCursor, location: locationKey }),
+    };
+  } finally { draft.busy = false; }
+}
+
+export function cancelFolderDraft(actor: Actor, key: string) {
+  assertActor(actor);
+  if (drafts.get(key)?.actor.issuer === actor.issuer) discard(key);
+  return { cancelled: true };
+}
+
+export function renewFolderMutation(actor: Actor, key: string) {
+  const draft = draftFor(actor, key);
+  if (draft.busy) throw new HttpError(409, 'folder_draft_busy');
+  draft.mutationId = randomToken();
+  draft.armedDigest = undefined;
+  return { mutationId: draft.mutationId };
+}
+
+function receiptFor(actor: Actor, mutationId: string) {
+  return one(`SELECT * FROM folder_settings_receipts WHERE user_id = ? AND issuer = ? AND mutation_id = ?`,
+    actor.userId, actor.issuer, mutationId);
+}
+
+export function folderMutationStatus(actor: Actor, mutationId: string) {
+  assertActor(actor);
+  const receipt = receiptFor(actor, mutationId);
+  if (receipt) return { state: 'committed', connectionId: receipt.connection_id, revision: receipt.revision };
+  const draft = [...drafts.values()].find(draft => draft.actor.issuer === actor.issuer && draft.mutationId === mutationId);
+  return { state: draft && draft.expires > now() && !draft.busy ? 'uncommitted' : 'unknown' };
+}
+
+function resultFor(actor: Actor, connectionId: string, revision: string) {
+  return { status: 'connected', connection: toView(saved(actor, connectionId)), revision };
+}
+
+export async function saveFolderSettings(actor: Actor, target: Omit<Target, 'revision' | 'serviceId' | 'methodId'> &
+  { serviceId?: unknown; methodId?: unknown }, value: unknown, requestedName?: unknown) {
+  assertActor(actor);
+  const request = object(value);
+  const key = required(request.draftId);
+  const mutationId = required(request.mutationId);
+  const selectionKey = request.selection === undefined ? undefined : required(request.selection);
+  const keep = request.keepCurrent === true;
+  const write = request.allowWrite;
+  if (typeof write !== 'boolean' || keep === (selectionKey !== undefined)) throw badRequest('Choose one folder and write mode');
+  if (requestedName !== undefined && (typeof requestedName !== 'string' || !/^[a-zA-Z0-9._@+-]{1,120}$/.test(requestedName))) {
+    throw badRequest('Invalid connection name');
+  }
+  const digest = sha256(JSON.stringify([target.connectionId, target.serviceId, target.methodId, key, selectionKey, keep, write,
+    request.expectedRevision, requestedName]));
+  const existing = receiptFor(actor, mutationId);
+  if (existing) {
+    if (existing.request_digest !== digest) throw new HttpError(409, 'folder_mutation_conflict');
+    return JSON.parse(existing.response) as ReturnType<typeof resultFor>;
+  }
+  const draft = draftFor(actor, key);
+  if (draft.mutationId !== mutationId || (draft.armedDigest && draft.armedDigest !== digest)) {
+    throw new HttpError(409, 'folder_mutation_conflict');
+  }
+  if (draft.connectionId !== target.connectionId || (target.serviceId !== undefined && draft.serviceId !== target.serviceId) ||
+      (target.methodId !== undefined && draft.methodId !== target.methodId) || draft.revision !== request.expectedRevision ||
+      (keep && !draft.connectionId)) {
+    throw new HttpError(409, 'folder_settings_conflict');
+  }
+  const selection = selectionKey === undefined ? undefined : draft.handles.get(selectionKey);
+  if (!keep && selection?.kind !== 'selection') throw badRequest('Invalid folder selection');
+  if (draft.busy) throw new HttpError(409, 'folder_draft_busy');
+  draft.busy = true;
+  draft.armedDigest = digest;
+  let prepared: Awaited<ReturnType<FolderSettings['prepare']>> | undefined;
+  try {
+    if (selection) prepared = await native(actor, key, () => draft.provider.prepare({ selection: selection.value, signal: draft.lifetime.signal }));
+    db.exec('BEGIN IMMEDIATE');
+    let connectionId: string;
+    let result: ReturnType<typeof resultFor>;
+    const revision = randomToken();
+    try {
+      draftFor(actor, key);
+      try { prepared?.assertCurrent(); }
+      catch { throw new HttpError(409, 'folder_selection_unavailable'); }
+      if (draft.connectionId) {
+        const row = saved(actor, draft.connectionId);
+        if (row.service_id !== draft.serviceId || row.method_id !== draft.methodId) throw new HttpError(409, 'folder_settings_conflict');
+        connectionId = row.id;
+        const name = requestedName ?? row.name;
+        if (one('SELECT 1 FROM connections WHERE user_id = ? AND name = ? AND id != ?', actor.userId, name, connectionId)) {
+          throw new HttpError(409, 'Connection name already exists');
+        }
+        run('UPDATE connections SET name = ?, credentials_enc = ?, updated_at = ? WHERE id = ?',
+          name, prepared ? encrypt(prepared.binding) : row.credentials_enc, now(), connectionId);
+        run('UPDATE folder_connection_settings SET revision = ?, allow_write = ? WHERE connection_id = ?', revision, +write, connectionId);
+      } else {
+        connectionId = randomId('c');
+        const name = requestedName ?? `Local-folder-${connectionId.slice(-8)}`;
+        if (one('SELECT 1 FROM connections WHERE user_id = ? AND name = ?', actor.userId, name)) throw new HttpError(409, 'Connection name already exists');
+        const stamp = now();
+        run(`INSERT INTO connections(id,user_id,service_id,method_id,name,config_enc,credentials_enc,created_at,updated_at,kind)
+          VALUES(?,?,?,?,?,?,?,?,?,?)`, connectionId, actor.userId, draft.serviceId, draft.methodId, name,
+          encrypt({}), encrypt(prepared!.binding), stamp, stamp, plugins.service(draft.serviceId)?.kind ?? 'http');
+        run('INSERT INTO folder_connection_settings(connection_id,revision,allow_write) VALUES(?,?,?)', connectionId, revision, +write);
+      }
+      result = resultFor(actor, connectionId, revision);
+      run(`INSERT INTO folder_settings_receipts(user_id,mutation_id,issuer,request_digest,connection_id,revision,response)
+        VALUES(?,?,?,?,?,?,?)`, actor.userId, mutationId, actor.issuer, digest, connectionId, revision, JSON.stringify(result));
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    discard(key);
+    return result;
+  } finally {
+    try { prepared?.release(); } catch { /* The database outcome is already determined. */ }
+    draft.busy = false;
+  }
+}

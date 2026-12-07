@@ -259,6 +259,21 @@ export interface AuthenticationProfile {
   run<T>(options: { headless: boolean; browserPath?: string; signal?: AbortSignal; timeoutMs?: number }, operation: (browser: AuthenticationBrowser, signal: AbortSignal) => Promise<T>): Promise<T>;
 }
 
+/** Native, host-private operations for the ordinary single-folder connection form. */
+export interface FolderSettings {
+  open(input: { currentBinding?: unknown; signal: AbortSignal }): Promise<{ location: string; path?: string }>;
+  browse(input: { location: string; cursor?: string; signal: AbortSignal }): Promise<{
+    name: string;
+    path?: string;
+    parent?: string;
+    selection?: string;
+    children: { name: string; location: string; selectable: boolean }[];
+    nextCursor?: string;
+  }>;
+  /** Reopen and verify the selection. Return serializable private state and hold the pin until release. */
+  prepare(input: { selection: string; signal: AbortSignal }): Promise<{ binding: unknown; assertCurrent(): void; release(): void }>;
+}
+
 export interface AuthMethod {
   /** Stable authoritative target identity for policy continuity across reconnects.
    * Core also requires matching fresh provider account IDs and method IDs.
@@ -287,6 +302,7 @@ export interface AuthMethod {
   fields?: Field[];
   /** When set, the method is shown but cannot be used (e.g. "Not configured by an administrator"). */
   unavailable?: string;
+  folderSettings?: FolderSettings;
   /** Keep existing connections usable without offering this legacy method in setup. */
   hidden?: boolean;
   connect(args: ConnectArgs): Promise<ConnectStep> | ConnectStep;

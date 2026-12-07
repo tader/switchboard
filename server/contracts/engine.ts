@@ -2,7 +2,7 @@ import { plugins } from "../plugins/manager.ts";
 import { isDeepStrictEqual } from "node:util";
 import { negotiatePeer, selectOperation, type BindingPin } from "./negotiation.ts";
 import { ContractValidators } from "./validation.ts";
-import { db } from "../db.ts";
+import { db, one } from "../db.ts";
 import { getConnectionRow, loadConnection } from "../connections.ts";
 import { execute } from "../proxy.ts";
 import { requestPeer } from "../peers.ts";
@@ -82,6 +82,10 @@ async function prepareBinding(
   operation?: string, selector?: unknown, expectedRoute?: unknown,
 ) {
   access.check(row.id);
+  if (!row.peer_id && one('SELECT 1 FROM folder_connection_settings WHERE connection_id = ?', row.id)) {
+    // Managed folders require live root admission before provider dispatch or receipt replay.
+    throw new HttpError(403, "operation_not_available");
+  }
   if (operation !== undefined && typeof operation !== "string")
     throw badRequest("Operation required");
   const selected = operation ? selectOperation(operation, selector) : undefined;
