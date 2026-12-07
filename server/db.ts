@@ -410,6 +410,8 @@ const migrations: string[] = [
    CREATE INDEX folder_access_changes_by_user ON folder_access_changes(user_id, created_at);
    CREATE UNIQUE INDEX folder_pending_disconnect ON folder_access_changes(connection_id)
      WHERE kind = 'disconnect' AND confirmed_at IS NULL;`,
+  `ALTER TABLE folder_mutation_fences ADD COLUMN fenced INTEGER NOT NULL DEFAULT 1 CHECK (fenced IN (0, 1));
+   ALTER TABLE folder_access_changes ADD COLUMN affected_revision TEXT;`,
 ];
 
 export function initDb() {

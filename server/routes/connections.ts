@@ -168,7 +168,7 @@ api.delete('/connection-folder-drafts/:id', requireFullAccess, c =>
   c.json(cancelFolderDraft(folderSettingsActor(c), c.req.param('id'))));
 api.get('/connection-folder-access-changes', requireFullAccess, c => {
   c.header('cache-control', 'no-store');
-  return c.json(listFolderAccessChanges(folderSettingsActor(c).userId));
+  return c.json(listFolderAccessChanges(folderSettingsActor(c).userId, c.req.query('cursor')));
 });
 api.get('/connection-folder-access-changes/:id', requireFullAccess, c => {
   c.header('cache-control', 'no-store');

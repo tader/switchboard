@@ -95,6 +95,7 @@ export function toView(r: any): ConnectionView {
     try { peer = getPeer(r.peer_id); remote = peerConnection(r.user_id, r.peer_id, r.remote_connection_id); } catch {}
     const unavailable = !peer?.online || !remote || remote.status !== 'ok';
     return { kind: r.kind ?? 'http', readOnly: true, canRemove: !remote, id: conn.id, name: conn.name, serviceId: conn.serviceId,
+      ...(remote?.displayLabel ? { displayLabel: remote.displayLabel } : {}),
       icon: remote?.icon, connectionPolicyLabels: remote?.connectionPolicyLabels, serviceName: remote?.serviceName ?? conn.serviceId.split('/').at(-1)!.split('-').map(part => part.charAt(0).toUpperCase() + part.slice(1)).join(' '), methodId: 'shared', methodName: 'Shared connection', account: null, config: {},
       status: unavailable ? 'unavailable' : 'ok', statusMessage: !remote ? 'This connection is no longer shared with you' : !peer?.online ? `${peer.name} is offline` : remote.status !== 'ok' ? 'The connection is unavailable on its peer' : null,
       baseUrl: null, hasOpenapi: !!remote?.hasOpenapi, hasWebSocket: !!remote?.hasWebSocket, canIssueToken: false, redirectUri: null,
@@ -254,7 +255,7 @@ export async function deleteConnection(userId: string, ref: string, assertLive?:
     run('UPDATE saved_calls SET connection_id = NULL WHERE connection_id = ?', row.id);
     return;
   }
-  const settings = one<{ display_label: string | null }>('SELECT display_label FROM folder_connection_settings WHERE connection_id = ?', row.id);
+  const settings = one<{ display_label: string | null; revision: string }>('SELECT display_label, revision FROM folder_connection_settings WHERE connection_id = ?', row.id);
   if (!settings) {
     await cleanConnection(userId, row);
     removeConnection(row.id);
@@ -263,7 +264,7 @@ export async function deleteConnection(userId: string, ref: string, assertLive?:
   }
   return reserveFolderDisconnect(row.id, async () => {
     assertLive?.();
-    const accessChange = beginFolderDisconnect(userId, row.id, settings.display_label ?? row.name);
+    const accessChange = beginFolderDisconnect(userId, row.id, settings.display_label ?? row.name, settings.revision);
     retireConnectionFolderDrafts(row.id);
     await cleanConnection(userId, row, assertLive);
     assertLive?.();

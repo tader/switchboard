@@ -12,7 +12,7 @@ test('ordinary owning-peer folder settings authorize drafts and commit binding a
   const database = await import('../server/db.ts');
   const { initKey, decrypt } = await import('../server/crypto.ts');
   const { createUser, createSession, createToken, deleteToken } = await import('../server/users.ts');
-  const { createPeer } = await import('../server/peers.ts');
+  const { createPeer, validatePeerCatalog, syncPeerConnections } = await import('../server/peers.ts');
   const { setConnectionShares } = await import('../server/peer-settings.ts');
   const { sharedCatalogue } = await import('../server/peer-agent.ts');
   const { plugins } = await import('../server/plugins/manager.ts');
@@ -21,7 +21,7 @@ test('ordinary owning-peer folder settings authorize drafts and commit binding a
   const { startFolderSettingsCleanup } = await import('../server/connection-folder-settings.ts');
   initKey();
   database.initDb();
-  const stop = startFolderSettingsCleanup();
+  let stop = startFolderSettingsCleanup();
   t.after(async () => { stop(); database.db.close(); await rm(dir, { recursive: true, force: true }); });
 
   let signal: AbortSignal | undefined;
@@ -36,7 +36,7 @@ test('ordinary owning-peer folder settings authorize drafts and commit binding a
       folderSettings: {
         async open(input) {
           signal = input.signal;
-          return { location: 'native-root', ...(input.currentBinding ? { path: '/private/sensitive' } : {}) };
+          return { location: 'native-root', ...(input.currentBinding ? { path: '/private/sensitive', ...(rejectSelection ? { unavailable: true as const } : {}) } : {}) };
         },
         async browse({ location }) {
           if (largeListing) return {
@@ -181,11 +181,13 @@ test('ordinary owning-peer folder settings authorize drafts and commit binding a
   assert.equal((await call(`/connections/${id}/reconnect`, 'POST', edit(staleEdit))).status, 409);
   assert.equal(database.one('SELECT allow_write FROM folder_connection_settings WHERE connection_id = ?', id).allow_write, 1);
   assert.deepEqual((await call('/connections', 'POST', payload)).data, first.data);
-  const reduction = (await call(route, 'POST', { connectionId: id })).data;
   rejectSelection = true;
+  const reduction = (await call(route, 'POST', { connectionId: id })).data;
+  assert.equal(reduction.saved.unavailable, true);
   const reduced = await call(`/connections/${id}/reconnect`, 'POST', edit(reduction, false));
   assert.equal(reduced.status, 200);
   assert.equal(reduced.data.accessChange.state, 'pending');
+  assert.equal(reduced.data.accessChange.affectedRevision, reduction.saved.revision);
   assert.equal((await call('/connection-folder-mutations/' + reduction.mutationId, 'GET', undefined, newLogin)).data.accessChange.id,
     reduced.data.accessChange.id);
   rejectSelection = false;
@@ -208,6 +210,40 @@ test('ordinary owning-peer folder settings authorize drafts and commit binding a
   assert.equal(database.all('SELECT id FROM connections').length, 1);
   assert.equal(releases, 3);
 
+  hold = undefined;
+  const oldDraft = await choose({ connectionId: id });
+  const newDraft = (await call(route, 'POST', { connectionId: id })).data;
+  let continueSave!: () => void;
+  let saveEntered!: () => void;
+  const waitingForEdit = new Promise<void>(resolve => { continueSave = resolve; });
+  const preparingEdit = new Promise<void>(resolve => { saveEntered = resolve; });
+  hold = async () => { saveEntered(); await waitingForEdit; };
+  const oldSave = call(`/connections/${id}/reconnect`, 'POST', {
+    folderSettings: { ...edit(oldDraft, false).folderSettings, keepCurrent: false, selection: oldDraft.selection },
+  });
+  await preparingEdit;
+  try {
+    assert.equal((await call(`/connections/${id}/reconnect`, 'POST', { ...edit(newDraft, false), name: 'Updated project files' })).status, 200);
+  } finally { continueSave(); }
+  assert.equal((await oldSave).status, 409);
+  assert.equal((await call('/connection-folder-mutations/' + oldDraft.mutationId, 'GET', undefined, newLogin)).data.state, 'uncommitted');
+
+  const upstream = createPeer('Synthetic origin', other.id).peer;
+  const downstream = createPeer('Synthetic downstream', other.id).peer;
+  const outgoing = sharedCatalogue(peer.id);
+  const remoteIdentity = 'fixture-owning-peer';
+  const imported = validatePeerCatalog({
+    ...outgoing, instanceId: remoteIdentity, connections: outgoing.connections.map(connection => ({ ...connection, route: [remoteIdentity] })),
+  });
+  database.run('UPDATE peers SET catalog_json = ? WHERE id = ?', JSON.stringify(imported), upstream.id);
+  syncPeerConnections(other.id);
+  const importedId = database.one('SELECT id FROM connections WHERE user_id = ? AND peer_id = ?', other.id, upstream.id).id;
+  setConnectionShares(other.id, importedId, { peerIds: [downstream.id] });
+  const relayed = sharedCatalogue(downstream.id).connections[0];
+  assert.equal(relayed.displayLabel, 'Updated project files');
+  assert.equal(relayed.name, 'Updated project files');
+  assert.ok(!JSON.stringify(relayed).includes('sensitive'));
+
   const overlap = (await call(route, 'POST', { connectionId: id })).data;
   const independent = await choose(service);
   let deleting!: () => void;
@@ -221,9 +257,11 @@ test('ordinary owning-peer folder settings authorize drafts and commit binding a
   await deleteStarted;
   let pendingDisconnect: any;
   try {
-    pendingDisconnect = (await call('/connection-folder-access-changes', 'GET')).data.find((item: any) => item.kind === 'disconnect');
+    pendingDisconnect = (await call('/connection-folder-access-changes', 'GET')).data.changes.find((item: any) => item.kind === 'disconnect');
     assert.equal(pendingDisconnect?.state, 'pending');
     assert.equal((await call(route, 'POST', { connectionId: id })).status, 409);
+    assert.deepEqual(await call(route, 'POST', { connectionId: id }, unrelated),
+      await call(route, 'POST', { connectionId: 'unknown-connection' }, unrelated));
     assert.equal((await call(`/connections/${id}/reconnect`, 'POST', edit(overlap))).status, 409);
     assert.equal((await call('/connection-folder-mutations/' + overlap.mutationId, 'GET')).data.state, 'uncommitted');
     const second = await call('/connections', 'POST', { ...payload, name: 'Other project', folderSettings: {
@@ -234,12 +272,29 @@ test('ordinary owning-peer folder settings authorize drafts and commit binding a
   } finally { finishDelete(); }
   const disconnected = await disconnect;
   assert.equal(disconnected.status, 200);
-  assert.equal(disconnected.data.accessChange.label, 'Project files');
+  assert.equal(disconnected.data.accessChange.label, 'Updated project files');
   assert.equal(disconnected.data.accessChange.id, pendingDisconnect.id);
   assert.equal(database.one('SELECT id FROM connections WHERE id = ?', id), undefined);
+  const outstanding = (await call(route, 'POST', service)).data;
+  // Simulate an unclean exit by leaving a durable issued intent with no process-local draft.
+  const uncleanMutation = outstanding.mutationId + '-unclean';
+  database.run('INSERT INTO folder_mutation_fences VALUES(?,?,0)', owner.id, uncleanMutation);
+  stop();
   database.db.close();
   database.initDb();
-  const changes = (await call('/connection-folder-access-changes', 'GET', undefined, newLogin)).data;
-  assert.equal(changes.find((item: any) => item.id === disconnected.data.accessChange.id)?.state, 'pending');
+  stop = startFolderSettingsCleanup();
+  assert.equal((await call('/connection-folder-mutations/' + oldDraft.mutationId, 'GET', undefined, newLogin)).data.state, 'uncommitted');
+  assert.equal((await call('/connection-folder-mutations/' + uncleanMutation, 'GET', undefined, newLogin)).data.state, 'uncommitted');
+  for (let index = 0; index < 201; index++) database.run(
+    "INSERT INTO folder_access_changes(id,user_id,connection_id,label,kind,created_at) VALUES(?,?,?,?,'reduce',?)",
+    'fixture-change-' + index, owner.id, 'fixture-connection', 'Fixture', Date.now() + 1000,
+  );
+  const firstChanges = (await call('/connection-folder-access-changes', 'GET', undefined, newLogin)).data;
+  assert.equal(firstChanges.changes.length, 200);
+  assert.ok(!firstChanges.changes.some((item: any) => item.id === disconnected.data.accessChange.id));
+  const nextPath = '/connection-folder-access-changes?cursor=' + firstChanges.nextCursor;
+  const nextChanges = (await call(nextPath, 'GET', undefined, newLogin)).data;
+  assert.equal(nextChanges.changes.find((item: any) => item.id === disconnected.data.accessChange.id)?.state, 'pending');
+  assert.equal((await call(nextPath, 'GET', undefined, unrelated)).status, 404);
   assert.equal((await call('/connection-folder-access-changes/' + disconnected.data.accessChange.id, 'GET', undefined, unrelated)).status, 404);
 });
