@@ -265,6 +265,9 @@ export interface AuthMethod {
    * Return undefined when continuity cannot be proven. Do not use display labels,
    * session IDs, credential references, or unverified caller-provided identity. */
   connectionPolicyTarget?(connection: Connection): string | undefined;
+
+  /** Opt in to browser approval with a user-entered device code or PIN. */
+  deviceVerification?: boolean;
   /** Stop Connect at the owner-local bootstrap preflight, before invoking the method.
    * The named boolean Connect field must be explicitly acknowledged on this request. */
   ownerBootstrap?: { acknowledgementField: string };

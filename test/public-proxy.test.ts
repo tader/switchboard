@@ -42,7 +42,7 @@ const send=WebSocket.prototype.send;WebSocket.prototype.send=function(data,...ar
     const data = path.join(root, name); fs.mkdirSync(data, { recursive: true });
     const redirect = path.join(data, 'plugins/redirect-fixture'); fs.mkdirSync(redirect, { recursive: true });
     fs.writeFileSync(path.join(redirect, 'plugin.json'), JSON.stringify({ id: 'redirect-fixture', name: 'Redirect fixture', version: '1.0.0' }));
-    fs.writeFileSync(path.join(redirect, 'index.ts'), `export const setup=()=>({services:[{id:'redirect-fixture',name:'Redirect fixture',baseUrl:'https://api.example.test',authMethods:[{id:'redirect',name:'Redirect',connect:args=>({redirect:'https://provider.example.test/authorize?callback='+encodeURIComponent(args.callbackUrl),pending:{}}),callback:args=>({credentials:{value:'synthetic'},account:{id:args.state,label:args.callbackUrl}}),authorize(){}}]}]});`);
+    fs.writeFileSync(path.join(redirect, 'index.ts'), `export const setup=()=>({services:[{id:'redirect-fixture',name:'Redirect fixture',baseUrl:'https://api.example.test',authMethods:[{id:'redirect',name:'Redirect',connect:args=>({redirect:'https://provider.example.test/authorize?callback='+encodeURIComponent(args.callbackUrl),pending:{}}),callback:args=>({credentials:{value:'synthetic'},account:{id:'synthetic-provider-account',label:args.callbackUrl}}),authorize(){}}]}]});`);
     const listenPort = await port(), base = `http://127.0.0.1:${listenPort}`;
     const child = fork(path.join(repo, 'server/main.ts'), [], { cwd: repo, execArgv: name === 'central' ? ['--import', preload] : [],
       env: { ...process.env, SWITCHBOARD_DATA_DIR: data, SWITCHBOARD_HOST: '127.0.0.1', SWITCHBOARD_PORT: String(listenPort), SWITCHBOARD_PUBLIC_URL: base, SWITCHBOARD_INSTALL_MODE: 'runtime', SWITCHBOARD_WATCH_PLUGINS: 'false', SWITCHBOARD_UPDATE_CHECKS: 'false' }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
@@ -141,7 +141,11 @@ const send=WebSocket.prototype.send;WebSocket.prototype.send=function(data,...ar
     await sharing('stop'); await activate('instant', 'replacement.trycloudflare.com');
     const reconnect = (await request(`/api/connections/${connection.id}/reconnect`, { method: 'POST', headers: auth, body: { service: 'redirect-fixture', method: 'redirect', redirectUri: connection.redirectUri ?? '' } })).data();
     assert.equal(new URL(reconnect.url).searchParams.get('callback'), 'https://' + host + '/oauth/callback');
-    const reconnected = (await complete(reconnect)).data().connection; assert.equal(reconnected.redirectUri, null);
+    const reconnectResponse = await complete(reconnect);
+    assert.equal(reconnectResponse.status, 200, reconnectResponse.text);
+    const reconnected = reconnectResponse.data().connection;
+    assert.equal(reconnected.id, connection.id);
+    assert.equal(reconnected.redirectUri, null);
     const manual = (await startFlow(auth, { name: 'manual', redirectUri: 'http://localhost:9876/manual' })).data();
     assert.equal(new URL(manual.url).searchParams.get('callback'), 'http://localhost:9876/manual');
     assert.equal((await complete(manual)).data().connection.redirectUri, 'http://localhost:9876/manual');

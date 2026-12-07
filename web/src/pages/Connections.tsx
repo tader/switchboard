@@ -2,7 +2,7 @@ import { PeerConnectionName } from '../components/PeerConnectionName';
 import QRCode from 'qrcode';
 import { ListToolbar, SortHeader, useList, useViewState } from '../components/ListControls';
 import { CredentialPicker, type CredentialCandidate } from '../components/CredentialPicker';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router';
 import { BookOpen, Code2, ExternalLink, FileKey, History, KeyRound, Laptop, LayoutGrid, List, LockKeyhole, MoreHorizontal, Pencil, Plug, Plus, RefreshCw, Search, Server, ShieldCheck, SquareTerminal, Trash2, Unlock } from 'lucide-react';
 import { ConnectionSharing } from '../components/ConnectionSharing';
@@ -21,7 +21,7 @@ export function Connections() {
   const [params, setParams] = useSearchParams();
   const connections = useResource(() => api<Connection[]>('/connections'));
   const services = useResource(() => api<Service[]>('/services'));
-  const [connect, setConnect] = useState<{ service?: Service; connection?: Connection; independent?: boolean } | null>(null);
+  const [connect, setConnect] = useState<{ service?: Service; connection?: Connection; independent?: boolean; retryError?: string } | null>(null);
   const [sharing, setSharing] = useState<Connection | null>(null);
   const [rename, setRename] = useState<Connection | null>(null);
   const [profileConnection, setProfileConnection] = useState<Connection | null>(null);
@@ -30,24 +30,35 @@ export function Connections() {
   const view = layout.view === 'compact' ? 'compact' : 'normal';
   const changeView = (view: 'normal' | 'compact') => setLayout({ view });
   const [highlight, setHighlight] = useState<string | null>(null);
+  const [wasReconnect, setWasReconnect] = useState(false);
+  const announced = useRef<string | null>(null);
+  const [peerSignIn, setPeerSignIn] = useState<Connection | null>(null);
 
   // Coming back from an OAuth redirect.
   useEffect(() => {
     const connected = params.get('connected');
     const error = params.get('error');
     if (!connected && !error) return;
-    if (error) toast(error, 'error');
-    if (connected) setHighlight(connected);
-    const next = new URLSearchParams(params); next.delete('connected'); next.delete('error'); setParams(next, { replace: true });
-  }, [params, setParams, toast]);
+    const retryId = params.get('reconnect');
+    if (retryId && (connections.loading || services.loading) && (!connections.data || !services.data)) return;
+    const connection = connections.data?.find(c => c.id === retryId && !c.readOnly);
+    const service = services.data?.find(s => s.id === connection?.serviceId);
+    if (connection && service) setConnect({ service, connection, retryError: error ?? undefined });
+    else if (error) toast(error, 'error');
+    if (connected) { announced.current = null; setWasReconnect(params.get('reconnected') === '1'); setHighlight(connected); }
+    const next = new URLSearchParams(params); next.delete('connected'); next.delete('error'); next.delete('reconnected'); next.delete('reconnect'); setParams(next, { replace: true });
+  }, [params, setParams, toast, connections.data, services.data, connections.loading, services.loading]);
 
   useEffect(() => {
     if (!highlight || !connections.data) return;
     const c = connections.data.find((x) => x.id === highlight);
-    if (c) toast(<>Connected <b>{c.account?.label ?? c.name}</b></>);
+    if (c && announced.current !== highlight) {
+      announced.current = highlight;
+      toast(<>{wasReconnect ? 'Reconnected' : 'Connected'} <b>{c.account?.label ?? c.name}</b></>);
+    }
     const t = setTimeout(() => setHighlight(null), 2500);
     return () => clearTimeout(t);
-  }, [highlight, connections.data, toast]);
+  }, [highlight, connections.data, toast, wasReconnect]);
 
   const list = useList('connections', connections.data ?? [], {
     search: c => [c.name, c.peer?.connectionName ?? '', c.serviceName, c.account?.label, c.peer?.name],
@@ -97,6 +108,7 @@ export function Connections() {
     { label: 'Browser profile', icon: <Laptop />, onSelect: () => setProfileConnection(c), hidden: c.readOnly || !c.browserProfile },
     { label: c.peer ? 'Rename locally' : 'Rename', icon: <Pencil />, onSelect: () => setRename(c), hidden: c.readOnly && !c.peer },
     { label: c.credential?.kind === 'static' ? 'Rotate shared credential' : 'Reconnect', icon: <RefreshCw />, onSelect: () => c.credential?.kind === 'static' ? navigate(`/credentials?credential=${c.credential.id}`) : setConnect({ service, connection: c }), hidden: !service || c.readOnly },
+    { label: 'Reconnect on owning Switchboard', icon: <RefreshCw />, onSelect: () => setPeerSignIn(c), hidden: !c.peer },
     { label: 'Manage credentials', icon: <KeyRound />, onSelect: () => navigate(`/credentials?connection=${c.id}`), hidden: c.readOnly || !c.reusable },
     { label: 'Make independent', icon: <KeyRound />, onSelect: async () => { if (c.credential?.kind === 'oauth') setConnect({ service, connection: c, independent: true }); else { try { await api(`/connections/${c.id}/credential/independent`, { body: {} }); connections.reload(); } catch (e: any) { toast(e.message, 'error'); } } }, hidden: !c.credential || c.readOnly },
     'separator',
@@ -109,6 +121,9 @@ export function Connections() {
   return (
     <>
       {profileConnection && <BrowserProfileDialog connection={profileConnection} onClose={() => setProfileConnection(null)} onDone={() => { connections.reload(); setProfileConnection(null); }} />}
+      {peerSignIn?.peer && <Dialog open onClose={() => setPeerSignIn(null)} size="md" title={`Reconnect on ${peerSignIn.peer.name}`}>
+        <BrowserProfileDisclosure owner={peerSignIn.peer} />
+      </Dialog>}
       {sharing && <ConnectionSharing connection={sharing} onClose={() => setSharing(null)} />}
       <PageHeader
         title="Connections"
@@ -227,7 +242,10 @@ export function Connections() {
         initial={connect ?? {}}
         onClose={() => setConnect(null)}
         onConnected={(c) => {
+          announced.current = null;
+          setWasReconnect(!!connect?.connection);
           setConnect(null);
+          connections.setData(current => [...(current ?? []).filter(connection => connection.id !== c.id), c]);
           connections.reload();
           setHighlight(c.id);
         }}
@@ -297,7 +315,7 @@ type Step =
 
 export function ConnectDialog({
   open, onClose, services, initial, onConnected,
-}: { open: boolean; onClose: () => void; services: Service[]; initial: { service?: Service; connection?: Connection; independent?: boolean; credentialId?: string }; onConnected: (c: Connection) => void }) {
+}: { open: boolean; onClose: () => void; services: Service[]; initial: { service?: Service; connection?: Connection; independent?: boolean; credentialId?: string; retryError?: string }; onConnected: (c: Connection) => void }) {
   const { info } = useSession();
   const [step, setStep] = useState<Step>({ kind: 'pick' });
   const [service, setService] = useState<Service | undefined>();
@@ -308,6 +326,10 @@ export function ConnectDialog({
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const reconnecting = initial.connection;
+  const attempt = useRef(0);
+  const starting = useRef(false);
+  const cancelledFlow = useRef<string | null>(null);
+  const [retry, setRetry] = useState('');
   const [credentialChoice, setCredentialChoice] = useState<CredentialCandidate | null>(null);
   const [affected, setAffected] = useState<string[]>([]);
   const targets = useMemo(() => {
@@ -334,8 +356,15 @@ export function ConnectDialog({
     setTarget(initial.service?.peer?.id ?? initial.connection?.peer?.id ?? 'local');
     setError('');
     setBusy(false);
-    if (initial.service) choose(initial.service, initial.connection?.methodId, initial.connection?.config);
-    else {
+    setRetry('');
+    starting.current = false;
+    if (initial.service) {
+      choose(initial.service, initial.connection?.methodId, initial.connection?.config);
+      if (initial.retryError) {
+        setError(initial.retryError);
+        setRetry('Try again');
+      }
+    } else {
       setService(undefined);
       setStep({ kind: 'pick' });
     }
@@ -354,6 +383,11 @@ export function ConnectDialog({
   useEffect(() => { if (open) { setBrowserProfileId(''); setBrowserProfileName(''); api<BrowserProfile[]>('/browser-profiles').then(setProfiles).catch(() => setProfiles([])); } }, [open]);
   const method = service?.methods.find((m) => m.id === methodId);
 
+  const usesDeviceCode = !!method?.deviceVerification;
+  const account = reconnecting?.account?.label;
+  const needsAuthorization = !credentialChoice || credentialChoice.needsConsent || credentialChoice.status !== 'ok';
+  const showBrowser = method && !method.unavailable && !method.browserProfile && needsAuthorization && (method.redirect || usesDeviceCode);
+
   const handle = (r: FlowResult, redirectUri?: string) => {
     if (r.status === 'connected') onConnected(r.connection);
     else if (r.status === 'redirect' && r.manual) setStep({ kind: 'paste', flowId: r.flowId, url: r.url, redirectUri: redirectUri ?? '' });
@@ -363,7 +397,11 @@ export function ConnectDialog({
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!service || !method) return;
+    if (!service || !method || starting.current) return;
+    starting.current = true;
+    const currentAttempt = ++attempt.current;
+    let navigating = false;
+    setRetry('');
     setBusy(true);
     setError('');
     const { __name, __redirectUri, ...config } = values;
@@ -371,6 +409,7 @@ export function ConnectDialog({
       let credentialId = initial.credentialId ?? (credentialChoice?.kind === 'credential' ? credentialChoice.id : undefined);
       if (credentialChoice?.kind === 'connection') {
         const source = await api<{ id: string }>('/credentials', { body: { connection: credentialChoice.id, name: `${credentialChoice.name} credentials` } });
+        if (attempt.current !== currentAttempt) return;
         credentialId = source.id;
       }
       const body = { browserProfileId: method.browserProfile && !reconnecting ? browserProfileId || undefined : undefined, browserProfileName: method.browserProfile && !reconnecting && browserProfileId ? browserProfileName : undefined, independent: initial.independent, credentialId, service: service.id, method: method.id, config, name: __name || undefined, redirectUri: method.redirect ? __redirectUri || undefined : undefined };
@@ -378,11 +417,19 @@ export function ConnectDialog({
       const r = reconnecting
         ? await api<FlowResult>(`/connections/${reconnecting.id}/reconnect`, { body })
         : await api<FlowResult>('/connections', { body });
+      if (attempt.current !== currentAttempt) {
+        if (r.status !== 'connected') cancelAuthorization(r.flowId);
+        return;
+      }
       handle(r, __redirectUri);
-      if (r.status !== 'redirect' || r.manual) setBusy(false);
+      navigating = r.status === 'redirect' && !r.manual;
     } catch (err: any) {
-      setError(err.message);
-      setBusy(false);
+      if (attempt.current === currentAttempt) setError(err.message);
+    } finally {
+      if (attempt.current === currentAttempt && !navigating) {
+        starting.current = false;
+        setBusy(false);
+      }
     }
   };
 
@@ -395,7 +442,7 @@ export function ConnectDialog({
     const poll = async () => {
       try {
         const r = await api<FlowResult | PendingFlowResult>(`/connect/${step.flowId}/poll`, { method: 'POST' });
-        if (stopped) return;
+        if (stopped || cancelledFlow.current === step.flowId) return;
         if (r.status === 'pending') {
           const interval = r.interval ?? r.device?.interval;
           if (interval) delay = Math.max(1, interval) * 1000;
@@ -404,8 +451,11 @@ export function ConnectDialog({
           timer = setTimeout(poll, delay);
         } else handle(r as FlowResult);
       } catch (err: any) {
-        if (!stopped) {
-          setError(err.message);
+        if (!stopped && cancelledFlow.current !== step.flowId) {
+          const expired = usesDeviceCode && /expired/i.test(err.message);
+          setError(expired ? 'This code expired. Start again to get a new code.' : /access was denied/i.test(err.message) ? 'Access wasn’t approved.' : err.message);
+          setRetry(expired ? 'Start again' : 'Try again');
+          cancelAuthorization(step.flowId);
           setStep({ kind: 'form' });
         }
       }
@@ -418,10 +468,15 @@ export function ConnectDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [step.kind, step.kind === 'device' ? step.flowId : undefined, open]);
 
-  const close = () => {
-    if (step.kind === 'device' || step.kind === 'paste') api(`/connect/${step.flowId}`, { method: 'DELETE' }).catch(() => {});
-    onClose();
+  const cancel = () => {
+    ++attempt.current;
+    if (step.kind === 'device' || step.kind === 'paste') {
+      cancelledFlow.current = step.flowId;
+      cancelAuthorization(step.flowId);
+    }
   };
+  const close = () => { cancel(); onClose(); };
+  const restart = () => { cancel(); setStep({ kind: 'form' }); };
 
   const fields = method
     ? [
@@ -453,7 +508,7 @@ export function ConnectDialog({
         step.kind === 'pick' ? (
           'Connect an account'
         ) : (
-          <span className="flex items-center gap-2.5">
+          <span className="flex items-center gap-2.5 [overflow-wrap:anywhere]">
             {service && <ServiceIcon icon={service.icon} name={service.name} size="sm" />}
             {reconnecting ? `Reconnect ${reconnecting.account?.label ?? reconnecting.name}` : `Connect ${service?.name}`}
           </span>
@@ -478,16 +533,29 @@ export function ConnectDialog({
       {step.kind === 'form' && service && (
         <form onSubmit={submit} className="space-y-5">
           {service.methods.length > 1 && (
-            <div role="radiogroup" aria-label="Sign-in method" className="grid gap-2">
+            <div role="radiogroup" aria-label="Sign-in method" className="grid gap-2" onKeyDown={e => {
+              const direction = ['ArrowDown', 'ArrowRight'].includes(e.key) ? 1 : ['ArrowUp', 'ArrowLeft'].includes(e.key) ? -1 : 0;
+              if (!direction) return;
+              const radios = [...e.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];
+              const current = radios.indexOf(document.activeElement as HTMLButtonElement);
+              if (current < 0) return;
+              e.preventDefault();
+              const next = radios[(current + direction + radios.length) % radios.length];
+              next.focus();
+              next.click();
+            }}>
               {service.methods.map((m) => (
                 <button
                   key={m.id}
                   type="button"
                   role="radio"
                   aria-checked={m.id === methodId}
-                  disabled={!!m.unavailable}
+                  tabIndex={m.id === (method?.unavailable ? service.methods.find(candidate => !candidate.unavailable)?.id : methodId) ? 0 : -1}
+                  disabled={busy || !!m.unavailable}
                   onClick={() => {
                     setMethodId(m.id);
+                    setCredentialChoice(null);
+                    setRetry('');
                     setValues({ ...initialValues(m.fields, m.id === reconnecting?.methodId ? reconnecting.config : undefined), __redirectUri: m.id === reconnecting?.methodId ? reconnecting.redirectUri ?? '' : '' });
                     setError('');
                   }}
@@ -516,6 +584,14 @@ export function ConnectDialog({
             </div>
           )}
           {service.methods.length === 1 && method?.unavailable && <Alert tone="amber">{method.unavailable}</Alert>}
+          {showBrowser && <section className="space-y-2 text-[13px] [overflow-wrap:anywhere]">
+            <h3 className="font-medium">{usesDeviceCode ? 'Approve sign-in in a browser' : 'Sign in with this browser'}</h3>
+            <p className="text-zinc-600 dark:text-zinc-300">{usesDeviceCode
+              ? 'You can use another profile or device. Keep this tab open after you continue.'
+              : `If you’re already signed in to ${service.name} in this browser profile, you may be able to use that session. ${service.name} may ask you to choose an account, sign in again, verify your identity, or approve access.`}</p>
+            {account && !usesDeviceCode && <p>Choose <b>{account}</b> on the {service.name} sign-in page.</p>}
+            <BrowserProfileDisclosure key={method.id} owner={reconnecting?.peer ?? service.peer} localUrl={info.publicUrl} />
+          </section>}
           {service.guides.length > 0 && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px]">
               <BookOpen className="size-4 text-zinc-400" />
@@ -526,8 +602,8 @@ export function ConnectDialog({
               ))}
             </div>
           )}
-          {method?.browserProfile && (reconnecting ? <p className="text-[13px] text-zinc-600 dark:text-zinc-300">Reconnect uses the original browser profile: <b>{reconnecting.browserProfile?.name || reconnecting.browserProfile?.connections.map(c => c.name).join(', ') || 'this connection'}</b>.</p> : <div className="space-y-3">
-            <FormField label="Browser profile" htmlFor="browser-profile" description="Profiles keep saved sign-ins on this device and belong only to you.">
+          {method?.browserProfile && (reconnecting ? <p className="text-[13px] text-zinc-600 dark:text-zinc-300">Reconnect uses the original Switchboard-managed profile, <b>{reconnecting.browserProfile?.name || reconnecting.browserProfile?.connections.map(c => c.name).join(', ') || 'this connection'}</b>.</p> : <div className="space-y-3">
+            <FormField label="Switchboard-managed browser profile" htmlFor="browser-profile" description="Profiles keep saved sign-ins on this device and belong only to you.">
               <Select id="browser-profile" value={browserProfileId} onChange={e => { setBrowserProfileId(e.target.value); setBrowserProfileName(profiles.find(p => p.id === e.target.value)?.name ?? ''); }}>
                 <option value="">New independent profile</option>
                 {profiles.map(p => <option key={p.id} value={p.id}>{p.name || `Used by ${p.connections.map(c => c.name).join(', ')}`}</option>)}
@@ -543,38 +619,97 @@ export function ConnectDialog({
           {method?.reusable && !reconnecting?.credential && !initial.credentialId && <CredentialPicker connection={reconnecting?.id} service={service.id} method={method.id} config={values} value={credentialChoice} onChange={setCredentialChoice} />}
           {credentialChoice && <p className="text-xs text-zinc-500">Use {credentialChoice.name} to authenticate to {String(values.site ?? values.baseUrl ?? service.name)}.{credentialChoice.needsConsent ? ' The provider will ask for additional permissions.' : ''}</p>}
           {method && fields.length > 0 && <FieldsForm key={method.id} fields={credentialChoice ? fields.filter(field => field.type !== 'secret' && field.key !== 'username') : fields} values={values} onChange={setValues} idPrefix={`${service.id}-${method.id}`} />}
-          {error && <Alert>{error}</Alert>}
+          {error && <div role="alert" className="[overflow-wrap:anywhere]"><Alert>{error}</Alert></div>}
           <div className="flex items-center justify-between gap-2 pt-1">
             {!initial.service ? (
-              <Button variant="ghost" onClick={() => setStep({ kind: 'pick' })}>
+              <Button variant="ghost" disabled={busy} onClick={() => setStep({ kind: 'pick' })}>
                 Back
               </Button>
             ) : (
               <span />
             )}
             <Button type="submit" variant="primary" loading={busy} disabled={!method || !!method.unavailable}>
-              Continue
+              {busy ? 'Starting sign-in…' : retry || 'Continue'}
             </Button>
           </div>
         </form>
       )}
 
-      {step.kind === 'paste' && <PasteStep step={step} onConnected={onConnected} onRestart={() => setStep({ kind: 'form' })} />}
+      {step.kind === 'paste' && <PasteStep step={step} onConnected={c => { if (cancelledFlow.current !== step.flowId) onConnected(c); }} onRestart={restart} />}
 
       {step.kind === 'device' && (
         <div className="space-y-5 py-2 text-center">
-          <PairingInstructions device={step.device} />
-          <p className="flex items-center justify-center gap-2 text-xs text-zinc-500">
+          <PairingInstructions device={step.device} showVerification={usesDeviceCode} />
+          <p role="status" className="flex items-center justify-center gap-2 text-xs text-zinc-500">
             <Spinner className="size-3.5" />
             {step.device.browser ? 'Waiting for sign-in to complete…' : 'Waiting for approval…'}
           </p>
+          <Button variant="ghost" onClick={restart}>Cancel sign-in</Button>
         </div>
       )}
     </Dialog>
   );
 }
 
-function PairingInstructions({ device }: { device: Extract<FlowResult, { status: 'device' }>['device'] }) {
+function cancelAuthorization(flowId: string) {
+  void api(`/connect/${flowId}`, { method: 'DELETE' }).catch(() => {});
+}
+
+function connectionsAddress(base?: string) {
+  if (!base) return undefined;
+  try {
+    const url = new URL(base);
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return undefined;
+    url.username = '';
+    url.password = '';
+    url.search = '';
+    url.hash = '';
+    url.pathname = `${url.pathname.replace(/\/+$/, '')}/connections`;
+    return url.href;
+  } catch {
+    return undefined;
+  }
+}
+
+function BrowserProfileDisclosure({ owner, localUrl }: { owner?: { name: string; consoleUrl?: string }; localUrl?: string }) {
+  const [expanded, setExpanded] = useState(!localUrl);
+  const id = useId();
+  const address = connectionsAddress(owner ? owner.consoleUrl : localUrl);
+  return <div className="space-y-2 text-[13px] [overflow-wrap:anywhere]">
+    {localUrl && <Button size="sm" variant="secondary" aria-expanded={expanded} aria-controls={id} onClick={() => setExpanded(value => !value)}>
+      Use another browser profile
+    </Button>}
+    <div id={id} hidden={!expanded} className="space-y-2">
+      {address ? <>
+        <p>{owner && <>Open Connections on <b>{owner.name}</b>. </>}Switch profiles in your browser, then paste this address into the new profile. Sign in to Switchboard if asked. For setup, choose <b>Connect</b>. To renew access, find the connection and choose <b>Reconnect</b>.</p>
+        <SelectableCopyField label="Connections address" value={address} copyLabel="Copy address" />
+      </> : <p>Open Connections on {owner?.name ?? 'this Switchboard'} in the browser profile you want to use.</p>}
+    </div>
+  </div>;
+}
+
+function SelectableCopyField({ label, value, copyLabel }: { label: string; value: string; copyLabel: string }) {
+  const id = useId();
+  const [message, setMessage] = useState('');
+  return <FormField label={label} htmlFor={id}>
+    <div className="flex flex-wrap items-center gap-2">
+      <Input id={id} readOnly value={value} className="min-w-0 flex-[1_1_12rem] font-mono" />
+      <Button onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(value);
+          setMessage(`${label} copied.`);
+        } catch {
+          setMessage(`Couldn’t copy automatically. Select and copy the ${label.toLowerCase()} above.`);
+        }
+      }}>{copyLabel}</Button>
+    </div>
+    <p role="status" className="text-xs text-zinc-600 dark:text-zinc-300">{message}</p>
+  </FormField>;
+}
+
+function PairingInstructions({ device, showVerification }: { showVerification: boolean; device: Extract<FlowResult, { status: 'device' }>['device'] }) {
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => { heading.current?.focus(); }, []);
   const [image, setImage] = useState('');
   const [error, setError] = useState(false);
   const [expired, setExpired] = useState(false);
@@ -602,6 +737,13 @@ function PairingInstructions({ device }: { device: Extract<FlowResult, { status:
       <img src={image} alt="Device pairing QR code" className="mx-auto size-[280px] max-w-full rounded-lg bg-white" /> :
       <div className="flex h-[280px] items-center justify-center"><Spinner /></div>}
   </div>;
+  if (showVerification && device.verificationUri && device.userCode) return <div className="space-y-4 text-left [overflow-wrap:anywhere]">
+    <h3 tabIndex={-1} ref={heading} className="font-medium">Approve sign-in at {safeHost(device.verificationUri)}</h3>
+    <p className="text-[13px] text-zinc-600 dark:text-zinc-300">Open the verification page and enter this code. Keep this tab open while you approve access.</p>
+    <SelectableCopyField label="Verification code" value={device.userCode} copyLabel="Copy code" />
+    <a className="inline-block text-sm font-medium text-indigo-700 underline dark:text-indigo-300" href={device.verificationUriComplete ?? device.verificationUri} target="_blank" rel="noopener noreferrer">Open verification page (opens in a new tab)</a>
+    <SelectableCopyField label="Verification address" value={device.verificationUri} copyLabel="Copy address" />
+  </div>;
   return <div className="space-y-5">
     <p className="text-[13px] text-zinc-600 dark:text-zinc-300">Enter this code on the sign-in page:</p>
     <code className="inline-block rounded-xl bg-zinc-100 px-5 py-3 font-mono text-2xl font-semibold tracking-[0.2em] dark:bg-zinc-800">{device.userCode}</code>
@@ -615,7 +757,6 @@ function PairingInstructions({ device }: { device: Extract<FlowResult, { status:
 }
 
 function PasteStep({ step, onConnected, onRestart }: { step: Extract<Step, { kind: 'paste' }>; onConnected: (c: Connection) => void; onRestart: () => void }) {
-  const [opened, setOpened] = useState(false);
   const [pasted, setPasted] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -639,42 +780,35 @@ function PasteStep({ step, onConnected, onRestart }: { step: Extract<Step, { kin
           <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-indigo-600 text-[11px] font-semibold text-white">1</span>
           <div className="space-y-2">
             <p>Sign in on the provider’s page.</p>
-            <Button
-              size="sm"
-              variant={opened ? 'secondary' : 'primary'}
-              icon={<ExternalLink className="size-3.5" />}
-              onClick={() => {
-                window.open(step.url, '_blank', 'noopener');
-                setOpened(true);
-              }}
-            >
-              {opened ? 'Open the sign-in page again' : 'Open the sign-in page'}
-            </Button>
+            <a autoFocus href={step.url} target="_blank" rel="noopener noreferrer" className="font-medium text-indigo-700 underline dark:text-indigo-300">
+              Open sign-in page (opens in a new tab)
+            </a>
           </div>
         </li>
         <li className="flex gap-3">
           <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-indigo-600 text-[11px] font-semibold text-white">2</span>
           <p>
-            Afterwards your browser goes to <b className="break-all">{target}</b>. That page will probably not load; that is expected. Copy the whole address from the address bar.
+            After approval, copy the full address from the browser’s address bar. The destination page at <b className="break-all">{target}</b> may fail to load.
           </p>
         </li>
         <li className="flex gap-3">
           <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-indigo-600 text-[11px] font-semibold text-white">3</span>
           <div className="min-w-0 flex-1 space-y-2">
-            <p>Paste it here:</p>
+            <label htmlFor="manual-return-address">Address after signing in</label>
             <Input
+              id="manual-return-address"
+              aria-describedby={error ? 'manual-return-error' : undefined}
               value={pasted}
               onChange={(e) => setPasted(e.target.value)}
               placeholder={`${step.redirectUri}?code=…`}
               className="font-mono text-[12.5px]"
               spellCheck={false}
               autoComplete="off"
-              aria-label="Address after signing in"
             />
           </div>
         </li>
       </ol>
-      {error && <Alert>{error}</Alert>}
+      {error && <div id="manual-return-error" role="alert"><Alert>{error}</Alert></div>}
       <div className="flex items-center justify-between gap-2">
         <Button variant="ghost" onClick={onRestart}>
           Back
