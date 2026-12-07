@@ -19,6 +19,7 @@ export interface PeerConnection {
   connectionPolicyLabels?: { key: string; label: string }[];
   id: string; name: string; displayLabel?: string; serviceId: string; serviceName: string; kind: 'http' | 'mcp';
   hasContracts?: boolean;
+  ownerFolderGrant?: true;
   contractAuthRevision?: string;
   credentialProvider?: { format: string };
   icon?: string; hasOpenapi: boolean; hasWebSocket?: boolean; status: 'ok' | 'error' | 'unavailable'; route: string[];
@@ -78,7 +79,7 @@ export function syncPeerConnections(userId: string) {
       run('UPDATE connections SET kind = ?, status = ?, config_enc = NULL, credentials_enc = NULL, account_id = NULL, account_label = NULL, account_avatar = NULL WHERE id = ?', c.kind, c.status, existing.id);
       continue;
     }
-    const base = c.name.replace(/[^a-zA-Z0-9._@+-]+/g, '-').replace(/^[^a-zA-Z0-9]+/, '') || 'shared';
+    const base = (c.ownerFolderGrant ? 'Local-folder' : c.name).replace(/[^a-zA-Z0-9._@+-]+/g, '-').replace(/^[^a-zA-Z0-9]+/, '') || 'shared';
     let name = base;
     for (let n = 2; one('SELECT 1 FROM connections WHERE user_id = ? AND name = ?', userId, name); n++) name = `${base}-${n}`;
     run(`INSERT INTO connections (id, user_id, service_id, method_id, name, status, created_at, updated_at, peer_id, remote_connection_id, kind)
@@ -226,7 +227,9 @@ export function validatePeerCatalog(value: any): { instanceId: string; connectio
         ? { displayLabel: c.displayLabel } : {}), serviceId: c.serviceId, serviceName: c.serviceName.slice(0, 100), kind: c.kind, status: c.status,
       connectionPolicyLabels: Array.isArray(c.connectionPolicyLabels) ? c.connectionPolicyLabels.slice(0, 16).filter((p: any) => p && typeof p.key === 'string' && /^[a-zA-Z][a-zA-Z0-9._-]{0,99}$/.test(p.key) && typeof p.label === 'string' && p.label.length <= 200).map((p: any) => ({ key: p.key, label: p.label })) : undefined,
       credentialProvider: c.credentialProvider && c.route.length === 1 && typeof c.credentialProvider.format === 'string' && /^[a-zA-Z0-9/._-]{1,100}$/.test(c.credentialProvider.format) ? { format: c.credentialProvider.format } : undefined,
-      hasContracts: c.hasContracts === true && features.includes(CONTRACT_PEER_FEATURE),
+      ...(c.ownerFolderGrant === true ? { ownerFolderGrant: true as const } : {}),
+      hasContracts: c.hasContracts === true && features.includes(CONTRACT_PEER_FEATURE) &&
+        (c.ownerFolderGrant !== true || (features.includes(OWNER_FOLDER_GRANTS_FEATURE) && c.route.length === 1)),
       contractAuthRevision: typeof c.contractAuthRevision === 'string' && /^[a-zA-Z0-9_-]{1,100}$/.test(c.contractAuthRevision) ? c.contractAuthRevision : undefined,
       hasOpenapi: !!c.hasOpenapi, hasWebSocket: c.hasWebSocket === true, icon: typeof c.icon === 'string' && c.icon.length <= 100_000 ? c.icon : undefined, route: [...c.route] };
   });
@@ -273,7 +276,7 @@ function registerSession(socket: WebSocket, peerId: string, remote?: string, fea
     if (!session.remoteInstance || socket.readyState !== WebSocket.OPEN) return;
     const { sharedCatalogue } = await import('./peer-agent.ts');
     if (sessions.get(peerId) !== session) return;
-    const catalog = sharedCatalogue(peerId, session.remoteInstance); const serialized = JSON.stringify(catalog);
+    const catalog = sharedCatalogue(peerId, session.remoteInstance, session.features); const serialized = JSON.stringify(catalog);
     if (serialized === sentCatalog) return;
     sentCatalog = serialized; send({ type: 'catalog', version: String(now()), catalog });
   };

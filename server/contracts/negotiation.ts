@@ -65,6 +65,12 @@ export async function negotiatePeer(
   if (operation?.startsWith("filesystem.") && !filesystem)
     throw new HttpError(501, "contract_peer_upgrade_required");
 
+  if (peer.entry.ownerFolderGrant) {
+    if (!upgraded || !peer.features.includes(OWNER_FOLDER_GRANTS_FEATURE) || route.length !== 1)
+      throw new HttpError(501, "contract_peer_upgrade_required");
+    if (access.peerId || !access.principal?.startsWith("session:"))
+      throw new HttpError(403, "operation_not_available");
+  }
   const check = () => {
     access.check(row.id);
     peer.assertCurrent();
@@ -86,6 +92,8 @@ export async function negotiatePeer(
     return view;
   };
   const view = await description(upgraded ? operation : undefined, selector);
+  if (peer.entry.ownerFolderGrant && view.ownerFolderGrant !== true)
+    throw new HttpError(502, "invalid_contract_response");
   if (view.ownerFolderGrant === true) {
     if (!upgraded || !peer.features.includes(OWNER_FOLDER_GRANTS_FEATURE) || route.length !== 1)
       throw new HttpError(501, "contract_peer_upgrade_required");

@@ -494,6 +494,27 @@ class PluginManager {
     });
   }
 
+  folderGeneration(id: string) {
+    const instance = this.plugins.get(id)?.instance;
+    return instance ? this.nativeGenerations.get(instance) : undefined;
+  }
+
+  async recoverFolderPublication(id: string, previous: string, request: { publicationId: string; currentBinding: unknown }) {
+    const p = this.plugins.get(id);
+    const instance = p?.instance;
+    const generation = this.folderGeneration(id);
+    if (!instance?.reconcileFolderPublication || p?.status !== 'active' || !generation || generation === previous) return;
+    if (one('SELECT 1 FROM plugin_retirement_fences WHERE plugin_id = ? AND generation = ?', id, previous)) return;
+    let release: (() => void) | undefined;
+    try {
+      release = admitContract(id);
+      this.checkContractAuthority(id);
+      const result = await instance.reconcileFolderPublication(request);
+      if (p.instance === instance && p.status === 'active' && (result === 'completed' || result === 'fenced')) return result;
+    } catch { /* Missing or unverifiable evidence leaves the admission pending. */ }
+    finally { release?.(); }
+  }
+
   get(id: string): PluginRecord {
     const pkg = contractInventory().find(candidate => candidate.manifest.id === id);
     if (pkg) return this.packageRecord(pkg);

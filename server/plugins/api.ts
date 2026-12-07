@@ -93,6 +93,8 @@ export interface PluginContext {
 }
 
 export interface PluginInstance {
+  /** Reconcile a retired generation's publication using the original private binding. Never dispatch a write. */
+  reconcileFolderPublication?(request: { publicationId: string; currentBinding: unknown }): Promise<"completed" | "fenced" | "unresolved">;
   services?: ServiceDefinition[];
   /** Made available to dependent plugins via ctx.require(). */
   exports?: unknown;

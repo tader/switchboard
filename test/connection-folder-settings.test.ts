@@ -126,7 +126,8 @@ test('ordinary owning-peer folder settings authorize drafts and commit binding a
   const peer = createPeer('Folder recipient', owner.id).peer;
   setConnectionShares(owner.id, id, { peerIds: [peer.id] });
   const catalogue = sharedCatalogue(peer.id);
-  assert.equal(catalogue.connections[0].name, 'Project files');
+  assert.equal(catalogue.connections[0].name, 'Local folder');
+  assert.equal(catalogue.connections[0].ownerFolderGrant, true);
   assert.ok(!JSON.stringify(catalogue).includes('sensitive'));
   assert.equal((await call(mutation, 'GET')).data.state, 'committed');
   assert.equal((await call(mutation, 'GET', undefined, unrelated)).data.state, 'unknown');
@@ -258,8 +259,9 @@ test('ordinary owning-peer folder settings authorize drafts and commit binding a
   const importedId = database.one('SELECT id FROM connections WHERE user_id = ? AND peer_id = ?', other.id, upstream.id).id;
   setConnectionShares(other.id, importedId, { peerIds: [downstream.id] });
   const relayed = sharedCatalogue(downstream.id).connections[0];
-  assert.equal(relayed.displayLabel, 'Updated project files');
-  assert.equal(relayed.name, 'Updated project files');
+  assert.equal(relayed.displayLabel, undefined);
+  assert.equal(relayed.name, 'Local folder');
+  assert.equal(relayed.hasContracts, false);
   assert.ok(!JSON.stringify(relayed).includes('sensitive'));
 
   const overlap = (await call(route, 'POST', { connectionId: id })).data;

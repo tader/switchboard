@@ -15,14 +15,15 @@ import { getUser } from './users.ts';
 import { all } from './db.ts';
 import { executeMcp } from './provider-mcp.ts';
 import { sharedConnection } from './peer-settings.ts';
-import { peerConnection } from './peers.ts';
+import { peerConnection, type PeerConnection } from './peers.ts';
 import { instanceId, MAX_PEER_HOPS, PEER_OPERATIONS, peerRoute } from './peer-protocol.ts';
 import { HttpError } from './http.ts';
+import { hasFolderPeerGrant, managedFolder } from './folder-root-access.ts';
 
 const auditSources = new Set<AuditSource>(['proxy', 'call', 'saved-call', 'console', 'token', 'mcp', 'plugin']);
-export function sharedCatalogue(peerId: string, targetInstance?: string) {
+export function sharedCatalogue(peerId: string, targetInstance?: string, targetFeatures: readonly string[] = []) {
   const connections = all(`SELECT c.* FROM connections c JOIN connection_peer_shares sh ON sh.connection_id = c.id
-    JOIN users u ON u.id = c.user_id WHERE sh.peer_id = ? AND u.disabled = 0 AND u.peer_shadow = 0 ORDER BY c.id`, peerId).flatMap(row => {
+    JOIN users u ON u.id = c.user_id WHERE sh.peer_id = ? AND u.disabled = 0 AND u.peer_shadow = 0 ORDER BY c.id`, peerId).flatMap<PeerConnection>(row => {
     const c = toView(row);
     let route = [instanceId()];
     if (row.peer_id) {
@@ -30,6 +31,18 @@ export function sharedCatalogue(peerId: string, targetInstance?: string) {
       catch { return []; }
     }
     if (route.length > MAX_PEER_HOPS || new Set(route).size !== route.length || (targetInstance && route.includes(targetInstance))) return [];
+    const managed = row.peer_id
+      ? peerConnection(row.user_id, row.peer_id, row.remote_connection_id).ownerFolderGrant === true
+      : !!managedFolder(row.id);
+    if (managed) {
+      const approved = !row.peer_id && targetFeatures.includes(OWNER_FOLDER_GRANTS_FEATURE) &&
+        targetFeatures.includes(CONTRACT_BINDINGS_FEATURE) && hasFolderPeerGrant(row.id, peerId);
+      return [{ id: row.id, name: approved ? c.displayLabel ?? 'Local folder' : 'Local folder',
+        ...(approved && c.displayLabel ? { displayLabel: c.displayLabel } : {}),
+        serviceId: c.serviceId, serviceName: 'Local folders', kind: c.kind, route, ownerFolderGrant: true, hasOpenapi: false,
+        hasContracts: approved && config.sharedContracts && !!plugins.service(c.serviceId)?.contracts,
+        status: approved ? c.status : 'unavailable' }];
+    }
     return [{ id: row.id, name: c.displayLabel ?? c.name, ...(c.displayLabel ? { displayLabel: c.displayLabel } : {}), serviceId: c.serviceId, serviceName: c.serviceName, kind: c.kind,
       connectionPolicyLabels: c.connectionPolicyLabels,
       icon: row.peer_id ? peerConnection(row.user_id, row.peer_id, row.remote_connection_id).icon : plugins.service(c.serviceId)?.icon,
@@ -57,6 +70,10 @@ export async function handleSharedRequest(peerId: string, peerUserId: string, op
   if (!payload || typeof payload.connection !== 'string') throw new HttpError(400, 'A shared connection id is required');
   const contractOperation = operation === "contracts" ? contractPeerOperation(payload, features) : undefined;
   const row = sharedConnection(peerId, payload.connection);
+  const managed = row.peer_id
+    ? peerConnection(row.user_id, row.peer_id, row.remote_connection_id).ownerFolderGrant === true
+    : !!managedFolder(row.id);
+  if (managed && operation !== 'contracts') throw new HttpError(403, 'operation_not_available');
   const user = getUser(row.user_id)!;
   const caller = peerCaller(peerId, peerUserId, payload.caller);
   if (operation === 'credentials') {

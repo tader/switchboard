@@ -1,4 +1,4 @@
-import { approveFolderPeer, approveFolderToken, confirmFolderAccessChange } from '../folder-root-access.ts';
+import { approveFolderPeer, approveFolderToken, recoverFolderAccessChange } from '../folder-root-access.ts';
 import { getFolderAccessChange, listFolderAccessChanges } from '../folder-access-changes.ts';
 import {
   browseFolderDraft, cancelFolderDraft, folderMutationStatus, folderSettingsActor, openFolderDraft, renewFolderMutation, saveFolderSettings,
@@ -174,7 +174,7 @@ api.get('/connection-folder-access-changes', requireFullAccess, c => {
 api.post('/connection-folder-access-changes/:id/confirm', requireFullAccess, async c => {
   const request = await c.req.json<{ affectedRevision?: string }>();
   if (typeof request?.affectedRevision !== 'string') throw badRequest('Affected revision required');
-  return c.json(confirmFolderAccessChange(folderSettingsActor(c).userId, c.req.param('id'), request.affectedRevision));
+  return c.json(await recoverFolderAccessChange(folderSettingsActor(c).userId, c.req.param('id'), request.affectedRevision, () => { folderSettingsActor(c); }));
 });
 api.put('/connections/:ref/folder-peer-grants/:peerId', requireFullAccess, async c => {
   const request = await c.req.json<{ mode?: string | null }>();

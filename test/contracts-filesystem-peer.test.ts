@@ -325,7 +325,7 @@ test("filesystem conformance, authorization and receipts traverse two real peers
     assert.equal(recorded.includes('"arguments"'), false);
   }
 });
-test("a live relay label update leaves an unrelated pending filesystem operation intact", { timeout: 30000 }, async () => {
+test("a managed label stays private through live peers while an unrelated filesystem operation completes", { timeout: 30000 }, async () => {
   const origin = await launch("label-origin"), middle = await launch("label-middle"), gateway = await launch("label-gateway");
   const first = await pair(middle, origin), second = await pair(gateway, middle);
   const connect = (name: string) => origin.request("POST", "/api/connections", { service: "filesystem-test", method: "fixture", name });
@@ -348,7 +348,9 @@ test("a live relay label update leaves an unrelated pending filesystem operation
   let remote: any;
   await until(async () => {
     remote = (await gateway.request("GET", "/api/connections")).data.find((c: any) => c.name === "held-transfer");
-    return !!remote;
+    return !!remote && (await gateway.request("GET", "/api/connections")).data.some(
+      (c: any) => c.name === "Local folder" && c.peer?.connectionName === "Local folder",
+    );
   });
   const pending = gateway.request("POST", `/api/connections/${remote.id}/contracts/v1/call`, {
     operation: "filesystem.roots.list", arguments: {},
@@ -358,9 +360,11 @@ test("a live relay label update leaves an unrelated pending filesystem operation
     sql(origin, db => db.prepare("UPDATE folder_connection_settings SET display_label = ? WHERE connection_id = ?")
       .run("Updated project files", changing));
     assert.equal((await origin.request("PATCH", `/api/connections/${changing}`, { name: "updated-target" })).status, 200);
-    await until(async () => (await gateway.request("GET", "/api/connections")).data.some(
-      (c: any) => c.displayLabel === "Updated project files",
-    ), "new label through both peer hops");
+    for (const recipient of [middle, gateway]) {
+      const shown = (await recipient.request("GET", "/api/connections")).data;
+      assert.ok(shown.some((c: any) => c.name === "Local folder" && !c.displayLabel));
+      assert.ok(shown.every((c: any) => c.displayLabel !== "Updated project files" && c.displayLabel !== "Project files"));
+    }
   } finally { fs.writeFileSync(path.join(origin.dir, "catalogue-read-release"), ""); }
   const result = await pending;
   assert.equal(result.status, 200, JSON.stringify(result.data));

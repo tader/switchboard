@@ -10,15 +10,43 @@ test('native plugin reload requires definitive retirement of its previous genera
   process.env.SWITCHBOARD_BUILTIN_PLUGINS_DIR = path.join(dir, 'no-builtins');
   process.env.SWITCHBOARD_WATCH_PLUGINS = 'false';
   const database = await import('../server/db.ts');
-  const { initKey } = await import('../server/crypto.ts');
+  const { initKey, encrypt } = await import('../server/crypto.ts');
   const { plugins } = await import('../server/plugins/manager.ts');
   initKey();
   database.initDb();
+  const { recoverFolderAccessChange } = await import('../server/folder-root-access.ts');
+  const { createUser } = await import('../server/users.ts');
+  const ownerId = createUser('folder-owner', 'user').id;
+  const version = database.one('PRAGMA user_version').user_version;
+  database.db.exec(`DROP TABLE folder_publication_settlements;
+    ALTER TABLE folder_publication_admissions DROP COLUMN provider_generation;
+    PRAGMA user_version = ${version - 1}`);
+  database.run(`INSERT INTO folder_access_changes(id,user_id,connection_id,label,kind,created_at,affected_revision,direct_only)
+    VALUES('historical',?,'previous-folder','Folder','disconnect',0,'previous-revision',0),
+      ('unknown',?,'unknown-folder','Folder','disconnect',0,'previous-revision',0)`, ownerId, ownerId);
+  database.run(`INSERT INTO folder_publication_admissions(id,connection_id,revision,provider_id,root_id,principal)
+    VALUES('proof','previous-folder','previous-revision','fixture-native','root','session:owner')`);
+  database.db.close();
+  database.initDb();
+  assert.equal(database.one("SELECT direct_only FROM folder_access_changes WHERE id = 'historical'").direct_only, 1);
+  assert.equal(database.one("SELECT direct_only FROM folder_access_changes WHERE id = 'unknown'").direct_only, 0);
+  assert.deepEqual(await recoverFolderAccessChange(ownerId, 'historical', 'previous-revision', () => {}), { state: 'pending' });
+  database.run("DELETE FROM folder_publication_admissions WHERE id = 'proof'");
+  assert.deepEqual(await recoverFolderAccessChange(ownerId, 'historical', 'previous-revision', () => {}), { state: 'confirmed' });
   const id = 'fixture-native';
   const pluginDir = path.join(dir, 'plugins', id);
   await mkdir(pluginDir, { recursive: true });
   await writeFile(path.join(pluginDir, 'plugin.json'), JSON.stringify({ id, name: 'Native fixture', version: '1.0.0', retirementMustSucceed: true }));
+  let recoveries = 0;
+  const recovery = (request: unknown) => {
+    assert.deepEqual(request, { publicationId: 'original-admission', currentBinding: { identity: 'original-folder' } });
+    recoveries++;
+    return 'completed';
+  };
+  Object.assign(globalThis, { __nativeRecoveryFixture: recovery });
+  t.after(() => { Reflect.deleteProperty(globalThis, '__nativeRecoveryFixture'); });
   const source = (fail: boolean) => `export default () => ({
+    async reconcileFolderPublication(request) { return globalThis.__nativeRecoveryFixture(request); },
     dispose() { if (${fail}) throw new Error('Worker exited before acknowledging retirement'); },
     services: [{ id: 'fixture-native', name: 'Native fixture', authMethods: [{ id: 'fixture', name: 'Fixture', connect() { return { credentials: {} }; }, authorize() {} }] }]
   });`;
@@ -26,9 +54,26 @@ test('native plugin reload requires definitive retirement of its previous genera
   t.after(async () => { await plugins.stop(); database.db.close(); await rm(dir, { recursive: true, force: true }); });
   await plugins.start();
   assert.ok(plugins.service(id));
+  const publishingGeneration = plugins.folderGeneration(id)!;
+  database.run(`INSERT INTO folder_access_changes(id,user_id,connection_id,label,kind,created_at,affected_revision,direct_only)
+    VALUES('change',?,'removed-folder','Folder','disconnect',0,'revision',1)`, ownerId);
+  database.run(`INSERT INTO folder_publication_admissions(id,connection_id,revision,provider_id,provider_generation,binding_enc)
+    VALUES('original-admission','removed-folder','revision',?,?,?)`, id, publishingGeneration, encrypt({ identity: 'original-folder' }));
+  database.run("INSERT INTO folder_access_change_admissions VALUES('change','original-admission')");
+  const confirm = () => recoverFolderAccessChange(ownerId, 'change', 'revision', () => {});
+  assert.deepEqual(await confirm(), { state: 'pending' });
+  assert.equal(recoveries, 0);
   await writeFile(path.join(pluginDir, 'index.js'), source(true));
   await plugins.reload([id]);
   assert.ok(plugins.service(id), 'confirmed retirement allows the next generation');
+  assert.notEqual(plugins.folderGeneration(id), publishingGeneration);
+  assert.deepEqual(await confirm(), { state: 'confirmed' });
+  assert.equal(recoveries, 1);
+  assert.equal(database.one("SELECT state FROM folder_publication_settlements WHERE id = 'original-admission'").state, 'completed');
+  assert.equal(database.one("SELECT 1 FROM folder_publication_admissions WHERE id = 'original-admission'"), undefined);
+  assert.deepEqual(await confirm(), { state: 'confirmed' });
+  assert.equal(recoveries, 1);
+  const unconfirmedGeneration = plugins.folderGeneration(id)!;
   await writeFile(path.join(pluginDir, 'index.js'), source(false));
   await plugins.reload([id]);
   assert.equal(plugins.service(id), undefined);
@@ -37,6 +82,11 @@ test('native plugin reload requires definitive retirement of its previous genera
   database.initDb();
   await plugins.reload([id]);
   assert.equal(plugins.service(id), undefined, 'an unresolved generation remains fenced across database reopen');
+  assert.equal(await plugins.recoverFolderPublication(id, unconfirmedGeneration, {
+    publicationId: 'original-admission', currentBinding: { identity: 'original-folder' },
+  }), undefined);
+  assert.equal(recoveries, 1);
+  assert.ok(database.one('SELECT 1 FROM plugin_retirement_fences WHERE plugin_id = ? AND generation = ?', id, unconfirmedGeneration));
 
   const lateId = 'fixture-native-late';
   const lateDir = path.join(dir, 'plugins', lateId);

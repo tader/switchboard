@@ -1,5 +1,7 @@
 import { legacyOperation } from "./registry.ts";
 import { CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE } from "../peer-protocol.ts";
+import { managedFolder } from "../folder-root-access.ts";
+import { peerConnection } from "../peers.ts";
 import { getConnectionRow } from "../connections.ts";
 import { refreshPeerContract } from "./relay.ts";
 import { config } from "../config.ts";
@@ -44,6 +46,12 @@ export async function handleContractPeer(
   const store = new ContractStore(db);
   access.check(connection);
   try {
+    const row = getConnectionRow(access.user.id, connection);
+    const managed = row.peer_id
+      ? peerConnection(row.user_id, row.peer_id, row.remote_connection_id).ownerFolderGrant === true
+      : !!managedFolder(connection);
+    if (managed && !["describe", "authorize", "call"].includes(payload.action))
+      throw new HttpError(403, "operation_not_available");
     const upgraded = features.includes(CONTRACT_BINDINGS_FEATURE);
     if (!upgraded && (payload.binding !== undefined || payload.bindingRoute !== undefined ||
         payload.contract !== undefined || payload.input?.contract !== undefined))

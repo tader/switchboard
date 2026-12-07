@@ -1,3 +1,4 @@
+import { on, once } from 'node:events';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -90,12 +91,12 @@ test('direct owner grants fence revocation against native publication and old re
   assert.deepEqual(ownerRoots.data.items.map((r: any) => r.name), ['Project files']);
   assert.throws(() => proveFolderAccess({ user: owner, peerId: 'relay', principal: 'peer', check() {} }, id, rootId, false),
     /contract_peer_upgrade_required/);
-  const { createPeer } = await import('../server/peers.ts');
+  const { createPeer, attachPeerWebSockets } = await import('../server/peers.ts');
   const { setConnectionShares } = await import('../server/peer-settings.ts');
-  const { handleSharedRequest } = await import('../server/peer-agent.ts');
+  const { handleSharedRequest, sharedCatalogue } = await import('../server/peer-agent.ts');
   const { CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE, OWNER_FOLDER_GRANTS_FEATURE, instanceId, peerRoute } =
     await import('../server/peer-protocol.ts');
-  const peer = createPeer('Folder recipient', owner.id).peer;
+  const { peer, token: peerToken } = createPeer('Folder recipient', owner.id);
   const peerIds = [peer.id];
   setConnectionShares(owner.id, id, { peerIds });
   const peerFeatures = [CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE, OWNER_FOLDER_GRANTS_FEATURE];
@@ -105,7 +106,12 @@ test('direct owner grants fence revocation against native publication and old re
   const discovery = { action: 'describe', operation: 'filesystem.roots.list' };
   const approvePeer = (mode: string | null) => call(`/connections/${id}/folder-peer-grants/${peer.id}`, 'PUT', { mode });
   await assert.rejects(fromPeer(discovery), /operation_not_available/);
+  await assert.rejects(fromPeer({ action: 'open', clientKey: 'fixture' }), /operation_not_available/);
+  assert.equal(database.one('SELECT count(*) n FROM contract_subscription_access').n, 0);
+  assert.equal(sharedCatalogue(peer.id, undefined, peerFeatures).connections[0].name, 'Local folder');
   assert.equal((await approvePeer('read-only')).status, 200);
+  assert.equal(sharedCatalogue(peer.id, undefined, peerFeatures).connections[0].name, 'Project files');
+  assert.equal(sharedCatalogue(peer.id).connections[0].hasContracts, false);
   await assert.rejects(fromPeer(discovery, peerFeatures.slice(0, 2)), /contract_peer_upgrade_required/);
   await assert.rejects(fromPeer(discovery, peerFeatures, ['downstream', 'recipient']), /contract_peer_upgrade_required/);
   await assert.rejects(fromPeer({ ...discovery, operation: 'filesystem.files.create' }), /read_only/);
@@ -117,11 +123,65 @@ test('direct owner grants fence revocation against native publication and old re
     input: { operation: 'filesystem.roots.list', arguments: {}, contract: discovered.contract } };
   const remoteResult = await fromPeer(remoteList);
   assert.deepEqual(remoteResult.result.items.map((row: any) => [row.name, row.mode]), [['Project files', 'read-only']]);
+  const { createServer } = await import('node:http');
+  const { default: WebSocket } = await import('ws');
+  const server = createServer();
+  const detach = attachPeerWebSockets(server);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const socket = new WebSocket(`ws://127.0.0.1:${address.port}/api/peers/connect`, {
+    headers: { authorization: `Bearer ${peerToken}`, 'x-switchboard-peer-protocol': '3' },
+  });
+  const messages = on(socket, 'message', { signal: AbortSignal.timeout(5000) });
+  // Keep the iterator open when one matching envelope has been received.
+  const next = async (test: (msg: any) => boolean) => {
+    for (;;) {
+      const envelope = await messages.next();
+      if (envelope.done) throw Error('Peer socket closed');
+      const msg = JSON.parse(String(envelope.value[0]));
+      if (test(msg)) return msg;
+    }
+  };
+  try {
+    await next(msg => msg.type === 'welcome');
+    socket.send(JSON.stringify({ protocol: 3, type: 'catalog', catalog: {
+      instanceId: 'recipient', features: [...peerFeatures, 'contracts.v1'], connections: [],
+    } }));
+    const advertised = await next(msg => msg.type === 'catalog' && msg.catalog.connections.some((entry: any) => entry.hasContracts));
+    assert.equal(advertised.catalog.connections[0].ownerFolderGrant, true);
+    for (const [requestId, route] of [['one-edge', ['recipient']], ['third-peer', ['third', 'recipient']]] as const) {
+      socket.send(JSON.stringify({ protocol: 3, type: 'request', operation: 'contracts', requestId,
+        userId: 'recipient-user', route, deadline: Date.now() + 5000, payload: { connection: id, ...remoteList } }));
+      const reply = await next(msg => msg.requestId === requestId);
+      assert.equal(reply.type, route.length === 1 ? 'result' : 'error');
+      if (route.length === 1) assert.equal(reply.result.result.items[0].name, 'Project files');
+      else assert.equal(reply.code, 'contract_peer_upgrade_required');
+    }
+    assert.equal((await approvePeer(null)).status, 200);
+    const withdrawn = await next(msg => msg.type === 'catalog' && msg.catalog.connections.some((entry: any) => entry.hasContracts === false));
+    assert.equal(withdrawn.catalog.connections[0].name, 'Local folder');
+    assert.equal(withdrawn.catalog.connections[0].displayLabel, undefined);
+    assert.equal((await approvePeer('read-only')).status, 200);
+  } finally {
+    await messages.return?.();
+    socket.terminate();
+    detach();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+
   setConnectionShares(owner.id, id, { peerIds: [] });
   setConnectionShares(owner.id, id, { peerIds });
   await assert.rejects(fromPeer(remoteList), /operation_not_available/);
   assert.equal((await approvePeer('read-only')).status, 200);
   await assert.rejects(fromPeer(remoteList), /contract_mismatch/);
+  const loaded = plugins.services.get('fixture')!;
+  plugins.services.delete('fixture');
+  assert.equal((await approvePeer(null)).status, 200);
+  plugins.services.set('fixture', loaded);
+  assert.equal(sharedCatalogue(peer.id, undefined, peerFeatures).connections[0].name, 'Local folder');
+  await assert.rejects(fromPeer(discovery), /operation_not_available/);
 
   assert.equal((await grant('read-only')).status, 200);
   assert.equal((await listRoots(bearer)).data.items[0].mode, 'read-only');

@@ -460,6 +460,23 @@ const migrations: string[] = [
      read_incarnation TEXT NOT NULL,
      PRIMARY KEY (connection_id, peer_id)
    );`,
+  `ALTER TABLE folder_publication_admissions ADD COLUMN provider_generation TEXT;
+   CREATE TABLE folder_publication_settlements (
+     id TEXT PRIMARY KEY,
+     state TEXT NOT NULL CHECK(state IN ('completed','fenced')),
+     settled_at INTEGER NOT NULL
+   );
+   UPDATE folder_access_changes AS c SET direct_only = 1
+   WHERE c.kind = 'disconnect' AND c.confirmed_at IS NULL AND c.direct_only = 0
+     AND NOT EXISTS (SELECT 1 FROM connections WHERE id = c.connection_id)
+     AND EXISTS (SELECT 1 FROM folder_publication_admissions a WHERE a.connection_id = c.connection_id
+       AND a.provider_id IS NOT NULL AND a.root_id IS NOT NULL
+       AND (a.principal LIKE 'token:%' OR a.principal LIKE 'session:%'))
+     AND NOT EXISTS (SELECT 1 FROM folder_publication_admissions a WHERE a.connection_id = c.connection_id
+       AND (a.principal IS NULL OR (a.principal NOT LIKE 'token:%' AND a.principal NOT LIKE 'session:%')));
+   INSERT OR IGNORE INTO folder_access_change_admissions(change_id,admission_id)
+     SELECT c.id, a.id FROM folder_access_changes c JOIN folder_publication_admissions a ON a.connection_id = c.connection_id
+     WHERE c.kind = 'disconnect' AND c.confirmed_at IS NULL AND c.direct_only = 1;`,
 ];
 
 export function initDb() {

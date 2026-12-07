@@ -1,7 +1,8 @@
 import { randomBytes } from 'node:crypto';
-import { randomToken } from './crypto.ts';
-import { db, now, one, run } from './db.ts';
+import { decrypt, randomToken } from './crypto.ts';
+import { all, db, now, one, run } from './db.ts';
 import { assertFolderConnected, recordFolderAccessChange } from './folder-access-changes.ts';
+import { peersChanged } from './peer-settings.ts';
 import { HttpError, badRequest, notFound } from './http.ts';
 import { plugins } from './plugins/manager.ts';
 import type { WebSocketAccess } from './websocket-access.ts';
@@ -65,11 +66,13 @@ export function approveFolderToken(userId: string, connectionId: string, tokenId
 
 /** Approve the authenticated, directly connected peer for this root. */
 export function approveFolderPeer(userId: string, connectionId: string, peerId: string, mode: unknown) {
-  const folder = activeFolder(connectionId, userId);
   if (mode !== 'read-only' && mode !== null) throw badRequest('Invalid folder peer grant');
   if (mode === null) {
+    if (!one(`SELECT 1 FROM connections c JOIN folder_connection_settings f ON f.connection_id = c.id
+      WHERE c.id = ? AND c.user_id = ? AND c.peer_id IS NULL`, connectionId, userId)) throw notFound('Connection not found');
     run('DELETE FROM folder_root_peer_grants WHERE connection_id = ? AND peer_id = ?', connectionId, peerId);
   } else {
+    const folder = activeFolder(connectionId, userId);
     if (!one(`SELECT 1 FROM connection_peer_shares s JOIN peers p ON p.id = s.peer_id
       WHERE s.connection_id = ? AND s.peer_id = ? AND p.disabled = 0 AND p.removed = 0`, connectionId, peerId))
       throw notFound('Peer share not found');
@@ -77,7 +80,13 @@ export function approveFolderPeer(userId: string, connectionId: string, peerId: 
       VALUES(?,?,?,?) ON CONFLICT(connection_id,peer_id) DO NOTHING`,
       connectionId, peerId, folder.rootId, randomToken());
   }
+  peersChanged();
   return { mode };
+}
+
+export function hasFolderPeerGrant(connectionId: string, peerId: string) {
+  return !!one(`SELECT 1 FROM folder_root_peer_grants g JOIN folder_connection_settings f
+    ON f.connection_id = g.connection_id AND f.root_id = g.root_id WHERE g.connection_id = ? AND g.peer_id = ?`, connectionId, peerId);
 }
 
 export function proveFolderAccess(access: WebSocketAccess, connectionId: string, root: unknown, write: boolean, listing = false) {
@@ -116,14 +125,52 @@ export function proveFolderAccess(access: WebSocketAccess, connectionId: string,
 export function beginFolderPublication(connectionId: string, proof: ReturnType<typeof proveFolderAccess>, principal: string, operation: string, receiptKey?: string) {
   assertFolderConnected(connectionId);
   const id = randomBytes(32).toString('hex');
+  const folder = managedFolder(connectionId);
+  const generation = folder?.provider_id ? plugins.folderGeneration(folder.provider_id) : undefined;
   const inserted = run(`INSERT INTO folder_publication_admissions
-      (id,connection_id,revision,principal,operation,receipt_key,root_id,incarnation,provider_id,binding_enc)
-    SELECT ?, c.id, f.revision, ?, ?, ?, f.root_id, ?, f.provider_id, c.credentials_enc
+      (id,connection_id,revision,principal,operation,receipt_key,root_id,incarnation,provider_id,binding_enc,provider_generation)
+    SELECT ?, c.id, f.revision, ?, ?, ?, f.root_id, ?, f.provider_id, c.credentials_enc, ?
     FROM connections c JOIN folder_connection_settings f ON f.connection_id = c.id
     WHERE c.id = ? AND f.root_id = ? AND f.revision = ?`,
-    id, principal, operation, receiptKey ?? null, proof.incarnation, connectionId, proof.rootId, proof.revision);
+    id, principal, operation, receiptKey ?? null, proof.incarnation, generation ?? null, connectionId, proof.rootId, proof.revision);
   if (!inserted.changes) throw new HttpError(409, 'folder_settings_conflict');
   return { id, finish: () => run('DELETE FROM folder_publication_admissions WHERE id = ?', id) };
+}
+
+export async function recoverFolderAccessChange(userId: string, changeId: string, affectedRevision: string, assertLive: () => void) {
+  const change = one<{ affected_revision: string | null; direct_only: number }>(
+    'SELECT affected_revision,direct_only FROM folder_access_changes WHERE id = ? AND user_id = ?', changeId, userId);
+  if (!change) throw notFound('Access change not found');
+  if (change.affected_revision !== affectedRevision) throw new HttpError(409, 'folder_settings_conflict');
+  if (!change.direct_only) throw new HttpError(409, 'folder_confirmation_unavailable');
+  const pending = all<{ id: string; provider_id: string; provider_generation: string; binding_enc: string }>(
+    `SELECT a.id, a.provider_id, a.provider_generation, a.binding_enc FROM folder_publication_admissions a
+     JOIN folder_access_change_admissions link ON link.admission_id = a.id
+     WHERE link.change_id = ? AND a.provider_generation IS NOT NULL AND a.binding_enc IS NOT NULL
+     ORDER BY a.id LIMIT 32`, changeId);
+  for (const admission of pending) {
+    assertLive();
+    let currentBinding: unknown;
+    try { currentBinding = decrypt(admission.binding_enc); }
+    catch { continue; }
+    const evidence = await plugins.recoverFolderPublication(admission.provider_id, admission.provider_generation, {
+      publicationId: admission.id, currentBinding,
+    });
+    assertLive();
+    if (!evidence) continue;
+    // Native proof settles the drain. Keep the existing used key and receipt.
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const removed = run('DELETE FROM folder_publication_admissions WHERE id = ? AND provider_generation = ?', admission.id, admission.provider_generation);
+      if (removed.changes) run('INSERT INTO folder_publication_settlements(id,state,settled_at) VALUES(?,?,?)', admission.id, evidence, now());
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  assertLive();
+  return confirmFolderAccessChange(userId, changeId, affectedRevision);
 }
 
 export function confirmFolderAccessChange(userId: string, id: string, affectedRevision: string) {
