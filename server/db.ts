@@ -392,6 +392,24 @@ const migrations: string[] = [
      response TEXT NOT NULL,
      PRIMARY KEY (user_id, mutation_id)
    );`,
+  `ALTER TABLE folder_connection_settings ADD COLUMN display_label TEXT;
+   CREATE TABLE folder_mutation_fences (
+     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     mutation_id TEXT NOT NULL,
+     PRIMARY KEY (user_id, mutation_id)
+   );
+   CREATE TABLE folder_access_changes (
+     id TEXT PRIMARY KEY,
+     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     connection_id TEXT NOT NULL,
+     label TEXT NOT NULL,
+     kind TEXT NOT NULL CHECK (kind IN ('reduce', 'replace', 'disconnect')),
+     created_at INTEGER NOT NULL,
+     confirmed_at INTEGER
+   );
+   CREATE INDEX folder_access_changes_by_user ON folder_access_changes(user_id, created_at);
+   CREATE UNIQUE INDEX folder_pending_disconnect ON folder_access_changes(connection_id)
+     WHERE kind = 'disconnect' AND confirmed_at IS NULL;`,
 ];
 
 export function initDb() {

@@ -271,7 +271,7 @@ export interface FolderSettings {
     nextCursor?: string;
   }>;
   /** Reopen and verify the selection. Return serializable private state and hold the pin until release. */
-  prepare(input: { selection: string; signal: AbortSignal }): Promise<{ binding: unknown; assertCurrent(): void; release(): void }>;
+  prepare(input: ({ selection: string } | { currentBinding: unknown }) & { allowWrite: boolean; signal: AbortSignal }): Promise<{ binding: unknown; assertCurrent(): void; release(): void }>;
 }
 
 export interface AuthMethod {

@@ -4,6 +4,7 @@ import { onAccessChange } from './access-events.ts';
 import { findMethod, toView } from './connections.ts';
 import { decrypt, encrypt, randomId, randomToken, sha256 } from './crypto.ts';
 import { db, now, one, run } from './db.ts';
+import { assertFolderConnected, getFolderAccessChange, recordFolderAccessChange } from './folder-access-changes.ts';
 import { HttpError, badRequest, notFound } from './http.ts';
 import { plugins } from './plugins/manager.ts';
 import type { FolderSettings } from './plugins/api.ts';
@@ -61,19 +62,29 @@ function providerFor(serviceId: string, methodId: string) {
 }
 
 function saved(actor: Actor, id: string) {
-  const row = one(`SELECT c.*, f.revision, f.allow_write FROM connections c
+  const row = one(`SELECT c.*, f.revision, f.allow_write, f.display_label FROM connections c
     JOIN folder_connection_settings f ON f.connection_id = c.id
     WHERE c.id = ? AND c.user_id = ? AND c.peer_id IS NULL`, id, actor.userId);
   if (!row) throw notFound('Connection not found');
   return row;
 }
 
-function discard(key: string) {
+function fenceMutation(draft: Draft) {
+  run(`INSERT INTO folder_mutation_fences(user_id,mutation_id)
+    SELECT id, ? FROM users WHERE id = ? ON CONFLICT DO NOTHING`, draft.mutationId, draft.actor.userId);
+}
+
+function discard(key: string, fence = true) {
   const draft = drafts.get(key);
   if (!draft) return;
   drafts.delete(key);
   draft.lifetime.abort();
   draft.handles.clear();
+  if (fence) fenceMutation(draft);
+}
+
+export function retireConnectionFolderDrafts(connectionId: string) {
+  for (const [key, draft] of drafts) if (draft.connectionId === connectionId) discard(key);
 }
 
 function sweepDrafts() {
@@ -119,9 +130,14 @@ function draftFor(actor: Actor, key: string) {
     discard(key);
     throw new HttpError(409, 'folder_draft_expired');
   }
-  if (draft.connectionId && saved(actor, draft.connectionId).revision !== draft.revision) {
-    discard(key);
-    throw new HttpError(409, 'folder_settings_conflict');
+  if (draft.connectionId) {
+    try {
+      assertFolderConnected(draft.connectionId);
+      if (saved(actor, draft.connectionId).revision !== draft.revision) throw new HttpError(409, 'folder_settings_conflict');
+    } catch (error) {
+      discard(key);
+      throw error;
+    }
   }
   return draft;
 }
@@ -149,6 +165,7 @@ export async function openFolderDraft(actor: Actor, value: unknown) {
   sweepDrafts();
   const input = object(value);
   const connectionId = input.connectionId === undefined ? undefined : required(input.connectionId);
+  if (connectionId) assertFolderConnected(connectionId);
   const row = connectionId ? saved(actor, connectionId) : undefined;
   const serviceId = row?.service_id ?? required(input.serviceId);
   const methodId = row?.method_id ?? required(input.methodId);
@@ -175,10 +192,10 @@ export async function openFolderDraft(actor: Actor, value: unknown) {
     draftFor(actor, key);
     return {
       draftId: key, location: handle(key, draft, { kind: 'location', value: location.location }),
-      mutationId: draft.mutationId, saved: row ? { path: location.path, allowWrite: !!row.allow_write, revision: row.revision } : undefined,
+      mutationId: draft.mutationId, saved: row ? { path: location.path, allowWrite: !!row.allow_write, revision: row.revision, displayLabel: row.display_label ?? row.name } : undefined,
     };
   } catch (error) {
-    discard(key);
+    discard(key, false);
     throw error;
   }
 }
@@ -219,6 +236,7 @@ export function cancelFolderDraft(actor: Actor, key: string) {
 export function renewFolderMutation(actor: Actor, key: string) {
   const draft = draftFor(actor, key);
   if (draft.busy) throw new HttpError(409, 'folder_draft_busy');
+  fenceMutation(draft);
   draft.mutationId = randomToken();
   draft.armedDigest = undefined;
   return { mutationId: draft.mutationId };
@@ -231,14 +249,19 @@ function receiptFor(actor: Actor, mutationId: string) {
 
 export function folderMutationStatus(actor: Actor, mutationId: string) {
   assertActor(actor);
-  const receipt = receiptFor(actor, mutationId);
-  if (receipt) return { state: 'committed', connectionId: receipt.connection_id, revision: receipt.revision };
-  const draft = [...drafts.values()].find(draft => draft.actor.issuer === actor.issuer && draft.mutationId === mutationId);
-  return { state: draft && draft.expires > now() && !draft.busy ? 'uncommitted' : 'unknown' };
+  const receipt = one('SELECT connection_id, revision, response FROM folder_settings_receipts WHERE user_id = ? AND mutation_id = ?',
+    actor.userId, mutationId);
+  if (receipt) {
+    const accessChangeId = JSON.parse(receipt.response).accessChange?.id;
+    const accessChange = accessChangeId ? getFolderAccessChange(actor.userId, accessChangeId) : undefined;
+    return { state: 'committed', connectionId: receipt.connection_id, revision: receipt.revision, accessChange };
+  }
+  const fenced = one('SELECT 1 FROM folder_mutation_fences WHERE user_id = ? AND mutation_id = ?', actor.userId, mutationId);
+  return { state: fenced ? 'uncommitted' : 'unknown' };
 }
 
-function resultFor(actor: Actor, connectionId: string, revision: string) {
-  return { status: 'connected', connection: toView(saved(actor, connectionId)), revision };
+function resultFor(actor: Actor, connectionId: string, revision: string, accessChange?: ReturnType<typeof recordFolderAccessChange>) {
+  return { status: 'connected', connection: toView(saved(actor, connectionId)), revision, accessChange };
 }
 
 export async function saveFolderSettings(actor: Actor, target: Omit<Target, 'revision' | 'serviceId' | 'methodId'> &
@@ -251,11 +274,13 @@ export async function saveFolderSettings(actor: Actor, target: Omit<Target, 'rev
   const keep = request.keepCurrent === true;
   const write = request.allowWrite;
   if (typeof write !== 'boolean' || keep === (selectionKey !== undefined)) throw badRequest('Choose one folder and write mode');
-  if (requestedName !== undefined && (typeof requestedName !== 'string' || !/^[a-zA-Z0-9._@+-]{1,120}$/.test(requestedName))) {
-    throw badRequest('Invalid connection name');
+  if (requestedName !== undefined && (typeof requestedName !== 'string' || !requestedName.trim() ||
+      requestedName.length > 120 || /[\p{Cc}]/u.test(requestedName))) {
+    throw badRequest('Invalid folder display name');
   }
+  const displayLabel = typeof requestedName === 'string' ? requestedName.trim() : undefined;
   const digest = sha256(JSON.stringify([target.connectionId, target.serviceId, target.methodId, key, selectionKey, keep, write,
-    request.expectedRevision, requestedName]));
+    request.expectedRevision, displayLabel]));
   const existing = receiptFor(actor, mutationId);
   if (existing) {
     if (existing.request_digest !== digest) throw new HttpError(409, 'folder_mutation_conflict');
@@ -277,11 +302,17 @@ export async function saveFolderSettings(actor: Actor, target: Omit<Target, 'rev
   draft.armedDigest = digest;
   let prepared: Awaited<ReturnType<FolderSettings['prepare']>> | undefined;
   try {
-    if (selection) prepared = await native(actor, key, () => draft.provider.prepare({ selection: selection.value, signal: draft.lifetime.signal }));
+    const current = draft.connectionId ? saved(actor, draft.connectionId) : undefined;
+    const prepareInput = selection ? { selection: selection.value } : current && write && !current.allow_write
+      ? { currentBinding: decrypt(current.credentials_enc) } : undefined;
+    if (prepareInput) prepared = await native(actor, key, () => draft.provider.prepare({
+      ...prepareInput, allowWrite: write, signal: draft.lifetime.signal,
+    }));
     db.exec('BEGIN IMMEDIATE');
     let connectionId: string;
     let result: ReturnType<typeof resultFor>;
     const revision = randomToken();
+    let accessChange: ReturnType<typeof recordFolderAccessChange> | undefined;
     try {
       draftFor(actor, key);
       try { prepared?.assertCurrent(); }
@@ -290,24 +321,25 @@ export async function saveFolderSettings(actor: Actor, target: Omit<Target, 'rev
         const row = saved(actor, draft.connectionId);
         if (row.service_id !== draft.serviceId || row.method_id !== draft.methodId) throw new HttpError(409, 'folder_settings_conflict');
         connectionId = row.id;
-        const name = requestedName ?? row.name;
-        if (one('SELECT 1 FROM connections WHERE user_id = ? AND name = ? AND id != ?', actor.userId, name, connectionId)) {
-          throw new HttpError(409, 'Connection name already exists');
+        const label = displayLabel ?? row.display_label ?? row.name;
+        run('UPDATE connections SET credentials_enc = ?, updated_at = ? WHERE id = ?',
+          selection && prepared ? encrypt(prepared.binding) : row.credentials_enc, now(), connectionId);
+        run('UPDATE folder_connection_settings SET revision = ?, allow_write = ?, display_label = ? WHERE connection_id = ?',
+          revision, +write, label, connectionId);
+        if (selection || (row.allow_write && !write)) {
+          accessChange = recordFolderAccessChange(actor.userId, connectionId, label, selection ? 'replace' : 'reduce');
         }
-        run('UPDATE connections SET name = ?, credentials_enc = ?, updated_at = ? WHERE id = ?',
-          name, prepared ? encrypt(prepared.binding) : row.credentials_enc, now(), connectionId);
-        run('UPDATE folder_connection_settings SET revision = ?, allow_write = ? WHERE connection_id = ?', revision, +write, connectionId);
       } else {
         connectionId = randomId('c');
-        const name = requestedName ?? `Local-folder-${connectionId.slice(-8)}`;
-        if (one('SELECT 1 FROM connections WHERE user_id = ? AND name = ?', actor.userId, name)) throw new HttpError(409, 'Connection name already exists');
+        const name = `Local-folder-${connectionId.slice(-8)}`;
         const stamp = now();
         run(`INSERT INTO connections(id,user_id,service_id,method_id,name,config_enc,credentials_enc,created_at,updated_at,kind)
           VALUES(?,?,?,?,?,?,?,?,?,?)`, connectionId, actor.userId, draft.serviceId, draft.methodId, name,
           encrypt({}), encrypt(prepared!.binding), stamp, stamp, plugins.service(draft.serviceId)?.kind ?? 'http');
-        run('INSERT INTO folder_connection_settings(connection_id,revision,allow_write) VALUES(?,?,?)', connectionId, revision, +write);
+        run('INSERT INTO folder_connection_settings(connection_id,revision,allow_write,display_label) VALUES(?,?,?,?)',
+          connectionId, revision, +write, displayLabel ?? name);
       }
-      result = resultFor(actor, connectionId, revision);
+      result = resultFor(actor, connectionId, revision, accessChange);
       run(`INSERT INTO folder_settings_receipts(user_id,mutation_id,issuer,request_digest,connection_id,revision,response)
         VALUES(?,?,?,?,?,?,?)`, actor.userId, mutationId, actor.issuer, digest, connectionId, revision, JSON.stringify(result));
       db.exec('COMMIT');
@@ -315,7 +347,7 @@ export async function saveFolderSettings(actor: Actor, target: Omit<Target, 'rev
       db.exec('ROLLBACK');
       throw error;
     }
-    discard(key);
+    discard(key, false);
     return result;
   } finally {
     try { prepared?.release(); } catch { /* The database outcome is already determined. */ }
