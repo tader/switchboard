@@ -1,5 +1,6 @@
+import { isDeepStrictEqual } from 'node:util';
 import { config } from './config.ts';
-import { HTTP_TRANSPORT_FEATURE, CONTRACT_PEER_FEATURE, CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE, contractPeerOperation, peerFeatures } from './peer-protocol.ts';
+import { HTTP_TRANSPORT_FEATURE, CONTRACT_PEER_FEATURE, CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE, OWNER_FOLDER_GRANTS_FEATURE, contractPeerOperation, peerFeatures } from './peer-protocol.ts';
 import { peerDisconnected } from './peer-events.ts';
 import { configuredPeerLinks, onPeersChanged, peersChanged, peerStatuses, peerToken, sharedConnection, validPeerName, validPeerUrl, type PeerStatus } from './peer-settings.ts';
 import type { Server } from 'node:http';
@@ -7,7 +8,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { encrypt, randomId, randomToken, sha256 } from './crypto.ts';
 import { all, db, now, one, run } from './db.ts';
 import { HttpError, badRequest, notFound } from './http.ts';
-import { connectionChanged, credentialsChanged, onConnectionChange } from './connection-events.ts';
+import { connectionCatalogueChanged, connectionChanged, credentialsChanged, onConnectionCatalogueChange, onConnectionChange } from './connection-events.ts';
 import { acceptRoute, peerRoute, instanceId, forwardingRoute, PEER_PROTOCOL, PEER_MAX_MESSAGE, PEER_OPERATIONS, MAX_PEER_HOPS } from './peer-protocol.ts';
 
 const PROTOCOL = PEER_PROTOCOL;
@@ -16,8 +17,10 @@ const MAX_MESSAGE = PEER_MAX_MESSAGE;
 
 export interface PeerConnection {
   connectionPolicyLabels?: { key: string; label: string }[];
-  id: string; name: string; serviceId: string; serviceName: string; kind: 'http' | 'mcp';
+  id: string; name: string; displayLabel?: string; serviceId: string; serviceName: string; kind: 'http' | 'mcp';
   hasContracts?: boolean;
+  ownerFolderGrant?: true;
+  ownerFolderRevision?: string;
   contractAuthRevision?: string;
   credentialProvider?: { format: string };
   icon?: string; hasOpenapi: boolean; hasWebSocket?: boolean; status: 'ok' | 'error' | 'unavailable'; route: string[];
@@ -53,7 +56,10 @@ function view(r: any) {
     connectedAt: session?.connectedAt ?? null,
     lastSeenAt: r.last_seen_at ?? null,
     catalogVersion: r.catalog_version ?? null,
-    connections: catalog(r).connections,
+    connections: catalog(r).connections.map(entry => entry.ownerFolderGrant
+      ? { ...entry, name: 'Local folder', displayLabel: undefined, hasContracts: false, ownerFolderRevision: undefined,
+          status: 'unavailable' as const }
+      : entry),
     userIds: all<{ user_id: string }>('SELECT user_id FROM peer_users WHERE peer_id = ? ORDER BY user_id', r.id).map((x) => x.user_id),
     createdAt: r.created_at,
     updatedAt: r.updated_at,
@@ -77,7 +83,7 @@ export function syncPeerConnections(userId: string) {
       run('UPDATE connections SET kind = ?, status = ?, config_enc = NULL, credentials_enc = NULL, account_id = NULL, account_label = NULL, account_avatar = NULL WHERE id = ?', c.kind, c.status, existing.id);
       continue;
     }
-    const base = c.name.replace(/[^a-zA-Z0-9._@+-]+/g, '-').replace(/^[^a-zA-Z0-9]+/, '') || 'shared';
+    const base = (c.ownerFolderGrant ? 'Local-folder' : c.name).replace(/[^a-zA-Z0-9._@+-]+/g, '-').replace(/^[^a-zA-Z0-9]+/, '') || 'shared';
     let name = base;
     for (let n = 2; one('SELECT 1 FROM connections WHERE user_id = ? AND name = ?', userId, name); n++) name = `${base}-${n}`;
     run(`INSERT INTO connections (id, user_id, service_id, method_id, name, status, created_at, updated_at, peer_id, remote_connection_id, kind)
@@ -101,7 +107,7 @@ export function pinContractPeer(userId: string, peerId: string, connectionId: st
     throw new HttpError(503, 'peer_offline');
   const entry = session.contractCatalog?.get(connectionId);
   const features = session.features;
-  const evidence = JSON.stringify(entry);
+  const evidence = catalogueBinding(entry);
   if (!entry?.hasContracts || !features.includes(CONTRACT_PEER_FEATURE))
     throw new HttpError(501, 'contract_peer_upgrade_required');
   return {
@@ -111,7 +117,7 @@ export function pinContractPeer(userId: string, peerId: string, connectionId: st
       peerConnection(userId, peerId, connectionId);
       if (sessions.get(peerId) !== session || session.socket.readyState !== WebSocket.OPEN ||
           JSON.stringify(session.features) !== JSON.stringify(features) ||
-          JSON.stringify(session.contractCatalog?.get(connectionId)) !== evidence)
+          !isDeepStrictEqual(catalogueBinding(session.contractCatalog?.get(connectionId)), evidence))
         throw new HttpError(501, 'contract_peer_upgrade_required');
     },
   };
@@ -174,7 +180,16 @@ export function updatePeer(id: string, patch: { name?: string; disabled?: boolea
     run('UPDATE peers SET name = ?, disabled = ?, updated_at = ? WHERE id = ?', name, +(patch.disabled ?? current.disabled), now(), id);
     if (url !== undefined) run('UPDATE peers SET url = ? WHERE id = ?', url, id);
     if (token !== undefined) run('UPDATE peers SET token_enc = ? WHERE id = ?', token, id);
-    if (ids) { run('DELETE FROM peer_users WHERE peer_id = ?', id); for (const userId of ids) run('INSERT INTO peer_users(peer_id, user_id, created_at) VALUES (?, ?, ?)', id, userId, now()); }
+    if (ids) {
+      const removed = JSON.stringify(current.userIds.filter(userId => !ids.includes(userId)));
+      for (const table of ['received_folder_token_grants', 'received_folder_peer_grants']) {
+        run(`DELETE FROM ${table} WHERE connection_id IN (
+          SELECT id FROM connections WHERE peer_id = ? AND user_id IN (SELECT value FROM json_each(?))
+        )`, id, removed);
+      }
+      run('DELETE FROM peer_users WHERE peer_id = ?', id);
+      for (const userId of ids) run('INSERT INTO peer_users(peer_id, user_id, created_at) VALUES (?, ?, ?)', id, userId, now());
+    }
     db.exec('COMMIT');
   } catch (error) { db.exec('ROLLBACK'); throw error; }
   if (ids || patch.disabled) connectionChanged();
@@ -190,6 +205,8 @@ export function deletePeer(id: string) {
   run('UPDATE peers SET disabled = 1, removed = 1, name = ?, catalog_json = NULL WHERE id = ?', `removed-${id}`, id);
   // Preserve imported handles referenced by saved calls; this tombstone cannot reconnect.
   run('UPDATE peers SET token_hash = ? WHERE id = ?', sha256(randomToken(32)), id);
+  run('DELETE FROM folder_root_peer_grants WHERE peer_id = ?', id);
+  run('DELETE FROM received_folder_peer_grants WHERE peer_id = ?', id);
   run('DELETE FROM connection_peer_shares WHERE peer_id = ?', id);
   peersChanged();
 }
@@ -219,14 +236,26 @@ export function validatePeerCatalog(value: any): { instanceId: string; connectio
     if (!['http', 'mcp'].includes(c.kind) || !['ok', 'error', 'unavailable'].includes(c.status)) throw new Error('Invalid shared connection kind or status');
     if (!Array.isArray(c.route) || !c.route.length || c.route.length > MAX_PEER_HOPS || c.route.some((id: any) => typeof id !== 'string' || !id || id.length > 100) || new Set(c.route).size !== c.route.length || c.route.includes(instanceId()) || c.route.at(-1) !== value.instanceId) throw new Error('Peer route contains a loop');
     seen.add(c.id);
-    return { id: c.id, name: c.name.slice(0, 100), serviceId: c.serviceId, serviceName: c.serviceName.slice(0, 100), kind: c.kind, status: c.status,
+    return { id: c.id, name: c.name.slice(0, 100),
+      ...(typeof c.displayLabel === 'string' && c.displayLabel.trim() && c.displayLabel.length <= 120 && !/[\p{Cc}]/u.test(c.displayLabel)
+        ? { displayLabel: c.displayLabel } : {}), serviceId: c.serviceId, serviceName: c.serviceName.slice(0, 100), kind: c.kind, status: c.status,
       connectionPolicyLabels: Array.isArray(c.connectionPolicyLabels) ? c.connectionPolicyLabels.slice(0, 16).filter((p: any) => p && typeof p.key === 'string' && /^[a-zA-Z][a-zA-Z0-9._-]{0,99}$/.test(p.key) && typeof p.label === 'string' && p.label.length <= 200).map((p: any) => ({ key: p.key, label: p.label })) : undefined,
       credentialProvider: c.credentialProvider && c.route.length === 1 && typeof c.credentialProvider.format === 'string' && /^[a-zA-Z0-9/._-]{1,100}$/.test(c.credentialProvider.format) ? { format: c.credentialProvider.format } : undefined,
-      hasContracts: c.hasContracts === true && features.includes(CONTRACT_PEER_FEATURE),
+      ...(c.ownerFolderGrant === true ? { ownerFolderGrant: true as const,
+        ...(typeof c.ownerFolderRevision === 'string' && /^[a-f0-9]{64}$/.test(c.ownerFolderRevision)
+          ? { ownerFolderRevision: c.ownerFolderRevision } : {}) } : {}),
+      hasContracts: c.hasContracts === true && features.includes(CONTRACT_PEER_FEATURE) &&
+        (c.ownerFolderGrant !== true || (features.includes(OWNER_FOLDER_GRANTS_FEATURE) && typeof c.ownerFolderRevision === 'string' && /^[a-f0-9]{64}$/.test(c.ownerFolderRevision))),
       contractAuthRevision: typeof c.contractAuthRevision === 'string' && /^[a-zA-Z0-9_-]{1,100}$/.test(c.contractAuthRevision) ? c.contractAuthRevision : undefined,
       hasOpenapi: !!c.hasOpenapi, hasWebSocket: c.hasWebSocket === true, icon: typeof c.icon === 'string' && c.icon.length <= 100_000 ? c.icon : undefined, route: [...c.route] };
   });
   return { instanceId: value.instanceId, connections, features };
+}
+
+function catalogueBinding(entry: PeerConnection | undefined) {
+  if (!entry) return undefined;
+  const { name: _name, displayLabel: _label, serviceName: _serviceName, icon: _icon, ...binding } = entry;
+  return Object.fromEntries(Object.entries(binding).filter(([, value]) => value !== undefined));
 }
 
 function closeSession(id: string, code: number, reason: string) {
@@ -263,7 +292,7 @@ function registerSession(socket: WebSocket, peerId: string, remote?: string, fea
     if (!session.remoteInstance || socket.readyState !== WebSocket.OPEN) return;
     const { sharedCatalogue } = await import('./peer-agent.ts');
     if (sessions.get(peerId) !== session) return;
-    const catalog = sharedCatalogue(peerId, session.remoteInstance); const serialized = JSON.stringify(catalog);
+    const catalog = sharedCatalogue(peerId, session.remoteInstance, session.features); const serialized = JSON.stringify(catalog);
     if (serialized === sentCatalog) return;
     sentCatalog = serialized; send({ type: 'catalog', version: String(now()), catalog });
   };
@@ -271,6 +300,7 @@ function registerSession(socket: WebSocket, peerId: string, remote?: string, fea
     for (const active of session.inFlight.values()) if (!id || active.connection === id) active.controller.abort();
     void refresh();
   });
+  const uncatalogue = onConnectionCatalogueChange(() => { void refresh(); });
   const unshare = onPeersChanged(() => {
     const row = one('SELECT * FROM peers WHERE id = ?', peerId);
     if (!row || row.disabled || row.removed) { closeSession(peerId, 4001, 'Peer disabled or removed'); return; }
@@ -281,7 +311,7 @@ function registerSession(socket: WebSocket, peerId: string, remote?: string, fea
     if (session.lastHeartbeat < now() - 70_000) { closeSession(peerId, 4000, 'Heartbeat expired'); return; }
     send({ type: 'heartbeat' }); void refresh();
   }, 20_000); timer.unref();
-  session.dispose = () => { clearInterval(timer); unlisten(); unshare(); };
+  session.dispose = () => { clearInterval(timer); unlisten(); unshare(); uncatalogue(); };
   socket.on('message', async raw => {
     let message: any;
     try { message = JSON.parse(String(raw)); } catch { socket.close(1007, 'Invalid JSON'); return; }
@@ -292,19 +322,21 @@ function registerSession(socket: WebSocket, peerId: string, remote?: string, fea
       try {
         const value = validatePeerCatalog(message.catalog);
         session.remoteInstance = bindIdentity(peerId, value.instanceId);
+        const featuresChanged = !isDeepStrictEqual(session.features, value.features);
+        const previous = one('SELECT * FROM peers WHERE id = ?', peerId);
+        const before = new Map(catalog(previous).connections.map(c => [c.id, c]));
         session.features = value.features;
         session.contractCatalog = new Map(value.connections.map(c => [c.id, c]));
-        const previous = one('SELECT * FROM peers WHERE id = ?', peerId);
-        if (JSON.stringify(catalog(previous)) !== JSON.stringify({ connections: value.connections })) {
-          for (const row of all('SELECT id FROM connections WHERE peer_id = ?', peerId)) connectionChanged(row.id);
-        }
         run('UPDATE peers SET catalog_json = ?, catalog_version = ?, updated_at = ? WHERE id = ?', JSON.stringify(value), String(message.version ?? '').slice(0, 100) || null, now(), peerId);
         for (const row of all('SELECT id,remote_connection_id FROM connections WHERE peer_id = ?', peerId)) {
-          const before = catalog(previous).connections.find(c => c.id === row.remote_connection_id)?.contractAuthRevision;
-          const after = value.connections.find(c => c.id === row.remote_connection_id)?.contractAuthRevision;
-          if (after && after !== before) credentialsChanged(row.id);
+          const prior = before.get(row.remote_connection_id);
+          const current = session.contractCatalog.get(row.remote_connection_id);
+          if (featuresChanged || !isDeepStrictEqual(catalogueBinding(prior), catalogueBinding(current))) connectionChanged(row.id);
+          if (current?.contractAuthRevision && current.contractAuthRevision !== prior?.contractAuthRevision) credentialsChanged(row.id);
         }
-        send({ type: 'catalog.accepted', version: message.version ?? null }); void refresh();
+        send({ type: 'catalog.accepted', version: message.version ?? null });
+        if (featuresChanged || JSON.stringify([...before.values()]) !== JSON.stringify(value.connections)) connectionCatalogueChanged();
+        else void refresh();
       } catch (error: any) { send({ type: 'catalog.rejected', error: String(error.message).slice(0, 500) }); socket.close(1008, 'Invalid peer catalogue or identity'); }
       return;
     }
@@ -362,7 +394,7 @@ export function attachPeerWebSockets(server: Server) {
     if (!row) { socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n'); socket.destroy(); return; }
     wss.handleUpgrade(request, socket, head, ws => {
       registerSession(ws, row.id);
-      ws.send(JSON.stringify({ protocol: PROTOCOL, type: 'welcome', instanceId: instanceId(), peerId: row.id, heartbeatSeconds: 20, maxMessageBytes: MAX_MESSAGE, features: [HTTP_TRANSPORT_FEATURE, ...(config.sharedContracts ? [CONTRACT_PEER_FEATURE, CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE] : [])] }));
+      ws.send(JSON.stringify({ protocol: PROTOCOL, type: 'welcome', instanceId: instanceId(), peerId: row.id, heartbeatSeconds: 20, maxMessageBytes: MAX_MESSAGE, features: [HTTP_TRANSPORT_FEATURE, ...(config.sharedContracts ? [CONTRACT_PEER_FEATURE, CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE, OWNER_FOLDER_GRANTS_FEATURE] : [])] }));
     });
   });
   return () => { for (const id of [...sessions.keys()]) closeSession(id, 1001, 'Server stopping'); wss.close(); };

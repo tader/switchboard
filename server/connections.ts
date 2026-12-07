@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { credentialCall, credentialMethod } from './credential-providers.ts';
 import { assertBinding, assertCompatible, binding, covers, exportCredential, importCredential, getCredential, notifyCredential, privateConfig, replaceCredential, sourceConnection } from './credentials.ts';
 import { callbackUrl } from './config.ts';
-import { connectionChanged, credentialsChanged } from './connection-events.ts';
+import { connectionCatalogueChanged, connectionChanged, credentialsChanged } from './connection-events.ts';
 import { decrypt, encrypt, randomId, randomToken } from './crypto.ts';
 import { all, db, now, one, run } from './db.ts';
 import { HttpError, badRequest, notFound } from './http.ts';
@@ -14,6 +14,9 @@ import type { AuthMethod, ConnectArgs, ConnectStep, Connected, Connection, Devic
 import { plugins } from './plugins/manager.ts';
 import type { User } from './users.ts';
 import { getPeer, parseRemoteServiceId, peerConnection, syncPeerConnections } from './peers.ts';
+
+import { beginFolderDisconnect, reserveFolderDisconnect } from './folder-access-changes.ts';
+import { retireConnectionFolderDrafts } from './connection-folder-settings.ts';
 
 export interface ConnectionView {
   connectionPolicyLabels?: { key: string; label: string }[];
@@ -27,6 +30,7 @@ export interface ConnectionView {
   canRemove?: boolean;
   id: string;
   name: string;
+  displayLabel?: string;
   serviceId: string;
   serviceName: string;
   methodId: string;
@@ -84,25 +88,36 @@ export function resolveBaseUrl(service: ServiceDefinition, conn: Connection): st
   return b || undefined;
 }
 
+function connectionService(row: { id: string; service_id: string }) {
+  const installed = plugins.serviceOwner(row.service_id);
+  const binding = one<{ provider_id: string | null }>('SELECT provider_id FROM folder_connection_settings WHERE connection_id = ?', row.id);
+  if (binding && (!binding.provider_id || installed?.pluginId !== binding.provider_id)) return undefined;
+  return installed?.service;
+}
+
 export function toView(r: any): ConnectionView {
   const conn = rowToConnection(r);
   if (r.peer_id) {
     let peer: any; let remote: any;
     try { peer = getPeer(r.peer_id); remote = peerConnection(r.user_id, r.peer_id, r.remote_connection_id); } catch {}
+    const hideFolder = remote?.ownerFolderGrant === true;
+    if (hideFolder) remote = { ...remote, name: 'Local folder', displayLabel: undefined, status: 'unavailable' };
     const unavailable = !peer?.online || !remote || remote.status !== 'ok';
-    return { kind: r.kind ?? 'http', readOnly: true, canRemove: !remote, id: conn.id, name: conn.name, serviceId: conn.serviceId,
+    return { kind: r.kind ?? 'http', readOnly: true, canRemove: !remote, id: conn.id, name: hideFolder ? 'Local folder' : conn.name, serviceId: conn.serviceId,
+      ...(remote?.displayLabel ? { displayLabel: remote.displayLabel } : {}),
       icon: remote?.icon, connectionPolicyLabels: remote?.connectionPolicyLabels, serviceName: remote?.serviceName ?? conn.serviceId.split('/').at(-1)!.split('-').map(part => part.charAt(0).toUpperCase() + part.slice(1)).join(' '), methodId: 'shared', methodName: 'Shared connection', account: null, config: {},
       status: unavailable ? 'unavailable' : 'ok', statusMessage: !remote ? 'This connection is no longer shared with you' : !peer?.online ? `${peer.name} is offline` : remote.status !== 'ok' ? 'The connection is unavailable on its peer' : null,
       baseUrl: null, hasOpenapi: !!remote?.hasOpenapi, hasWebSocket: !!remote?.hasWebSocket, canIssueToken: false, redirectUri: null,
       createdAt: r.created_at, updatedAt: r.updated_at, lastUsedAt: r.last_used_at,
       peer: { id: r.peer_id, name: peer?.name ?? r.peer_id, ...(remote ? { connectionName: remote.name } : {}), ...(peer?.url ? { consoleUrl: peer.url } : {}), online: !!peer?.online, lastSeenAt: peer?.lastSeenAt ?? null } };
   }
-  const service = plugins.service(conn.serviceId);
+  const service = connectionService(r);
   const method = service && findMethod(service, conn.methodId);
   let baseUrl: string | null = null;
   try {
     baseUrl = (service && resolveBaseUrl(service, conn)) ?? null;
   } catch {}
+  const displayLabel = one<{ display_label: string | null }>('SELECT display_label FROM folder_connection_settings WHERE connection_id = ?', conn.id)?.display_label;
   const unavailable = !service ? 'The plugin providing this service is not active' : !method ? 'This sign-in method is no longer offered' : null;
   return {
     bindingRevision: r.binding_revision,
@@ -116,6 +131,7 @@ export function toView(r: any): ConnectionView {
     id: conn.id,
     kind: r.kind ?? 'http',
     name: conn.name,
+    ...(displayLabel ? { displayLabel } : {}),
     serviceId: conn.serviceId,
     icon: service?.icon,
     serviceName: service?.name ?? conn.serviceId,
@@ -168,7 +184,7 @@ export function loadConnection(userId: string, ref: string, management = false) 
   const row = getConnectionRow(userId, ref);
   if (row.peer_id) throw new HttpError(500, 'Peer connections must be executed through the peer transport');
   const conn = rowToConnection(row);
-  const service = plugins.service(conn.serviceId);
+  const service = connectionService(row);
   if (!service) throw new HttpError(503, `Service "${conn.serviceId}" is not available (its plugin is not active)`);
   const rawMethod = findMethod(service, conn.methodId);
   const method = rawMethod && credentialMethod(userId, rawMethod);
@@ -233,10 +249,11 @@ export function renameConnection(userId: string, ref: string, name: string) {
   if (!NAME.test(name)) throw badRequest('Names may contain letters, digits, ".", "_", "@", "+" and "-"');
   if (one('SELECT 1 FROM connections WHERE user_id = ? AND name = ? AND id != ?', userId, name, row.id)) throw badRequest('You already have a connection with that name');
   run('UPDATE connections SET name = ?, updated_at = ? WHERE id = ?', name, now(), row.id);
+  connectionCatalogueChanged();
   return toView(one('SELECT * FROM connections WHERE id = ?', row.id));
 }
 
-export async function deleteConnection(userId: string, ref: string) {
+export async function deleteConnection(userId: string, ref: string, assertLive?: () => void) {
   const row = getConnectionRow(userId, ref);
   if (row.peer_id) {
     let shared = false;
@@ -248,21 +265,53 @@ export async function deleteConnection(userId: string, ref: string) {
     run('UPDATE saved_calls SET connection_id = NULL WHERE connection_id = ?', row.id);
     return;
   }
+  const settings = one<{ display_label: string | null; revision: string; peer_write_history: number | null }>('SELECT display_label, revision, peer_write_history FROM folder_connection_settings WHERE connection_id = ?', row.id);
+  if (!settings) {
+    await cleanConnection(userId, row);
+    removeConnection(row.id);
+    if (row.browser_profile_id) await collectBrowserProfile(row.browser_profile_id);
+    return;
+  }
+  return reserveFolderDisconnect(row.id, async () => {
+    assertLive?.();
+    const accessChange = beginFolderDisconnect(userId, row.id, settings.display_label ?? row.name, settings.revision,
+      settings.peer_write_history === 0);
+    retireConnectionFolderDrafts(row.id);
+    await cleanConnection(userId, row, assertLive);
+    assertLive?.();
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      removeConnection(row.id);
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    if (row.browser_profile_id) await collectBrowserProfile(row.browser_profile_id);
+    return { accessChange };
+  });
+}
+
+async function cleanConnection(userId: string, row: any, assertLive?: () => void) {
   for (const flow of all('SELECT id FROM connect_flows WHERE user_id = ? AND connection_id = ?', userId, row.id)) await cancelFlow(flow.id, { id: userId } as User, true);
+  assertLive?.();
   connectionChanged(row.id);
   const conn = rowToConnection(row);
-  const service = plugins.service(conn.serviceId);
+  const service = connectionService(row);
   const method = service && findMethod(service, conn.methodId);
   await method?.beforeDelete?.(conn);
+  assertLive?.();
   try {
     if (!row.credential_id) await method?.revoke?.(conn);
   } catch (e: any) {
     console.warn(`revoke failed for ${conn.id}: ${e.message}`);
   }
-  run('DELETE FROM connections WHERE id = ?', row.id);
-  errorRevisions.delete(row.id);
-  run('UPDATE saved_calls SET connection_id = NULL WHERE connection_id = ?', row.id);
-  if (row.browser_profile_id) await collectBrowserProfile(row.browser_profile_id);
+}
+
+function removeConnection(id: string) {
+  run('DELETE FROM connections WHERE id = ?', id);
+  errorRevisions.delete(id);
+  run('UPDATE saved_calls SET connection_id = NULL WHERE connection_id = ?', id);
 }
 
 export function saveCredentials(id: string, credentials: unknown) {
@@ -330,7 +379,7 @@ export interface ServiceView {
   icon?: string;
   docsUrl?: string;
   pluginId: string;
-  methods: { id: string; name: string; description?: string; fields: Field[]; unavailable?: string; redirect: boolean; deviceVerification?: boolean; browserProfile?: boolean; reusable?: boolean }[];
+  methods: { id: string; name: string; description?: string; fields: Field[]; unavailable?: string; redirect: boolean; deviceVerification?: boolean; browserProfile?: boolean; reusable?: boolean; folderSettings?: true }[];
   peer?: { id: string; name: string; online: boolean };
 }
 
@@ -345,7 +394,7 @@ export function listServices(userId?: string): ServiceView[] {
       docsUrl: s.docsUrl,
       connectionPolicies: s.connectionPolicies,
       pluginId,
-      methods: s.authMethods.filter((m) => !m.hidden).map((m) => ({ id: m.id, name: m.name, description: m.description, fields: m.fields ?? [], unavailable: m.unavailable, redirect: !!m.callback, ...(m.deviceVerification ? { deviceVerification: true } : {}), browserProfile: !!m.browserProfile && !m.browserProfile.freshLocal, reusable: !!m.reusable && (m.reusable.kind !== 'oauth' || (s.kind !== 'mcp' && !s.websocket)) })),
+      methods: s.authMethods.filter((m) => !m.hidden).map((m) => ({ id: m.id, name: m.name, description: m.description, fields: m.fields ?? [], ...(m.folderSettings ? { folderSettings: true as const } : {}), unavailable: m.unavailable, redirect: !!m.callback, ...(m.deviceVerification ? { deviceVerification: true } : {}), browserProfile: !!m.browserProfile && !m.browserProfile.freshLocal, reusable: !!m.reusable && (m.reusable.kind !== 'oauth' || (s.kind !== 'mcp' && !s.websocket)) })),
     }))
   return local.sort((a, b) => a.name.localeCompare(b.name));
 }
@@ -403,6 +452,9 @@ export async function startConnect(
   const methodId = input.method ?? existing?.methodId ?? service.authMethods.find((m) => !m.hidden && !m.unavailable)?.id;
   const method = methodId ? findMethod(service, methodId) : undefined;
   if (!method) throw badRequest(`Unknown sign-in method "${methodId}"`);
+  if (method.folderSettings || (existingRow && one('SELECT 1 FROM folder_connection_settings WHERE connection_id = ?', existingRow.id))) {
+    throw badRequest('Folder settings are required');
+  }
   if (method.ownerBootstrap) {
     // Preflight ships without a provider. Stop before reserving a profile or calling plugin code.
     const { acknowledgementField } = method.ownerBootstrap;

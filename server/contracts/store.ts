@@ -256,7 +256,7 @@ export class ContractStore {
       throw e;
     }
   }
-  intent(connection: string, key: string, input: unknown, binding?: string) {
+  intent(connection: string, key: string, input: unknown, binding?: string, reserve?: () => void) {
     if (!key || key.length > 128) throw Error("invalid_idempotency_key");
     const hash = createHash("sha256").update(canonical(input)).digest("hex");
     this.db.exec("BEGIN IMMEDIATE");
@@ -279,6 +279,7 @@ export class ContractStore {
           .run(connection, key, hash, JSON.stringify({ status: "uncertain" }));
         if (binding) this.db.prepare("INSERT INTO contract_receipt_bindings VALUES(?,?,?)")
           .run(connection, key, binding);
+        reserve?.();
       }
       this.db.exec("COMMIT");
       return result;

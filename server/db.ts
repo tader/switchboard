@@ -377,6 +377,124 @@ const migrations: string[] = [
    );
    INSERT INTO contract_generations VALUES (0, '[]');
    INSERT INTO active_contract_generation VALUES (1, 0);`,
+  `CREATE TABLE folder_connection_settings (
+     connection_id TEXT PRIMARY KEY REFERENCES connections(id) ON DELETE CASCADE,
+     revision TEXT NOT NULL,
+     allow_write INTEGER NOT NULL CHECK (allow_write IN (0, 1))
+   );
+   CREATE TABLE folder_settings_receipts (
+     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     mutation_id TEXT NOT NULL,
+     issuer TEXT NOT NULL,
+     request_digest TEXT NOT NULL,
+     connection_id TEXT NOT NULL,
+     revision TEXT NOT NULL,
+     response TEXT NOT NULL,
+     PRIMARY KEY (user_id, mutation_id)
+   );`,
+  `ALTER TABLE folder_connection_settings ADD COLUMN display_label TEXT;
+   CREATE TABLE folder_mutation_fences (
+     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     mutation_id TEXT NOT NULL,
+     PRIMARY KEY (user_id, mutation_id)
+   );
+   CREATE TABLE folder_access_changes (
+     id TEXT PRIMARY KEY,
+     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     connection_id TEXT NOT NULL,
+     label TEXT NOT NULL,
+     kind TEXT NOT NULL CHECK (kind IN ('reduce', 'replace', 'disconnect')),
+     created_at INTEGER NOT NULL,
+     confirmed_at INTEGER
+   );
+   CREATE INDEX folder_access_changes_by_user ON folder_access_changes(user_id, created_at);
+   CREATE UNIQUE INDEX folder_pending_disconnect ON folder_access_changes(connection_id)
+     WHERE kind = 'disconnect' AND confirmed_at IS NULL;`,
+  `ALTER TABLE folder_mutation_fences ADD COLUMN fenced INTEGER NOT NULL DEFAULT 1 CHECK (fenced IN (0, 1));
+   ALTER TABLE folder_access_changes ADD COLUMN affected_revision TEXT;`,
+  `CREATE TABLE plugin_retirement_fences (
+     plugin_id TEXT NOT NULL,
+     generation TEXT NOT NULL,
+     PRIMARY KEY (plugin_id, generation)
+   );`,
+  `ALTER TABLE folder_connection_settings ADD COLUMN provider_id TEXT;
+   ALTER TABLE folder_connection_settings ADD COLUMN root_id TEXT;`,
+  `CREATE TABLE folder_root_token_grants (
+     connection_id TEXT NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
+     root_id TEXT NOT NULL,
+     token_id TEXT NOT NULL REFERENCES api_tokens(id) ON DELETE CASCADE,
+     read_incarnation TEXT NOT NULL,
+     write_incarnation TEXT,
+     PRIMARY KEY (connection_id, root_id, token_id)
+   );
+   CREATE TABLE folder_publication_admissions (
+     id TEXT PRIMARY KEY,
+     connection_id TEXT NOT NULL,
+     revision TEXT NOT NULL
+   );
+   CREATE INDEX folder_publication_admissions_by_revision ON folder_publication_admissions(connection_id, revision);
+   ALTER TABLE folder_access_changes ADD COLUMN direct_only INTEGER NOT NULL DEFAULT 0;`,
+  `ALTER TABLE folder_connection_settings ADD COLUMN owner_write_incarnation TEXT;
+   ALTER TABLE folder_publication_admissions ADD COLUMN principal TEXT;
+   ALTER TABLE folder_publication_admissions ADD COLUMN operation TEXT;
+   ALTER TABLE folder_publication_admissions ADD COLUMN receipt_key TEXT;
+   CREATE TABLE folder_access_change_admissions (
+     change_id TEXT NOT NULL REFERENCES folder_access_changes(id) ON DELETE CASCADE,
+     admission_id TEXT NOT NULL REFERENCES folder_publication_admissions(id) ON DELETE CASCADE,
+     PRIMARY KEY (change_id, admission_id)
+   );
+   INSERT INTO folder_access_change_admissions(change_id, admission_id)
+     SELECT c.id, a.id FROM folder_access_changes c
+     JOIN folder_publication_admissions a ON a.connection_id = c.connection_id
+     WHERE c.confirmed_at IS NULL;`,
+  `ALTER TABLE folder_publication_admissions ADD COLUMN root_id TEXT;
+   ALTER TABLE folder_publication_admissions ADD COLUMN incarnation TEXT;
+   ALTER TABLE folder_publication_admissions ADD COLUMN provider_id TEXT;
+   ALTER TABLE folder_publication_admissions ADD COLUMN binding_enc TEXT;`,
+  `ALTER TABLE folder_connection_settings ADD COLUMN peer_write_history INTEGER;
+   UPDATE folder_connection_settings SET peer_write_history = 0 WHERE root_id IS NOT NULL AND provider_id IS NOT NULL;
+   CREATE TABLE folder_root_peer_grants (
+     connection_id TEXT NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
+     peer_id TEXT NOT NULL REFERENCES peers(id) ON DELETE CASCADE,
+     root_id TEXT NOT NULL,
+     read_incarnation TEXT NOT NULL,
+     PRIMARY KEY (connection_id, peer_id)
+   );`,
+  `ALTER TABLE folder_publication_admissions ADD COLUMN provider_generation TEXT;
+   CREATE TABLE folder_publication_settlements (
+     id TEXT PRIMARY KEY,
+     state TEXT NOT NULL CHECK(state IN ('completed','fenced')),
+     settled_at INTEGER NOT NULL
+   );
+   UPDATE folder_access_changes AS c SET direct_only = 1
+   WHERE c.kind = 'disconnect' AND c.confirmed_at IS NULL AND c.direct_only = 0
+     AND NOT EXISTS (SELECT 1 FROM connections WHERE id = c.connection_id)
+     AND EXISTS (SELECT 1 FROM folder_publication_admissions a WHERE a.connection_id = c.connection_id
+       AND a.provider_id IS NOT NULL AND a.root_id IS NOT NULL
+       AND (a.principal LIKE 'token:%' OR a.principal LIKE 'session:%'))
+     AND NOT EXISTS (SELECT 1 FROM folder_publication_admissions a WHERE a.connection_id = c.connection_id
+       AND (a.principal IS NULL OR (a.principal NOT LIKE 'token:%' AND a.principal NOT LIKE 'session:%')));
+   INSERT OR IGNORE INTO folder_access_change_admissions(change_id,admission_id)
+     SELECT c.id, a.id FROM folder_access_changes c JOIN folder_publication_admissions a ON a.connection_id = c.connection_id
+     WHERE c.kind = 'disconnect' AND c.confirmed_at IS NULL AND c.direct_only = 1;`,
+  `ALTER TABLE folder_access_changes ADD COLUMN recovery_after TEXT;
+   ALTER TABLE plugin_retirement_fences ADD COLUMN worker_process TEXT;
+   CREATE TABLE received_folder_token_grants (
+     connection_id TEXT NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
+     token_id TEXT NOT NULL REFERENCES api_tokens(id) ON DELETE CASCADE,
+     upstream_revision TEXT NOT NULL,
+     incarnation TEXT NOT NULL,
+     PRIMARY KEY(connection_id, token_id)
+   );`,
+  `CREATE TABLE received_folder_peer_grants (
+     connection_id TEXT NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
+     peer_id TEXT NOT NULL REFERENCES peers(id) ON DELETE CASCADE,
+     upstream_revision TEXT NOT NULL,
+     incarnation TEXT NOT NULL,
+     PRIMARY KEY(connection_id, peer_id)
+   );`,
+  `ALTER TABLE folder_publication_admissions ADD COLUMN dispatch_authorized INTEGER
+     CHECK(dispatch_authorized IN (0,1));`,
 ];
 
 export function initDb() {

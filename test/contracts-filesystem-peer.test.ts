@@ -43,7 +43,7 @@ async function launch(name: string, enabled = true, source = currentSource) {
   fs.mkdirSync(pluginDir, { recursive: true });
   fs.copyFileSync(path.join(import.meta.dirname, "support/filesystem-provider.ts"), path.join(pluginDir, "provider.ts"));
   fs.copyFileSync(path.join(import.meta.dirname, "../server/contracts/filesystem-v1.json"), path.join(pluginDir, "filesystem-v1.json"));
-  fs.writeFileSync(path.join(pluginDir, "plugin.json"), JSON.stringify({ id: "filesystem-test", name: "Filesystem fixture", version: "1.0.0" }));
+  fs.writeFileSync(path.join(pluginDir, "plugin.json"), JSON.stringify({ id: "filesystem-test", name: "Filesystem fixture", version: "1.0.0", ...(name === "managed-owner" ? { retirementMustSucceed: true } : {}) }));
   fs.writeFileSync(path.join(pluginDir, "index.ts"), String.raw`
     import fs from 'node:fs';
     import path from 'node:path';
@@ -52,6 +52,22 @@ async function launch(name: string, enabled = true, source = currentSource) {
     const schemas = Object.fromEntries(Object.entries(spec.operations).map(([name, op]) => [name, { inputSchema: { ...op.input, definitions: spec.definitions }, outputSchema: { ...op.output, definitions: spec.definitions } }]));
     export default function () {
       const provider = filesystemProvider(schemas);
+      const roots = provider.definition.operations['filesystem.roots.list'];
+      const list = roots.invoke;
+      roots.invoke = async (args, ctx) => {
+        if (ctx.connection.name === 'held-transfer') {
+          const dir = process.env.SWITCHBOARD_DATA_DIR;
+          fs.writeFileSync(path.join(dir, 'catalogue-read-started'), '');
+          while (!fs.existsSync(path.join(dir, 'catalogue-read-release'))) {
+            if (ctx.signal.aborted) throw Error('Fixture transfer cancelled');
+            await new Promise(resolve => setTimeout(resolve, 10));
+          }
+        }
+        const result = await list(args, ctx);
+        if (!ctx.connection.managedFolder) return result;
+        const root = result.items.find(item => item.rootId === 'rw');
+        return { ...result, items: [{ ...root, rootId: ctx.connection.managedFolder.rootId }] };
+      };
       const commit = provider.definition.operations['filesystem.uploads.commit'];
       const invoke = commit.invoke;
       const count = effect => fs.appendFileSync(path.join(process.env.SWITCHBOARD_DATA_DIR, 'fixture-effects'), effect + '\n');
@@ -60,7 +76,7 @@ async function launch(name: string, enabled = true, source = currentSource) {
         if (result.status === 'accepted') count('file');
         return result;
       };
-      const authMethods = [{ id: 'fixture', name: 'Fixture', connect: async () => ({ credentials: {}, account: { id: 'fixture', label: 'Fixture' } }), authorize: async () => {} }];
+      const authMethods = [{ id: 'fixture', name: 'Fixture', folderDataPlane: process.env.SWITCHBOARD_TEST_MANAGED_FOLDERS === '1', connect: async () => ({ credentials: {}, account: { id: 'fixture', label: 'Fixture' } }), authorize: async () => {} }];
       const emailOperation = 'email.messages.send';
       const email = { version: 1, available: () => [emailOperation], operations: {
         [emailOperation]: { category: 'email', readOnly: false, inputSchema: {}, outputSchema: {},
@@ -72,7 +88,7 @@ async function launch(name: string, enabled = true, source = currentSource) {
           },
         },
       } };
-      return { services: [
+      return { dispose() {}, services: [
         { id: 'filesystem-test', name: 'Filesystem fixture', authMethods, contracts: provider.definition },
         { id: 'email-counting-test', name: 'Email fixture', authMethods, contracts: email },
       ] };
@@ -99,6 +115,7 @@ async function launch(name: string, enabled = true, source = currentSource) {
           SWITCHBOARD_PUBLIC_URL: url,
           SWITCHBOARD_WATCH_PLUGINS: "false",
           SWITCHBOARD_SHARED_CONTRACTS: enabled ? "1" : "0",
+          SWITCHBOARD_TEST_MANAGED_FOLDERS: name === "managed-owner" ? "1" : "0",
         },
         stdio: ["ignore", "pipe", "pipe"],
       },
@@ -312,6 +329,233 @@ test("filesystem conformance, authorization and receipts traverse two real peers
     assert.equal(recorded.includes('"arguments"'), false);
   }
 });
+test("a managed label stays private through live peers while an unrelated filesystem operation completes", { timeout: 30000 }, async () => {
+  const origin = await launch("label-origin"), middle = await launch("label-middle"), gateway = await launch("label-gateway");
+  const first = await pair(middle, origin), second = await pair(gateway, middle);
+  const connect = (name: string) => origin.request("POST", "/api/connections", { service: "filesystem-test", method: "fixture", name });
+  const changing = (await connect("label-target")).data.connection.id;
+  const transferring = (await connect("held-transfer")).data.connection.id;
+  sql(origin, db => db.prepare(
+    "INSERT INTO folder_connection_settings(connection_id,revision,allow_write,display_label) VALUES(?,?,0,?)",
+  ).run(changing, "fixture-revision", "Project files"));
+  for (const id of [changing, transferring]) {
+    assert.equal((await origin.request("PUT", `/api/connections/${id}/shares`, { peerIds: [first.outgoing] })).status, 200);
+  }
+  let imports: any[] = [];
+  await until(async () => {
+    imports = (await middle.request("GET", "/api/connections")).data.filter((c: any) => c.peer?.id === first.incoming);
+    return imports.length === 2;
+  });
+  for (const connection of imports) {
+    assert.equal((await middle.request("PUT", `/api/connections/${connection.id}/shares`, { peerIds: [second.outgoing] })).status, 200);
+  }
+  let remote: any;
+  await until(async () => {
+    remote = (await gateway.request("GET", "/api/connections")).data.find((c: any) => c.name === "held-transfer");
+    return !!remote && (await gateway.request("GET", "/api/connections")).data.some(
+      (c: any) => c.name === "Local folder" && c.peer?.connectionName === "Local folder",
+    );
+  });
+  const pending = gateway.request("POST", `/api/connections/${remote.id}/contracts/v1/call`, {
+    operation: "filesystem.roots.list", arguments: {},
+  });
+  try {
+    await until(() => fs.existsSync(path.join(origin.dir, "catalogue-read-started")), "held filesystem operation");
+    sql(origin, db => db.prepare("UPDATE folder_connection_settings SET display_label = ? WHERE connection_id = ?")
+      .run("Updated project files", changing));
+    assert.equal((await origin.request("PATCH", `/api/connections/${changing}`, { name: "updated-target" })).status, 200);
+    for (const recipient of [middle, gateway]) {
+      const shown = (await recipient.request("GET", "/api/connections")).data;
+      assert.ok(shown.some((c: any) => c.name === "Local folder" && !c.displayLabel));
+      assert.ok(shown.every((c: any) => c.displayLabel !== "Updated project files" && c.displayLabel !== "Project files"));
+    }
+  } finally { fs.writeFileSync(path.join(origin.dir, "catalogue-read-release"), ""); }
+  const result = await pending;
+  assert.equal(result.status, 200, JSON.stringify(result.data));
+});
+
+test("received managed metadata and reads require a live owner grant and a token ceiling", { timeout: 30000 }, async () => {
+  const owner = await launch("managed-owner"), recipient = await launch("managed-recipient");
+  const link = await pair(recipient, owner);
+  const created = await owner.request("POST", "/api/connections", { service: "filesystem-test", method: "fixture", name: "private-binding" });
+  assert.equal(created.status, 200);
+  const id = created.data.connection.id;
+  sql(owner, db => db.prepare(`INSERT INTO folder_connection_settings(connection_id,revision,allow_write,display_label,provider_id,root_id,peer_write_history)
+    VALUES(?,'fixture',1,'Project files','filesystem-test','managed-root',0)`).run(id));
+  assert.equal((await owner.request("PUT", `/api/connections/${id}/shares`, { peerIds: [link.outgoing] })).status, 200);
+  const ownerGrant = (mode: string | null) => owner.request("PUT", `/api/connections/${id}/folder-peer-grants/${link.outgoing}`, { mode });
+  assert.equal((await ownerGrant("read-only")).status, 200);
+  let received: any;
+  await until(async () => {
+    received = (await recipient.request("GET", "/api/connections")).data.find((item: any) => item.displayLabel === "Project files");
+    return !!received;
+  }, "browser receives the approved label");
+  const endpoint = `/api/connections/${received.id}`;
+  const createdToken = await recipient.request("POST", "/api/tokens", { name: "Recipient automation", connectionIds: [received.id] });
+  const token = createdToken.data.secret;
+  const tokenId = createdToken.data.token.id;
+  const getAsToken = () => recipient.request("GET", endpoint, undefined, token);
+  const roots = (secret?: string) => recipient.request("POST", endpoint + "/contracts/v1/call",
+    { operation: "filesystem.roots.list", arguments: {} }, secret);
+  assert.equal((await getAsToken()).data.name, "Local folder");
+  assert.equal((await getAsToken()).data.peer.connectionName, "Local folder");
+  assert.equal((await recipient.request("GET", "/api/connections", undefined, token)).data[0].displayLabel, undefined);
+  assert.equal((await roots(token)).status, 403);
+  assert.equal((await roots()).data.items[0].name, "Project files");
+  const tokenGrant = () => recipient.request("PUT", endpoint + "/folder-received-token-grants/" + tokenId, { mode: "read-only" });
+  assert.equal((await tokenGrant()).status, 200);
+  assert.equal((await roots(token)).data.items[0].mode, "read-only");
+  assert.equal((await getAsToken()).data.displayLabel, "Project files");
+
+  const third = await launch("managed-third");
+  const second = await pair(third, recipient);
+  assert.equal((await recipient.request("PUT", endpoint + "/shares", { peerIds: [second.outgoing] })).status, 200);
+  let forwarded: any;
+  await until(async () => {
+    forwarded = (await third.request("GET", "/api/connections")).data.find((item: any) => item.peer?.id === second.incoming);
+    return !!forwarded;
+  }, "downstream handle arrives without a grant");
+  assert.equal(forwarded.displayLabel, undefined);
+  const thirdEndpoint = `/api/connections/${forwarded.id}`;
+  const thirdRoots = () => third.request("POST", thirdEndpoint + "/contracts/v1/call", { operation: "filesystem.roots.list", arguments: {} });
+  assert.notEqual((await thirdRoots()).status, 200);
+  const relayGrant = () => recipient.request("PUT", endpoint + "/folder-peer-grants/" + second.outgoing, { mode: "read-only" });
+  assert.equal((await relayGrant()).status, 200);
+  await until(async () => (await third.request("GET", thirdEndpoint)).data.displayLabel === "Project files", "explicit downstream grant arrives");
+  assert.equal((await thirdRoots()).data.items[0].mode, "read-only");
+  const receiptCounts = [owner, recipient, third].map(receipts);
+  assert.notEqual((await third.request("POST", thirdEndpoint + "/contracts/v1/call", {
+    operation: "filesystem.files.create", arguments: { rootId: "managed-root", path: ["denied.txt"], data: "" },
+    idempotencyKey: "denied-relay-write",
+  })).status, 200);
+  assert.deepEqual([owner, recipient, third].map(receipts), receiptCounts);
+  assert.equal(sql(owner, db => db.prepare("SELECT COUNT(*) n FROM folder_publication_admissions").get()?.n), 0);
+
+  assert.equal((await recipient.request("PUT", endpoint + "/folder-peer-grants/" + second.outgoing, { mode: null })).status, 200);
+  assert.notEqual((await thirdRoots()).status, 200);
+  assert.equal((await roots(token)).status, 200);
+  assert.equal((await relayGrant()).status, 200);
+  await until(async () => (await thirdRoots()).status === 200, "restored downstream approval arrives");
+
+  // Bypass the catalog notification to exercise the still-open, stale catalog.
+  sql(owner, db => db.prepare("DELETE FROM folder_root_peer_grants WHERE connection_id = ? AND peer_id = ?").run(id, link.outgoing));
+  const staleBrowser = (await recipient.request("GET", endpoint)).data;
+  assert.equal(staleBrowser.peer.online, true);
+  assert.equal(staleBrowser.displayLabel, undefined);
+  assert.equal((await getAsToken()).data.displayLabel, undefined);
+  assert.equal((await third.request("GET", thirdEndpoint)).data.displayLabel, undefined);
+  assert.notEqual((await thirdRoots()).status, 200);
+  const adminToken = (await recipient.request("POST", "/api/tokens", { name: "Diagnostic admin" })).data.secret;
+  const assertDiagnosticNeutral = async () => {
+    const diagnostic = await recipient.request("GET", "/api/admin/peers/" + link.incoming, undefined, adminToken);
+    assert.equal(diagnostic.status, 200);
+    assert.equal(diagnostic.data.connections[0].name, "Local folder");
+    assert.equal(diagnostic.data.connections[0].displayLabel, undefined);
+  };
+  await assertDiagnosticNeutral();
+
+  await owner.stop();
+  await until(async () => (await recipient.request("GET", endpoint)).data.displayLabel === undefined, "offline label withheld");
+  assert.equal((await getAsToken()).data.displayLabel, undefined);
+  await assertDiagnosticNeutral();
+  await owner.restart();
+  await until(async () => (await recipient.request("GET", endpoint)).data.peer.online, "owner reconnected");
+  assert.equal((await recipient.request("GET", endpoint)).data.displayLabel, undefined);
+  assert.equal((await ownerGrant("read-only")).status, 200);
+  await until(async () => (await recipient.request("GET", endpoint)).data.displayLabel === "Project files", "new owner grant arrives");
+  assert.equal((await getAsToken()).data.displayLabel, undefined);
+  assert.equal((await roots(token)).status, 403);
+  assert.notEqual((await thirdRoots()).status, 200);
+  assert.equal((await tokenGrant()).status, 200);
+  assert.equal((await roots(token)).status, 200);
+  assert.equal((await relayGrant()).status, 200);
+  await until(async () => (await thirdRoots()).status === 200, "new downstream approval arrives");
+});
+
+test("a held metadata lookup cannot return a label from a withdrawn token ceiling", { timeout: 20000 }, async () => {
+  const recipient = await launch("metadata-revoke");
+  const incoming = await recipient.request("POST", "/api/admin/peers", {
+    name: "Metadata fixture", ownerUserId: recipient.user.id,
+  });
+  const socket = new WebSocket(recipient.url.replace("http:", "ws:") + "/api/peers/connect", {
+    headers: { authorization: "Bearer " + incoming.data.token, "x-switchboard-peer-protocol": "3" },
+  });
+  const revision = "a".repeat(64);
+  const messages: any[] = [];
+  socket.on("message", raw => messages.push(JSON.parse(String(raw))));
+  const send = (payload: unknown) => socket.send(JSON.stringify({ protocol: 3, ...(payload as object) }));
+  const reply = (message: any) => send({ type: "result", requestId: message.requestId, result: { revision, label: "Approved files" } });
+  try {
+    await until(() => messages.some(m => m.type === "welcome"));
+    send({ type: "catalog", version: "1", catalog: {
+      instanceId: "metadata-owner", features: ["contracts.v1", "contracts.bindings.v1", "contracts.filesystem.v1", "contracts.filesystem.owner-grants.v1"],
+      connections: ["first", "second"].map(id => ({
+        id, serviceId: "fixture", serviceName: "Local folders", name: "Local folder", kind: "http",
+        hasContracts: true, ownerFolderGrant: true, ownerFolderRevision: revision, status: "ok", route: ["metadata-owner"],
+      })),
+    } });
+    await until(() => messages.some(m => m.type === "catalog.accepted"));
+    // Materialize the local handles directly so the test can control every metadata reply.
+    const allHandles = recipient.request("GET", "/api/connections");
+    await until(() => messages.filter(m => m.type === "request").length === 2);
+    for (const message of messages.filter(m => m.type === "request")) reply(message);
+    const views = (await allHandles).data;
+    const ids: { id: string; remote_connection_id: string }[] = sql(recipient, db =>
+      db.prepare("SELECT id,remote_connection_id FROM connections WHERE peer_id = ?").all(incoming.data.peer.id));
+    assert.equal(views.length, 2);
+    const token = (await recipient.request("POST", "/api/tokens", { name: "Recipient", connectionIds: ids.map(row => row.id) })).data;
+    const grant = (id: unknown, mode: string | null) => recipient.request("PUT", `/api/connections/${id}/folder-received-token-grants/${token.token.id}`, { mode });
+    for (const row of ids) assert.equal((await grant(row.id, "read-only")).status, 200);
+    messages.length = 0;
+    const list = recipient.request("GET", "/api/connections", undefined, token.secret);
+    await until(() => messages.filter(m => m.type === "request").length === 2);
+    const first = messages.find(m => m.payload?.connection === "first");
+    const second = messages.find(m => m.payload?.connection === "second");
+    reply(first);
+    // A later probe on the same socket establishes that core processed the first reply.
+    const firstId = ids.find(row => row.remote_connection_id === "first")!.id;
+    const probe = recipient.request("GET", `/api/connections/${firstId}`, undefined, token.secret);
+    await until(() => messages.some(m => m.payload?.connection === "first" && m.requestId !== first.requestId));
+    reply(messages.find(m => m.payload?.connection === "first" && m.requestId !== first.requestId));
+    assert.equal((await probe).data.displayLabel, "Approved files");
+    assert.equal((await grant(firstId, null)).status, 200);
+    reply(second);
+    const result = await list;
+    assert.equal(result.data.find((item: any) => item.id === firstId).displayLabel, undefined);
+    assert.equal(result.data.find((item: any) => item.id !== firstId).displayLabel, "Approved files");
+
+    const ordinary = await recipient.request("POST", "/api/connections", { service: "filesystem-test", method: "fixture", name: "ordinary" });
+    assert.equal(ordinary.status, 200);
+    const secondId = ids.find(row => row.remote_connection_id === "second")!.id;
+    const initialScope = [firstId, secondId, ordinary.data.connection.id];
+    for (const [kind, detail] of [["narrow", false], ["narrow", true], ["revoke", false], ["revoke", true]] as const) {
+      const currentToken = (await recipient.request("POST", "/api/tokens", {
+        name: kind + (detail ? "-detail" : "-list"), connectionIds: initialScope,
+      })).data;
+      for (const id of [firstId, secondId]) {
+        assert.equal((await recipient.request("PUT", `/api/connections/${id}/folder-received-token-grants/${currentToken.token.id}`,
+          { mode: "read-only" })).status, 200);
+      }
+      messages.length = 0;
+      const path = detail ? `/api/connections/${firstId}` : "/api/connections";
+      const pendingResponse = recipient.request("GET", path, undefined, currentToken.secret);
+      await until(() => messages.filter(m => m.type === "request").length === (detail ? 1 : 2));
+      const tokenPath = `/api/tokens/${currentToken.token.id}`;
+      const changed = kind === "revoke" ? await recipient.request("DELETE", tokenPath)
+        : await recipient.request("PATCH", tokenPath, { connectionIds: [secondId] });
+      assert.equal(changed.status, 200);
+      for (const message of messages.filter(m => m.type === "request")) reply(message);
+      const response = await pendingResponse;
+      if (kind === "revoke") assert.equal(response.status, 401);
+      else if (detail) assert.equal(response.status, 403);
+      else {
+        assert.equal(response.status, 200);
+        assert.deepEqual(response.data.map((item: any) => item.id), [secondId]);
+      }
+    }
+  } finally { socket.close(); }
+});
+
 test("a contracts.v1 peer without filesystem negotiation gets a stable upgrade error", { timeout: 30000 }, async () => {
   const server = await launch("compatibility");
   const incoming = await server.request("POST", "/api/admin/peers", { name: "Legacy contract core", ownerUserId: server.user.id });

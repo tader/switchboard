@@ -1,3 +1,4 @@
+import { startFolderSettingsCleanup } from './connection-folder-settings.ts';
 import { startMcpTasks, stopMcpTasks } from './mcp-tasks.ts';
 import { initOutputStore, maintainOutputs } from './activity-output.ts';
 import { PublicIngress } from './public-ingress.ts';
@@ -119,6 +120,7 @@ const publicIngress = new PublicIngress(request => app.fetch(request), () =>
 if (ownedProcess && process.env.SWITCHBOARD_INSTALL_MODE === 'runtime') registerPublicIngress(publicIngress);
 
 let stopPeerAgent = () => {};
+let stopFolderSettings = () => {};
 let stopContracts: (() => unknown) | undefined;
 let stopUpdateChecks = () => {};
 let stopWebSocketProxy = () => {};
@@ -137,6 +139,7 @@ lifecycle.open = async () => {
     startLocalManager(setupUrl);
     initializePeers();
     await plugins.start();
+    stopFolderSettings = startFolderSettingsCleanup();
     stopPeerAgent = startPeerAgent();
     stopContracts = config.sharedContracts ? startContractCollectors() : undefined;
     await sweepConnectFlows(); await sweepBrowserProfiles();
@@ -180,6 +183,7 @@ lifecycle.drain = async () => {
     stopMcpTasks();
     stopWebSocketSubscriptions(); stopWebSockets(); stopProviderMcp();
     stopWebSocketProxy(); stopPeerWebSockets();
+    stopFolderSettings();
     await plugins.stop();
     await stopBrowserProfiles();
     for (const res of requests) if (!res.req.url?.startsWith('/api/updater/')) res.destroy();

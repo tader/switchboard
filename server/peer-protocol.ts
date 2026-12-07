@@ -28,6 +28,7 @@ export function forwardingRoute(timeoutMs: number): PeerRoute {
   return { path, deadline: Math.min(previous?.deadline ?? Infinity, Date.now() + Math.min(Math.max(timeoutMs, 1), 120_000)) };
 }
 
+export const OWNER_FOLDER_GRANTS_FEATURE = 'contracts.filesystem.owner-grants.v1';
 export const FILESYSTEM_PEER_FEATURE = 'contracts.filesystem.v1';
 export function contractPeerOperation(payload: any, features: readonly string[]): string | undefined {
   const action = payload?.action;

@@ -1,3 +1,4 @@
+import { beginFolderPublication, recoverFolderReceipt, folderPeerGrantRevision, managedFolder, proveFolderAccess } from '../folder-root-access.ts';
 import { plugins } from "../plugins/manager.ts";
 import { isDeepStrictEqual } from "node:util";
 import { negotiatePeer, selectOperation, type BindingPin } from "./negotiation.ts";
@@ -43,6 +44,8 @@ export interface OperationView {
   bindingRevision?: string;
 }
 export interface ContractView {
+  ownerFolderGrant?: true;
+  ownerFolderRevision?: string;
   version: 1;
   changes: { native: boolean; reconciliation: boolean };
   filesystem?: { version: 1; revision: number };
@@ -93,18 +96,34 @@ async function prepareBinding(
     const route = [...peer.route, instanceId()];
     if (expectedRoute !== undefined && !isDeepStrictEqual(route, expectedRoute))
       throw new HttpError(501, "contract_peer_upgrade_required");
-    return { view: peer.view, check: peer.check, route, remote: peer };
+    const view = peer.downstreamFolderRevision && peer.view.ownerFolderGrant
+      ? { ...peer.view, ownerFolderRevision: peer.downstreamFolderRevision }
+      : peer.view;
+    return { view, check: peer.check, route, remote: peer };
   }
   const route = [instanceId()];
   if (expectedRoute !== undefined && !isDeepStrictEqual(route, expectedRoute))
     throw new HttpError(501, "contract_peer_upgrade_required");
-  const localRevision = (current: any) => sha256(JSON.stringify([current.id, current.service_id, current.method_id, current.account_id, current.credential_id, current.binding_revision]));
+  const managed = managedFolder(row.id);
+  if (managed && selected && selected.operation.policy !== "filesystem-v1") throw new HttpError(403, "operation_not_available");
+  const needsWrite = !!selected && (selected.operation.effect !== "read" || operation === "filesystem.uploads.get");
+  const folderProof = managed ? proveFolderAccess(access, row.id, undefined, needsWrite, true) : undefined;
+  const folderIncarnation = () => {
+    const { rootId, incarnation } = proveFolderAccess(access, row.id, undefined, needsWrite, true);
+    return [rootId, incarnation];
+  };
+  const localRevision = (current: any) => sha256(JSON.stringify([current.id, current.service_id, current.method_id, current.account_id, current.credential_id, current.binding_revision,
+    ...(folderProof ? [folderIncarnation()] : []),
+  ]));
   const bindingRevision = localRevision(row);
   const { conn, service } = loadConnection(access.user.id, row.id),
     definition = service.contracts;
   if (!definition) throw new HttpError(501, "contract_not_supported");
+  if (folderProof) conn.managedFolder = { rootId: folderProof.rootId, revision: folderProof.revision, allowWrite: folderProof.mode === "read-write" };
   const names = (await definition.available(conn)).filter((n) =>
-    bindLegacyOperation(definition, n) !== undefined,
+    bindLegacyOperation(definition, n) !== undefined &&
+      (!folderProof || (legacyOperation(n)?.operation.policy === "filesystem-v1" &&
+        (folderProof.mode === "read-write" || (legacyOperation(n)?.operation.effect === "read" && n !== "filesystem.uploads.get")))),
   );
   checkBinding();
   if (operation && !names.includes(operation))
@@ -118,6 +137,8 @@ async function prepareBinding(
   const filesystemRevision = filesystem?.contract.selector.revision;
   const view: ContractView = {
     version: 1,
+    ...(folderProof && access.peerId ? { ownerFolderGrant: true as const,
+      ownerFolderRevision: folderPeerGrantRevision(row.id, access.peerId) } : {}),
     ...(filesystemRevision !== undefined ? { filesystem: { version: 1 as const, revision: filesystemRevision } } : {}),
     changes: {
       native: reads && typeof definition.watch === "function",
@@ -159,7 +180,7 @@ async function prepareBinding(
       throw new HttpError(409, "contract_mismatch");
   };
   check();
-  return { view, check, route, local: { conn, definition } };
+  return { view, check, route, local: { conn, definition }, folderProof };
 }
 function receipt(value: any) {
   if (!value || !["accepted", "rejected", "uncertain"].includes(value.status))
@@ -210,11 +231,14 @@ async function authorizeFilesystemOnBinding(
   const pin = bindingPin(view, binding!.contract.selector, prepared.route);
   assertBinding(expected, pin);
   prepared.check();
+  if (prepared.folderProof) proveFolderAccess(access, row.id, args?.rootId,
+    descriptor.effect !== "read" || operation === "filesystem.uploads.get", operation === "filesystem.roots.list");
   if (prepared.remote) {
     const sent = prepared.remote.upgraded ? { ...pin, route: prepared.remote.route } : undefined;
     const response = await requestPeer<{ authorized: true; binding?: BindingPin }>(row.peer_id, access.user.id, "contracts", {
       connection: row.remote_connection_id, action: "authorize", operation, arguments: args, callerScope,
       contract: selector, binding: sent,
+      ...(prepared.remote.ownerFolderRevision ? { ownerFolderRevision: prepared.remote.ownerFolderRevision } : {}),
     }, 120000, signal);
     if (response?.authorized !== true || (sent && !isDeepStrictEqual(response.binding, sent)))
       throw new HttpError(502, "invalid_contract_response");
@@ -274,6 +298,11 @@ async function callContractOnBinding(
   if (filesystem) await checkAccess();
   prepared.check();
   const store = new ContractStore(db);
+  let publication: ReturnType<typeof beginFolderPublication> | undefined;
+  const reservePublication = () => {
+    const live = proveFolderAccess(access, row.id, args.rootId, true);
+    publication = beginFolderPublication(row.id, live, access.principal, input.operation, durable ? key : undefined);
+  };
   if (!readOnly) {
     if (auth.state(row.id).status === "auth_required")
       throw new HttpError(409, "authentication_required");
@@ -281,12 +310,17 @@ async function callContractOnBinding(
       throw badRequest("Idempotency key required");
     if (filesystem && durable && (!input.idempotencyKey || input.idempotencyKey.length > 128))
       throw new HttpError(400, "invalid_idempotency_key");
-    const prior = durable ? store.intent(row.id, key, {
+    const intent = () => store.intent(row.id, key, {
       operation: input.operation,
       arguments: args,
     }, pin.bindingRevision ? sha256(JSON.stringify([
       pin.contract, pin.route, pin.bindingRevision, row.peer_id, row.remote_connection_id, descriptor.policy,
-    ])) : undefined) : null;
+    ])) : undefined, prepared.local && prepared.folderProof ? reservePublication : undefined);
+    let prior = durable ? intent() : null;
+    if (prior?.kind === "existing" && prepared.local && prepared.folderProof && prior.proven) {
+      await recoverFolderReceipt(row.id, key, prepared.check);
+      prior = intent();
+    }
     if (prior?.kind === "existing") {
       prepared.check();
       // Legacy describe and authorize do not attest current mutation authentication.
@@ -322,6 +356,24 @@ async function callContractOnBinding(
     }
   }
   let completed = false;
+  let publicationAuthorized = false;
+  let finishPublication: (() => unknown) | undefined = publication?.finish;
+  const recordOutcome = (outcome: unknown) => {
+    if (!finishPublication) {
+      if (durable) store.receipt(row.id, key, outcome);
+      return;
+    }
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      if (durable) store.receipt(row.id, key, outcome);
+      finishPublication();
+      db.exec("COMMIT");
+      finishPublication = undefined;
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  };
   try {
     let result: any,
       status: 200 | 202 = 200;
@@ -353,6 +405,7 @@ async function callContractOnBinding(
           binding: sent,
           caller,
           ...(filesystem ? { callerScope: scope } : {}),
+          ...(prepared.remote.ownerFolderRevision ? { ownerFolderRevision: prepared.remote.ownerFolderRevision } : {}),
         },
         120000,
         signal,
@@ -368,36 +421,66 @@ async function callContractOnBinding(
       prepared.check();
       const upload = input.operation.startsWith("filesystem.uploads.");
       if (upload) plugins.retainUploadBinding(row.service_id);
+      if (prepared.folderProof && !readOnly && !publication) {
+        reservePublication();
+        finishPublication = publication!.finish;
+      }
       try {
         result = await handler.invoke(args, {
           connection: conn,
           signal,
           idempotencyKey: durable ? key : undefined,
+          ...(publication ? { publicationId: publication.id } : {}),
           ...(filesystem ? { callerScope: scope } : {}),
           checkAccess: async () => {
             if (filesystem) await checkAccess();
             prepared.check();
+            if (!publicationAuthorized) publication?.authorizeDispatch();
+            publicationAuthorized = true;
           },
           request: async (request) => {
             prepared.check();
             return (await execute(access.user, row.id, request, signal, undefined, prepared.check)).response;
           },
         });
+      } catch (error: any) {
+        if (finishPublication) {
+          const rejection = filesystemRejection(error);
+          // A rejected publication can still own a private stage: preparation's
+          // reply or discard may have failed. Retain the admission for verified
+          // recovery even when the client outcome is already definitive.
+          if (durable && (!publicationAuthorized || rejection))
+            store.receipt(row.id, key, rejection ?? { status: "uncertain" });
+        }
+        throw error;
       } finally {
         if (upload) plugins.retainUploadBinding(row.service_id);
       }
     }
     completed = true;
-    if (durable) result = receipt(result);
-    if (filesystem) {
-      await checkAccess();
-      filesystemEnvelope({ status, result }, true);
+    if (prepared.folderProof && input.operation === "filesystem.roots.list") {
+      const proof = proveFolderAccess(access, row.id, undefined, false, true);
+      validate(descriptor.outputSchema, result, true);
+      result = { ...result, items: result.items.filter((item: any) => item.rootId === proof.rootId).map((item: any) => ({
+        ...item, name: proof.label, mode: proof.mode,
+        ...(proof.mode === "read-only" ? {
+          operations: item.operations.filter((operation: string) => legacyOperation(operation)?.operation.effect === "read" && operation !== "filesystem.uploads.get"),
+          capabilities: { ...item.capabilities, renameKinds: [], uploadDispositions: [] },
+        } : {}),
+      })) };
     }
+    if (durable) result = receipt(result);
+    if (filesystem) filesystemEnvelope({ status, result }, true);
     validate(descriptor.outputSchema, result, true);
     if (providerOutputSchema) validate(providerOutputSchema, result, true);
     if (filesystem) filesystemValue(input.operation, result, true, args);
+    const managedPublication = !!finishPublication;
+    if (managedPublication && !publicationAuthorized) throw new HttpError(502, "invalid_contract_response");
+    if (managedPublication && result?.status === "uncertain") status = 202;
+    if (managedPublication && status === 200) recordOutcome(result);
+    if (filesystem) await checkAccess();
     prepared.check();
-    if (durable) store.receipt(row.id, key, result);
+    if (!managedPublication && durable) store.receipt(row.id, key, result);
     return { status, result };
   } catch (error: any) {
     checkBinding();

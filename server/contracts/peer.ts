@@ -1,5 +1,8 @@
 import { legacyOperation } from "./registry.ts";
-import { CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE } from "../peer-protocol.ts";
+import { CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE, OWNER_FOLDER_GRANTS_FEATURE } from "../peer-protocol.ts";
+import { folderPeerGrantRevision, managedFolder, proveFolderAccess } from "../folder-root-access.ts";
+import { receivedFolderBinding, receivedFolderLabel, receivedFolderPeerRevision } from "../received-folder-grants.ts";
+import { peerConnection } from "../peers.ts";
 import { getConnectionRow } from "../connections.ts";
 import { refreshPeerContract } from "./relay.ts";
 import { config } from "../config.ts";
@@ -44,6 +47,30 @@ export async function handleContractPeer(
   const store = new ContractStore(db);
   access.check(connection);
   try {
+    const row = getConnectionRow(access.user.id, connection);
+    const managed = row.peer_id
+      ? peerConnection(row.user_id, row.peer_id, row.remote_connection_id).ownerFolderGrant === true
+      : !!managedFolder(connection);
+    if (managed) {
+      if (!["folder-metadata", "describe", "authorize", "call"].includes(payload.action))
+        throw new HttpError(403, "operation_not_available");
+      if (!access.peerId || !access.ownerFolderEdge || !features.includes(OWNER_FOLDER_GRANTS_FEATURE) ||
+          !features.includes(CONTRACT_BINDINGS_FEATURE)) throw new HttpError(501, "contract_peer_upgrade_required");
+      const revision = row.peer_id
+        ? receivedFolderPeerRevision(row.id, access.peerId, receivedFolderBinding(peerConnection(row.user_id, row.peer_id, row.remote_connection_id)))
+        : folderPeerGrantRevision(connection, access.peerId);
+      if (!revision || ((row.peer_id || payload.action === "folder-metadata" || payload.ownerFolderRevision !== undefined) &&
+          payload.ownerFolderRevision !== revision)) throw new HttpError(403, "operation_not_available");
+      if (payload.action === "folder-metadata") {
+        const upstream = row.peer_id ? await receivedFolderLabel(access, row, signal) : undefined;
+        const label = row.peer_id ? (upstream?.current() ? upstream.label : undefined)
+          : proveFolderAccess(access, connection, undefined, false, true).label;
+        if (!label || signal.aborted) throw new HttpError(403, "operation_not_available");
+        return { revision, label };
+      }
+    } else if (payload.action === "folder-metadata") {
+      throw new HttpError(403, "operation_not_available");
+    }
     const upgraded = features.includes(CONTRACT_BINDINGS_FEATURE);
     if (!upgraded && (payload.binding !== undefined || payload.bindingRoute !== undefined ||
         payload.contract !== undefined || payload.input?.contract !== undefined))

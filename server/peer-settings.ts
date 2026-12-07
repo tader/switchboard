@@ -74,6 +74,14 @@ export function setConnectionShares(userId: string, ref: string, input: unknown)
       for (const id of new Set<string>(credentialIds)) run('INSERT INTO connection_credential_shares(peer_id, connection_id) VALUES (?, ?)', id, row.id);
     }
     for (const grant of all<{peer_id:string}>('SELECT peer_id FROM connection_credential_shares WHERE connection_id = ?', row.id)) if (!unique.includes(grant.peer_id)) run('DELETE FROM connection_credential_shares WHERE connection_id = ? AND peer_id = ?', row.id, grant.peer_id);
+    for (const grant of all<{ peer_id: string }>('SELECT peer_id FROM folder_root_peer_grants WHERE connection_id = ?', row.id)) {
+      if (!unique.includes(grant.peer_id))
+        run('DELETE FROM folder_root_peer_grants WHERE connection_id = ? AND peer_id = ?', row.id, grant.peer_id);
+    }
+    for (const grant of all<{ peer_id: string }>('SELECT peer_id FROM received_folder_peer_grants WHERE connection_id = ?', row.id)) {
+      if (!unique.includes(grant.peer_id))
+        run('DELETE FROM received_folder_peer_grants WHERE connection_id = ? AND peer_id = ?', row.id, grant.peer_id);
+    }
     run('DELETE FROM connection_peer_shares WHERE connection_id = ?', row.id);
     for (const id of unique) run('INSERT INTO connection_peer_shares (peer_id, connection_id) VALUES (?, ?)', id, row.id);
     db.exec('COMMIT');

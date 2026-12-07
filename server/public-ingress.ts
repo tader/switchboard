@@ -9,6 +9,7 @@ import { requestOrigin, type PublicOrigin } from './request-origin.ts';
 import { attachWebSocketProxy } from './websocket-proxy.ts';
 import { accessChanged } from './access-events.ts';
 import { run } from './db.ts';
+import { retireOriginTokens } from './users.ts';
 
 import { SHARING_PROTOCOL, STABLE_ENDPOINT_RECOVERY_CODE, type SharingCapabilities, type SharingStatus } from '../shared/public-sharing.ts';
 export { SHARING_PROTOCOL } from '../shared/public-sharing.ts';
@@ -258,7 +259,7 @@ export class PublicIngress {
       const binding = `${g.origin}#${g.id}`;
       run('DELETE FROM sessions WHERE origin_key = ?', binding);
       run('DELETE FROM oauth_codes WHERE origin_key = ?', binding);
-      run('DELETE FROM api_tokens WHERE origin_key = ?', binding);
+      retireOriginTokens(binding);
       run('UPDATE connect_flows SET expires_at = 0 WHERE origin_key = ?', binding);
       accessChanged();
     }

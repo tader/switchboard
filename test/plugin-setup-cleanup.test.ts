@@ -11,9 +11,9 @@ process.env.SWITCHBOARD_WATCH_PLUGINS = 'false';
 fs.mkdirSync(process.env.SWITCHBOARD_DATA_DIR, { recursive: true });
 fs.mkdirSync(process.env.SWITCHBOARD_BUILTIN_PLUGINS_DIR, { recursive: true });
 const { initKey } = await import('../server/crypto.ts');
-const { initDb } = await import('../server/db.ts');
+const database = await import('../server/db.ts');
 initKey();
-initDb();
+database.initDb();
 const { plugins } = await import('../server/plugins/manager.ts');
 let enter!: () => void, release!: () => void;
 const entered = new Promise<void>((resolve) => (enter = resolve)),
@@ -49,9 +49,13 @@ function listening(port: number) {
 }
 after(async () => {
   release();
-  await plugins.stop();
-  delete (globalThis as any).__pluginSetupCleanupFixture;
-  fs.rmSync(tmp, { recursive: true, force: true });
+  try {
+    await plugins.stop();
+  } finally {
+    database.db.close();
+    delete (globalThis as any).__pluginSetupCleanupFixture;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 test('a timed-out setup disposes its eventual instance without disposing a newer reload', async (t) => {
   plugin('late', 'late');

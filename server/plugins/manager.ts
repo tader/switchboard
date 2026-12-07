@@ -1,3 +1,4 @@
+import { workerProcessIdentity, workerProcessRetired } from './worker-process.ts';
 import { admitContract, fenceContracts, retainUploadBinding } from '../contracts/admission.ts';
 import { browserProfileOwner, pluginBrowserProfiles, registerServiceProfiles, stopBrowserProfiles } from '../browser-profiles.ts';
 import { pluginConnectionPolicies } from '../connection-policies.ts';
@@ -13,7 +14,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { callbackUrl, config } from '../config.ts';
 import { hasConfiguredPeers } from '../peer-settings.ts';
-import { decrypt, encrypt } from '../crypto.ts';
+import { decrypt, encrypt, randomToken } from '../crypto.ts';
 import { all, now, one, run } from '../db.ts';
 import { HttpError, badRequest, notFound } from '../http.ts';
 import type { Field, Logger, PluginContext, PluginInstance, PluginManifest, ServiceDefinition } from './api.ts';
@@ -62,6 +63,7 @@ class PluginManager {
   services = new Map<string, { service: ServiceDefinition; pluginId: string }>();
   private readonly fencedServices = new Map<string, string>();
   private loadCounter = 0;
+  private readonly nativeGenerations = new WeakMap<PluginInstance, string>();
   private queue: Promise<unknown> = Promise.resolve();
   private watchers: fs.FSWatcher[] = [];
   private pendingWatch = new Map<string, NodeJS.Timeout>();
@@ -201,6 +203,13 @@ class PluginManager {
     for (const id of this.order(ids).reverse()) await this.unload(id);
   }
 
+  private async disposeGeneration(id: string, instance: PluginInstance) {
+    const generation = this.nativeGenerations.get(instance);
+    if (generation && !instance.dispose) throw new Error('Native generation requires a retirement callback');
+    await instance.dispose?.();
+    if (generation) run('DELETE FROM plugin_retirement_fences WHERE plugin_id = ? AND generation = ?', id, generation);
+  }
+
   private async unload(id: string) {
     const p = this.plugins.get(id);
     if (!p?.instance) return;
@@ -210,7 +219,7 @@ class PluginManager {
     }
     await stopBrowserProfiles(id);
     try {
-      await p.instance.dispose?.();
+      await this.disposeGeneration(id, p.instance);
     } catch (e: any) {
       this.log(p, 'error', `dispose failed: ${e.message}`);
     }
@@ -223,6 +232,15 @@ class PluginManager {
     const p = this.plugins.get(id);
     if (!p) return;
     p.error = undefined;
+    for (const fence of all<{ generation: string; worker_process: string | null }>(
+      'SELECT generation,worker_process FROM plugin_retirement_fences WHERE plugin_id = ?', id)) {
+      if (fence.worker_process && workerProcessRetired(fence.worker_process))
+        run('DELETE FROM plugin_retirement_fences WHERE plugin_id = ? AND generation = ? AND worker_process = ?',
+          id, fence.generation, fence.worker_process);
+    }
+    if (one('SELECT 1 FROM plugin_retirement_fences WHERE plugin_id = ?', id)) {
+      return this.block(p, 'Previous native generation retirement was not confirmed');
+    }
     if (id === 'switchboard') {
       p.enabled = false; p.status = 'disabled'; p.error = 'Replaced by built-in Peers. Configure sharing in Connections → Sharing.';
       upsertRow(id); run('UPDATE plugins SET enabled = 0 WHERE id = ?', id); return;
@@ -262,7 +280,7 @@ class PluginManager {
     const cleanup = async () => {
       if (!candidate || cleanupStarted) return;
       cleanupStarted = true;
-      try { await candidate.dispose?.(); }
+      try { await this.disposeGeneration(id, candidate); }
       catch (error: any) { this.log(p, 'error', `dispose failed after rejected setup: ${error.message}`); }
     };
     try {
@@ -271,13 +289,18 @@ class PluginManager {
       // directory. Relative imports inside the plugin then resolve to fresh modules too.
       const copy = path.join(runtimeDir(), `${id}-${++this.loadCounter}`);
       fs.cpSync(p.dir, copy, { recursive: true, filter: (src) => !src.split(path.sep).includes('.git') });
+      const generation = p.manifest.retirementMustSucceed === true ? randomToken() : undefined;
+      if (generation) run('INSERT INTO plugin_retirement_fences(plugin_id,generation,worker_process) VALUES(?,?,?)',
+        id, generation, p.manifest.nativeWorkerThreadsOnly === true ? workerProcessIdentity() ?? null : null);
       const mod = await import(pathToFileURL(path.join(copy, path.relative(p.dir, entry))).href);
       const setup = typeof mod.default === 'function' ? mod.default : mod.default?.setup ?? mod.setup;
       if (typeof setup !== 'function') throw new Error('The entry module must export a setup function as default');
 
       const ctx = this.context(p);
       const pending = Promise.resolve(setup(ctx)).then((value) => {
-        candidate = value ?? {};
+        const instance = value ?? {};
+        candidate = instance;
+        if (generation) this.nativeGenerations.set(instance, generation);
         // A timeout does not cancel the factory. Dispose a late result instead
         // of leaving its helpers, listeners and locks outside manager ownership.
         if (abandoned) void cleanup();
@@ -287,10 +310,14 @@ class PluginManager {
       const services = instance.services ?? [];
       for (const s of services) {
         validateService(s);
+        if (s.authMethods.some(method => method.folderDataPlane) && !generation) {
+          throw new Error('Managed folder data requires a predeclared retirement fence');
+        }
         if(s.contracts)validateDefinition(s.contracts);
         const taken = this.services.get(s.id);
         if (taken && taken.pluginId !== id) throw new Error(`Service id "${s.id}" is already provided by plugin "${taken.pluginId}"`);
       }
+      if (generation && !instance.dispose) throw new Error('Native generation requires a retirement callback');
       for (const s of services) {
         s.icon = resolveIcon(s.icon, p.dir);
         this.services.set(s.id, { service: s, pluginId: id });
@@ -475,6 +502,33 @@ class PluginManager {
     });
   }
 
+  folderGeneration(id: string) {
+    const instance = this.plugins.get(id)?.instance;
+    return instance ? this.nativeGenerations.get(instance) : undefined;
+  }
+
+  async recoverFolderPublication(id: string, previous: string, request: { publicationId: string; currentBinding: unknown }, neverDispatched = false) {
+    const p = this.plugins.get(id);
+    const instance = p?.instance;
+    const generation = this.folderGeneration(id);
+    if (!instance?.reconcileFolderPublication || p?.status !== 'active' || !generation || generation === previous) return;
+    if (one('SELECT 1 FROM plugin_retirement_fences WHERE plugin_id = ? AND generation = ?', id, previous)) return;
+    let release: (() => void) | undefined;
+    try {
+      release = admitContract(id);
+      this.checkContractAuthority(id);
+      const result = await instance.reconcileFolderPublication(neverDispatched ? { ...request, neverDispatched: true } : request);
+      if (p.instance !== instance || p.status !== 'active') return;
+      if (result === 'completed') return neverDispatched ? undefined : result;
+      if (result === 'fenced') return result;
+      // The retired generation could not have reached native publication
+      // unless core first persisted the successful final dispatch check.
+      // This settles rejection only: unresolved native cleanup is still owed.
+      if (neverDispatched) return 'not-dispatched';
+    } catch { /* Missing or unverifiable evidence leaves the admission pending. */ }
+    finally { release?.(); }
+  }
+
   get(id: string): PluginRecord {
     const pkg = contractInventory().find(candidate => candidate.manifest.id === id);
     if (pkg) return this.packageRecord(pkg);
@@ -484,11 +538,15 @@ class PluginManager {
   }
 
   service(id: string) {
+    return this.serviceOwner(id)?.service;
+  }
+
+  serviceOwner(id: string) {
     const owner = this.services.get(id);
     if (!owner) return;
     try { this.checkContractAuthority(owner.pluginId); }
     catch { return; }
-    return owner.service;
+    return owner;
   }
 
   private checkContractAuthority(id: string) {

@@ -1,3 +1,9 @@
+import { approveReceivedFolderPeer, approveReceivedFolderToken, receivedFolderLabel } from '../received-folder-grants.ts';
+import { approveFolderPeer, approveFolderToken, recoverFolderAccessChange } from '../folder-root-access.ts';
+import { getFolderAccessChange, listFolderAccessChanges } from '../folder-access-changes.ts';
+import {
+  browseFolderDraft, cancelFolderDraft, folderMutationStatus, folderSettingsActor, openFolderDraft, renewFolderMutation, saveFolderSettings,
+} from '../connection-folder-settings.ts';
 import { readOutput } from '../activity-output.ts';
 import { listBrowserProfiles, renameBrowserProfile } from '../browser-profiles.ts';
 import { contracts } from '../contracts/routes.ts';
@@ -9,7 +15,7 @@ import { Hono, type Context } from 'hono';
 import { type Env, assertConnectionAccess, identify, requireFullAccess, requireUser } from '../auth.ts';
 import { config } from '../config.ts';
 import {
-  cancelFlow, completeFromPaste, completeRedirect, deleteConnection, getConnectionRow, listConnections, listServices, loadConnection, pollDevice, renameConnection, startConnect,
+  cancelFlow, completeFromPaste, completeRedirect, deleteConnection, getConnectionRow, listConnections, listServices, loadConnection, toView, pollDevice, renameConnection, startConnect,
 } from '../connections.ts';
 import { decrypt, randomId } from '../crypto.ts';
 import { all, now, one, run } from '../db.ts';
@@ -19,7 +25,7 @@ import { type CallInput, envelope, execute, issueToken, passThrough } from '../p
 import { auditFacets, auditHistogram, callerFrom, getAudit, queryAudit } from '../audit.ts';
 import { getDoc, guidesByService, listDocs } from '../docs.ts';
 import { listPeers, requestPeer } from '../peers.ts';
-import { connectionShares, setConnectionShares, setConnectionPeerShare, sharingMatrix } from '../peer-settings.ts';
+import { peersChanged, connectionShares, setConnectionShares, setConnectionPeerShare, sharingMatrix } from '../peer-settings.ts';
 import { mcpClientMetadata } from '../mcp-auth.ts';
 import { executeMcp, validateMcpInput, type McpInput, type McpOperation } from '../provider-mcp.ts';
 
@@ -53,13 +59,60 @@ api.put('/connections/:ref/shares', requireFullAccess, async (c) => c.json(setCo
 api.get('/browser-profiles', requireFullAccess, c => { listConnections(c.get('user').id); return c.json(listBrowserProfiles(c.get('user').id)); });
 api.patch('/browser-profiles/:id', requireFullAccess, async c => c.json(renameBrowserProfile(c.get('user').id, c.req.param('id'), (await c.req.json()).name)));
 
-api.get('/connections', (c) => c.json(listConnections(c.get('user').id, c.get('token')?.connectionIds).map(view => c.get('token')?.connectionIds && view.credential ? { ...view, credential: null, reusable: false, canIssueToken: false } : view)));
+async function connectionLabel(c: Context<Env>, id: string) {
+  const access = websocketAccess(c);
+  const row = one<{ id: string; user_id: string; peer_id: string; remote_connection_id: string }>(
+    'SELECT id,user_id,peer_id,remote_connection_id FROM connections WHERE id = ? AND user_id = ? AND peer_id IS NOT NULL',
+    id, access.user.id,
+  );
+  return row ? receivedFolderLabel(access, row, c.req.raw.signal) : undefined;
+}
 
-api.get('/connections/:ref', (c) => {
-  const row = getConnectionRow(c.get('user').id, c.req.param('ref'));
+function serializeConnection(c: Context<Env>, row: any, evidence: Awaited<ReturnType<typeof connectionLabel>>) {
+  const view = toView(row);
+  if (view.peer && evidence?.current())
+    return { ...view, displayLabel: evidence.label, status: 'ok' as const, statusMessage: null,
+      peer: { ...view.peer, connectionName: evidence.label } };
+  if (c.get('token')?.connectionIds) {
+    delete view.browserProfile;
+    if (view.credential) return { ...view, credential: null, reusable: false, canIssueToken: false };
+  }
+  return view;
+}
+
+function revalidateConnectionCaller(c: Context<Env>, userId: string) {
+  if (!identify(c) || c.get('user').id !== userId) throw new HttpError(401, 'Sign in or pass an API token');
+}
+
+api.get('/connections', async c => {
+  c.header('cache-control', 'no-store');
+  const userId = c.get('user').id;
+  const views = listConnections(userId, c.get('token')?.connectionIds);
+  const evidence = new Map<string, Awaited<ReturnType<typeof connectionLabel>>>();
+  for (let offset = 0; offset < views.length; offset += 8)
+    await Promise.all(views.slice(offset, offset + 8).map(async view => {
+      if (view.peer) evidence.set(view.id, await connectionLabel(c, view.id));
+    }));
+  revalidateConnectionCaller(c, userId);
+  const scope = c.get('token')?.connectionIds;
+  return c.json(views.flatMap(view => {
+    if (scope && !scope.includes(view.id)) return [];
+    const row = one('SELECT * FROM connections WHERE id = ? AND user_id = ?', view.id, userId);
+    return row ? [serializeConnection(c, row, evidence.get(view.id))] : [];
+  }));
+});
+
+api.get('/connections/:ref', async c => {
+  c.header('cache-control', 'no-store');
+  const userId = c.get('user').id;
+  const row = getConnectionRow(userId, c.req.param('ref'));
   assertConnectionAccess(c, row.id);
-  const view = listConnections(c.get('user').id, c.get('token')?.connectionIds).find(view => view.id === row.id)!;
-  return c.json(c.get('token')?.connectionIds && view.credential ? { ...view, credential: null, reusable: false, canIssueToken: false } : view);
+  const evidence = row.peer_id ? await connectionLabel(c, row.id) : undefined;
+  revalidateConnectionCaller(c, userId);
+  assertConnectionAccess(c, row.id);
+  const current = one('SELECT * FROM connections WHERE id = ? AND user_id = ?', row.id, userId);
+  if (!current) throw notFound();
+  return c.json(serializeConnection(c, current, evidence));
 });
 
 // POST keeps argument values out of query strings and requires same-origin cookie requests.
@@ -148,8 +201,70 @@ function isLoopbackBrowserRequest(c: Context<Env>): boolean {
   } catch { return false; }
 }
 
+api.use('/connection-folder-drafts/*', async (c, next) => {
+  c.header('cache-control', 'no-store');
+  await next();
+});
+api.post('/connection-folder-drafts', requireFullAccess, async c => {
+  c.header('cache-control', 'no-store');
+  return c.json(await openFolderDraft(folderSettingsActor(c), await c.req.json()), 201);
+});
+api.post('/connection-folder-drafts/:id/browse', requireFullAccess, async c =>
+  c.json(await browseFolderDraft(folderSettingsActor(c), c.req.param('id'), await c.req.json())));
+api.post('/connection-folder-drafts/:id/mutation', requireFullAccess, c =>
+  c.json(renewFolderMutation(folderSettingsActor(c), c.req.param('id'))));
+api.delete('/connection-folder-drafts/:id', requireFullAccess, c =>
+  c.json(cancelFolderDraft(folderSettingsActor(c), c.req.param('id'))));
+api.get('/connection-folder-access-changes', requireFullAccess, c => {
+  c.header('cache-control', 'no-store');
+  return c.json(listFolderAccessChanges(folderSettingsActor(c).userId, c.req.query('cursor')));
+});
+api.post('/connection-folder-access-changes/:id/confirm', requireFullAccess, async c => {
+  const request = await c.req.json<{ affectedRevision?: string }>();
+  if (typeof request?.affectedRevision !== 'string') throw badRequest('Affected revision required');
+  return c.json(await recoverFolderAccessChange(folderSettingsActor(c).userId, c.req.param('id'), request.affectedRevision, () => { folderSettingsActor(c); }));
+});
+api.put('/connections/:ref/folder-peer-grants/:peerId', requireFullAccess, async c => {
+  const request = await c.req.json<{ mode?: string | null }>();
+  const actor = folderSettingsActor(c);
+  const target = getConnectionRow(actor.userId, c.req.param('ref'));
+  if (target.peer_id) {
+    const changed = approveReceivedFolderPeer(actor.userId, target, c.req.param('peerId'), request?.mode);
+    peersChanged();
+    return c.json(changed);
+  }
+  return c.json(approveFolderPeer(actor.userId, target.id, c.req.param('peerId'), request?.mode));
+});
+api.put('/connections/:ref/folder-received-token-grants/:tokenId', requireFullAccess, async c => {
+  const request = await c.req.json<{ mode?: string | null }>();
+  const actor = folderSettingsActor(c);
+  const target = getConnectionRow(actor.userId, c.req.param('ref'));
+  return c.json(approveReceivedFolderToken(actor.userId, target, c.req.param('tokenId'), request?.mode));
+});
+api.put('/connections/:ref/folder-token-grants/:tokenId', requireFullAccess, async c => {
+  const request = await c.req.json<{ mode?: string | null }>();
+  const actor = folderSettingsActor(c);
+  const target = getConnectionRow(actor.userId, c.req.param('ref'));
+  return c.json(approveFolderToken(actor.userId, target.id, c.req.param('tokenId'), request?.mode));
+});
+
+api.get('/connection-folder-access-changes/:id', requireFullAccess, c => {
+  c.header('cache-control', 'no-store');
+  const change = getFolderAccessChange(folderSettingsActor(c).userId, c.req.param('id'));
+  if (!change) throw notFound('Access change not found');
+  return c.json(change);
+});
+api.get('/connection-folder-mutations/:id', requireFullAccess, c => {
+  c.header('cache-control', 'no-store');
+  return c.json(folderMutationStatus(folderSettingsActor(c), c.req.param('id')));
+});
+
 api.post('/connections', requireFullAccess, async (c) => {
   const body = await c.req.json();
+  if (body && Object.hasOwn(body, 'folderSettings')) {
+    return c.json(await saveFolderSettings(folderSettingsActor(c), { serviceId: body.service, methodId: body.method },
+      body.folderSettings, body.name));
+  }
   const result = await startConnect(c.get('user'), body, {
     localBrowserRequest: isLoopbackBrowserRequest(c),
     consoleSession: Boolean(c.get('sessionToken')),
@@ -160,6 +275,10 @@ api.post('/connections', requireFullAccess, async (c) => {
 
 api.post('/connections/:ref/reconnect', requireFullAccess, async (c) => {
   const body = await c.req.json().catch(() => ({}));
+  if (body && Object.hasOwn(body, 'folderSettings')) {
+    const row = getConnectionRow(c.get('user').id, c.req.param('ref'));
+    return c.json(await saveFolderSettings(folderSettingsActor(c), { connectionId: row.id }, body.folderSettings, body.name));
+  }
   const result = await startConnect(c.get('user'), { ...body, connection: c.req.param('ref') });
   if ('stage' in result) return c.json(result, result.stage === 'denied' ? 403 : 503);
   return c.json(result);
@@ -171,8 +290,8 @@ api.patch('/connections/:ref', requireFullAccess, async (c) => {
 });
 
 api.delete('/connections/:ref', requireFullAccess, async (c) => {
-  await deleteConnection(c.get('user').id, c.req.param('ref'));
-  return c.json({ ok: true });
+  const result = await deleteConnection(c.get('user').id, c.req.param('ref'), () => { folderSettingsActor(c); });
+  return c.json({ ok: true, ...result });
 });
 
 const tokenHandler = async (c: Context<Env>) => {
