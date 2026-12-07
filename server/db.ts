@@ -447,6 +447,10 @@ const migrations: string[] = [
      SELECT c.id, a.id FROM folder_access_changes c
      JOIN folder_publication_admissions a ON a.connection_id = c.connection_id
      WHERE c.confirmed_at IS NULL;`,
+  `ALTER TABLE folder_publication_admissions ADD COLUMN root_id TEXT;
+   ALTER TABLE folder_publication_admissions ADD COLUMN incarnation TEXT;
+   ALTER TABLE folder_publication_admissions ADD COLUMN provider_id TEXT;
+   ALTER TABLE folder_publication_admissions ADD COLUMN binding_enc TEXT;`,
 ];
 
 export function initDb() {

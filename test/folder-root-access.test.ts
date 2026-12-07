@@ -13,7 +13,7 @@ test('direct owner grants fence revocation against native publication and old re
   process.env.SWITCHBOARD_SHARED_CONTRACTS = '1';
   const database = await import('../server/db.ts');
   const { initKey, encrypt } = await import('../server/crypto.ts');
-  const { createUser, createSession, createToken, updateToken } = await import('../server/users.ts');
+  const { createUser, createSession, createToken, updateToken, deleteToken } = await import('../server/users.ts');
   const { plugins } = await import('../server/plugins/manager.ts');
   const { api } = await import('../server/routes/connections.ts');
   const { HttpError } = await import('../server/http.ts');
@@ -49,17 +49,22 @@ test('direct owner grants fence revocation against native publication and old re
     const result = await list(args, ctx) as { items: { rootId: string; name: string }[] };
     return { ...result, items: result.items.map((row: any) => row.rootId === 'rw' ? { ...row, rootId, name: 'sensitive-basename' } : row) };
   };
-  let malformed = false;
+  let outcomeOverride: string | undefined;
   let beforeFinalCheck: (() => Promise<void>) | undefined;
   let afterFinalCheck: (() => Promise<void>) | undefined;
   const create = native.definition.operations['filesystem.files.create'];
   const invoke = create.invoke;
   const authorize = create.authorize!;
   create.invoke = async (args, ctx) => {
+    assert.match(ctx.publicationId ?? '', /^[a-f0-9]{64}$/);
+    const admission = database.one('SELECT root_id, provider_id, incarnation, binding_enc, receipt_key FROM folder_publication_admissions WHERE id = ?', ctx.publicationId);
+    assert.equal(admission.root_id, rootId);
+    assert.equal(admission.provider_id, 'fixture-owner');
+    assert.ok(admission.incarnation && admission.binding_enc && admission.receipt_key);
     const result = await invoke({ ...args, rootId: 'rw' }, {
       ...ctx, async checkAccess() { await beforeFinalCheck?.(); await ctx.checkAccess?.(); await afterFinalCheck?.(); },
     });
-    return malformed ? { status: 'invalid' } : result;
+    return outcomeOverride ? { status: outcomeOverride } : result;
   };
   create.authorize = (args, ctx) => authorize({ ...args, rootId: 'rw' }, ctx);
   const id = 'managed-connection';
@@ -162,11 +167,41 @@ test('direct owner grants fence revocation against native publication and old re
 
   afterFinalCheck = undefined;
   assert.equal((await grant('read-write')).status, 200);
-  malformed = true;
+  outcomeOverride = 'uncertain';
+  const uncertain = { status: 202, data: { status: 'uncertain' } };
+  assert.deepEqual(await publish('uncertain-native-reply'), uncertain);
+  const effectsBeforeReplay = native.counters.effects;
+  assert.deepEqual(await publish('uncertain-native-reply'), uncertain);
+  assert.equal(native.counters.effects, effectsBeforeReplay);
+  outcomeOverride = 'invalid';
   assert.deepEqual(await publish('malformed-after-effect'), { status: 202, data: { status: 'uncertain' } });
   const { data: { accessChange } } = await grant('read-only');
   database.db.close();
   database.initDb();
   assert.deepEqual((await call(`/connection-folder-access-changes/${accessChange.id}/confirm`, 'POST',
     { affectedRevision: accessChange.affectedRevision })).data, { state: 'pending' });
+
+  assert.equal((await grant('read-write')).status, 200);
+  deleteToken(owner.id, token.token.id);
+  const tokenDeletion = database.one("SELECT id, affected_revision FROM folder_access_changes WHERE kind='reduce' ORDER BY rowid DESC LIMIT 1");
+  const confirm = (change: { id: string; affected_revision: string }) =>
+    call(`/connection-folder-access-changes/${change.id}/confirm`, 'POST', { affectedRevision: change.affected_revision });
+  assert.deepEqual((await confirm(tokenDeletion)).data, { state: 'pending' });
+
+  const method = plugins.services.get('fixture')!.service.authMethods[0];
+  method.beforeDelete = async () => { throw new HttpError(503, 'cleanup interrupted'); };
+  assert.equal((await call(`/connections/${id}`, 'DELETE')).status, 503);
+  const disconnect = database.one("SELECT id, affected_revision FROM folder_access_changes WHERE kind='disconnect'");
+  database.run('UPDATE folder_connection_settings SET revision = ? WHERE connection_id = ?', 'intervening-edit', id);
+  database.run('DELETE FROM folder_access_change_admissions WHERE change_id = ?', disconnect.id);
+  database.db.close();
+  database.initDb();
+  assert.deepEqual((await confirm(disconnect)).data, { state: 'pending' });
+  method.beforeDelete = undefined;
+  assert.equal((await call(`/connections/${id}`, 'DELETE')).data.accessChange.id, disconnect.id);
+  assert.ok(database.one('SELECT 1 FROM folder_access_change_admissions WHERE change_id = ?', disconnect.id));
+  assert.ok(database.one('SELECT binding_enc FROM folder_publication_admissions WHERE connection_id = ?', id).binding_enc);
+  assert.deepEqual((await confirm(disconnect)).data, { state: 'pending' });
+  database.run('DELETE FROM folder_publication_admissions WHERE connection_id = ?', id);
+  assert.deepEqual((await confirm(disconnect)).data, { state: 'confirmed' });
 });

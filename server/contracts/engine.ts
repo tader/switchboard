@@ -402,15 +402,19 @@ async function callContractOnBinding(
       prepared.check();
       const upload = input.operation.startsWith("filesystem.uploads.");
       if (upload) plugins.retainUploadBinding(row.service_id);
+      let publicationId: string | undefined;
       if (prepared.folderProof && !readOnly) {
         const live = proveFolderAccess(access, row.id, args.rootId, true);
-        finishPublication = beginFolderPublication(row.id, live.revision, access.principal, input.operation, durable ? key : undefined);
+        const publication = beginFolderPublication(row.id, live, access.principal, input.operation, durable ? key : undefined);
+        publicationId = publication.id;
+        finishPublication = publication.finish;
       }
       try {
         result = await handler.invoke(args, {
           connection: conn,
           signal,
           idempotencyKey: durable ? key : undefined,
+          ...(publicationId ? { publicationId } : {}),
           ...(filesystem ? { callerScope: scope } : {}),
           checkAccess: async () => {
             if (filesystem) await checkAccess();
@@ -451,7 +455,8 @@ async function callContractOnBinding(
     if (filesystem) filesystemValue(input.operation, result, true, args);
     const managedPublication = !!finishPublication;
     if (managedPublication && !publicationAuthorized) throw new HttpError(502, "invalid_contract_response");
-    if (managedPublication && status === 200 && result?.status !== "uncertain") recordOutcome(result);
+    if (managedPublication && result?.status === "uncertain") status = 202;
+    if (managedPublication && status === 200) recordOutcome(result);
     if (filesystem) await checkAccess();
     prepared.check();
     if (!managedPublication && durable) store.receipt(row.id, key, result);

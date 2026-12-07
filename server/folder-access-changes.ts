@@ -1,5 +1,5 @@
 import { randomToken } from './crypto.ts';
-import { all, now, one, run } from './db.ts';
+import { all, db, now, one, run } from './db.ts';
 import { HttpError } from './http.ts';
 
 const disconnecting = new Set<string>();
@@ -56,8 +56,23 @@ export function getFolderAccessChange(userId: string, id: string) {
 
 /** A failed or interrupted disconnect retries the existing access-change record. */
 export function beginFolderDisconnect(userId: string, connectionId: string, label: string, affectedRevision: string, directOnly = false) {
-  const change = one<AccessChangeRow>(`${select}
-    AND connection_id = ? AND kind = 'disconnect' AND confirmed_at IS NULL ORDER BY created_at DESC LIMIT 1`,
-    userId, connectionId);
-  return change ? { ...change, state: 'pending' as const } : recordFolderAccessChange(userId, connectionId, label, 'disconnect', affectedRevision, directOnly);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const change = one<AccessChangeRow>(`${select}
+      AND connection_id = ? AND kind = 'disconnect' AND confirmed_at IS NULL ORDER BY created_at DESC LIMIT 1`,
+      userId, connectionId);
+    const result = change
+      ? { ...change, state: 'pending' as const }
+      : recordFolderAccessChange(userId, connectionId, label, 'disconnect', affectedRevision, directOnly);
+    if (change) {
+      // Recover snapshots from older builds that could commit the marker alone.
+      run(`INSERT OR IGNORE INTO folder_access_change_admissions(change_id,admission_id)
+        SELECT ?, id FROM folder_publication_admissions WHERE connection_id = ?`, change.id, connectionId);
+    }
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
 }

@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { randomToken } from './crypto.ts';
 import { db, now, one, run } from './db.ts';
 import { assertFolderConnected, recordFolderAccessChange } from './folder-access-changes.ts';
@@ -88,23 +89,29 @@ export function proveFolderAccess(access: WebSocketAccess, connectionId: string,
 }
 
 /** Insert before invoking native work. Ambiguous publication deliberately keeps its record. */
-export function beginFolderPublication(connectionId: string, revision: string, principal: string, operation: string, receiptKey?: string) {
+export function beginFolderPublication(connectionId: string, proof: ReturnType<typeof proveFolderAccess>, principal: string, operation: string, receiptKey?: string) {
   assertFolderConnected(connectionId);
-  if (managedFolder(connectionId)?.revision !== revision) throw new HttpError(409, 'folder_settings_conflict');
-  const id = randomToken();
-  run(`INSERT INTO folder_publication_admissions(id,connection_id,revision,principal,operation,receipt_key)
-    VALUES(?,?,?,?,?,?)`, id, connectionId, revision, principal, operation, receiptKey ?? null);
-  return () => run('DELETE FROM folder_publication_admissions WHERE id = ?', id);
+  const id = randomBytes(32).toString('hex');
+  const inserted = run(`INSERT INTO folder_publication_admissions
+      (id,connection_id,revision,principal,operation,receipt_key,root_id,incarnation,provider_id,binding_enc)
+    SELECT ?, c.id, f.revision, ?, ?, ?, f.root_id, ?, f.provider_id, c.credentials_enc
+    FROM connections c JOIN folder_connection_settings f ON f.connection_id = c.id
+    WHERE c.id = ? AND f.root_id = ? AND f.revision = ?`,
+    id, principal, operation, receiptKey ?? null, proof.incarnation, connectionId, proof.rootId, proof.revision);
+  if (!inserted.changes) throw new HttpError(409, 'folder_settings_conflict');
+  return { id, finish: () => run('DELETE FROM folder_publication_admissions WHERE id = ?', id) };
 }
 
 export function confirmFolderAccessChange(userId: string, id: string, affectedRevision: string) {
-  const change = one<{ connection_id: string; affected_revision: string | null; confirmed_at: number | null; direct_only: number }>(
-    'SELECT connection_id,affected_revision,confirmed_at,direct_only FROM folder_access_changes WHERE id = ? AND user_id = ?', id, userId,
+  const change = one<{ connection_id: string; affected_revision: string | null; confirmed_at: number | null; direct_only: number; kind: string }>(
+    'SELECT connection_id,affected_revision,confirmed_at,direct_only,kind FROM folder_access_changes WHERE id = ? AND user_id = ?', id, userId,
   );
   if (!change) throw notFound('Access change not found');
   if (!change.direct_only) throw new HttpError(409, 'folder_confirmation_unavailable');
   if (change.affected_revision !== affectedRevision) throw new HttpError(409, 'folder_settings_conflict');
-  if (managedFolder(change.connection_id)?.revision === affectedRevision ||
+  if ((change.kind === 'disconnect' && (one('SELECT 1 FROM connections WHERE id = ?', change.connection_id) ||
+      one('SELECT 1 FROM folder_publication_admissions WHERE connection_id = ?', change.connection_id))) ||
+      managedFolder(change.connection_id)?.revision === affectedRevision ||
       one('SELECT 1 FROM folder_access_change_admissions WHERE change_id = ?', id)) {
     return { state: 'pending' as const };
   }

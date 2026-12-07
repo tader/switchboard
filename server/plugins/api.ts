@@ -476,6 +476,8 @@ export interface ContractContext {
   checkAccess?(): Promise<void>;
   /** Core write intent key; absent for reads. Reuse when calling a nested durable write ledger. */
   idempotencyKey?:string;
+  /** Core's durable admission ID for managed folder writes. Use the same ID for native recovery. */
+  publicationId?: string;
   /** Bound to this connection; uses Switchboard's normal authorization/host checks. */
   request(input: ContractRequest): Promise<Response>;
 }
