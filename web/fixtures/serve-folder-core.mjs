@@ -1,4 +1,5 @@
 // Run from the repository with Node 24 after building web/: node web/fixtures/serve-folder-core.mjs
+// Pass --paged-access-changes to seed an older pending disconnect behind one full page.
 import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { Hono } from 'hono';
@@ -20,11 +21,19 @@ try {
   const { api } = await import('../../server/routes/connections.ts');
   const { HttpError } = await import('../../server/http.ts');
   const { startFolderSettingsCleanup } = await import('../../server/connection-folder-settings.ts');
+  const { recordFolderAccessChange } = await import('../../server/folder-access-changes.ts');
   initKey();
   database.initDb();
 
   const owner = createUser('fixture-owner', 'user');
   setPassword(owner.id, 'fixture-password');
+  if (process.argv.includes('--paged-access-changes')) {
+    const earlier = recordFolderAccessChange(owner.id, 'fixture-removed', 'Earlier removed folder', 'disconnect', 'fixture-earlier');
+    database.run('UPDATE folder_access_changes SET created_at = ? WHERE id = ?', 1, earlier.id);
+    for (let index = 1; index <= 200; index++) {
+      recordFolderAccessChange(owner.id, `fixture-newer-${index}`, `Newer folder ${index}`, 'reduce', 'fixture-newer');
+    }
+  }
   const location = 'fixture-root';
   const leaf = 'fixture-leaf';
   const path = '/Storage/Confidential-project-source';

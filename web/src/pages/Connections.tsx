@@ -7,7 +7,7 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router';
 import { BookOpen, Code2, ExternalLink, FileKey, History, KeyRound, Laptop, LayoutGrid, List, LockKeyhole, MoreHorizontal, Pencil, Plug, Plus, RefreshCw, Search, Server, ShieldCheck, SquareTerminal, Trash2, Unlock } from 'lucide-react';
 import { ConnectionSharing } from '../components/ConnectionSharing';
-import { ApiError, api, folderAccessChange, type BrowserProfile, type Connection, type FlowResult, type FolderAccessChange, type PendingFlowResult, type Service } from '../api';
+import { ApiError, api, folderAccessChange, listFolderAccessChanges, type BrowserProfile, type Connection, type FlowResult, type FolderAccessChange, type PendingFlowResult, type Service } from '../api';
 import { useSession } from '../auth';
 import { FieldsForm, initialValues } from '../components/forms';
 import {
@@ -17,7 +17,13 @@ import { ago, cx, useResource } from '../lib';
 
 const connectionLinkId = (id: string) => `connection-link-${id}`;
 const accessChangeId = (id: string) => `folder-access-change-${id}`;
-
+function mergeAccessChanges(previous: FolderAccessChange[], changes: FolderAccessChange[]) {
+  const byId = new Map(previous.map(change => [change.id, change]));
+  for (const change of changes) {
+    if (byId.get(change.id)?.state !== 'confirmed') byId.set(change.id, change);
+  }
+  return [...byId.values()].sort((left, right) => right.createdAt - left.createdAt);
+}
 
 export function Connections() {
   const toast = useToast();
@@ -37,17 +43,15 @@ export function Connections() {
   const [highlight, setHighlight] = useState<string | null>(null);
   const [focusTarget, setFocusTarget] = useState<string>();
   const [accessChanges, setAccessChanges] = useState<FolderAccessChange[]>([]);
-  const accessFeed = useResource(() => api<FolderAccessChange[]>('/connection-folder-access-changes', { cache: 'no-store' }));
+  const accessFeed = useResource(() => listFolderAccessChanges());
+  const [accessCursor, setAccessCursor] = useState<string>();
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
+  const [earlierError, setEarlierError] = useState(false);
   useEffect(() => {
-    const changes = accessFeed.data;
-    if (!changes) return;
-    setAccessChanges(previous => {
-      const byId = new Map(previous.map(change => [change.id, change]));
-      for (const change of changes) {
-        if (byId.get(change.id)?.state !== 'confirmed') byId.set(change.id, change);
-      }
-      return [...byId.values()].sort((left, right) => right.createdAt - left.createdAt);
-    });
+    const page = accessFeed.data;
+    if (!page) return;
+    setAccessChanges(previous => mergeAccessChanges(previous, page.changes));
+    setAccessCursor(page.nextCursor);
   }, [accessFeed.data]);
   const [checkingAccess, setCheckingAccess] = useState<string>();
   const [accessError, setAccessError] = useState<string>();
@@ -102,11 +106,25 @@ export function Connections() {
   }, [focusTarget, connect, connections.data, view, params]);
 
   function recordAccessChange(change: FolderAccessChange) {
-    setAccessChanges(previous => {
-      const existing = previous.find(item => item.id === change.id);
-      if (existing?.state === 'confirmed' || existing?.state === change.state) return previous;
-      return existing ? previous.map(item => item === existing ? change : item) : [change, ...previous];
-    });
+    setAccessChanges(previous => mergeAccessChanges(previous, [change]));
+  }
+
+  async function loadEarlierAccessChanges(control: HTMLButtonElement) {
+    if (!accessCursor || loadingEarlier) return;
+    setLoadingEarlier(true);
+    setEarlierError(false);
+    try {
+      const page = await listFolderAccessChanges(accessCursor);
+      const knownIds = new Set(accessChanges.map(item => item.id));
+      const firstAdded = page.changes.find(change => !knownIds.has(change.id));
+      setAccessChanges(previous => mergeAccessChanges(previous, page.changes));
+      setAccessCursor(page.nextCursor);
+      if (document.activeElement === control && firstAdded) setFocusTarget(accessChangeId(firstAdded.id));
+    } catch {
+      setEarlierError(true);
+    } finally {
+      setLoadingEarlier(false);
+    }
   }
 
   async function checkAccessChange(change: FolderAccessChange, control: HTMLButtonElement) {
@@ -213,6 +231,11 @@ export function Connections() {
           </Button>}
           {accessError === change.id && <p role="alert">Could not check access status. Try again.</p>}
         </Card>)}
+        {earlierError && <p role="alert">Could not load earlier access changes. Try again.</p>}
+        {accessCursor && <Button size="sm" aria-disabled={loadingEarlier}
+          onClick={event => void loadEarlierAccessChanges(event.currentTarget)}>
+          {loadingEarlier ? 'Loading earlier access changes…' : 'Load earlier access changes'}
+        </Button>}
       </section>}
       {loading ? (
         <div className="flex justify-center py-20">

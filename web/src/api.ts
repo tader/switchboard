@@ -41,6 +41,7 @@ export interface FolderAccessChange {
   label: string;
   kind: 'reduce' | 'replace' | 'disconnect';
   createdAt: number;
+  affectedRevision?: string | null;
   state: 'pending' | 'confirmed';
 }
 
@@ -49,6 +50,13 @@ export type FolderMutationReceipt = { state: 'unknown' | 'uncommitted' }
 
 export function folderMutationReceipt(mutationId: string) {
   return api<FolderMutationReceipt>(`/connection-folder-mutations/${encodeURIComponent(mutationId)}`, { cache: 'no-store' });
+}
+
+export function listFolderAccessChanges(cursor?: string) {
+  const query = cursor === undefined ? '' : `?${new URLSearchParams({ cursor })}`;
+  return api<{ changes: FolderAccessChange[]; nextCursor?: string }>(
+    `/connection-folder-access-changes${query}`, { cache: 'no-store' },
+  );
 }
 
 export function folderAccessChange(id: string) {

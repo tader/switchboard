@@ -71,7 +71,14 @@ window.fetch = async (input, init) => {
   const body = request.method === 'POST' ? await request.json() : {};
   if (path === '/api/services') return json([service, ordinary]);
   if (path === '/api/browser-profiles') return json([]);
-  if (path === '/api/connection-folder-access-changes') return json([...accessChanges.values()]);
+  if (path === '/api/connection-folder-access-changes') {
+    const changes = [...accessChanges.values()].reverse();
+    const cursor = url.searchParams.get('cursor');
+    const after = changes.findIndex(change => change.id === cursor);
+    if (cursor && after === -1) return json({ error: 'Access change cursor not found' }, 404);
+    const page = changes.slice(after + 1, after + 3);
+    return json({ changes: page, nextCursor: changes.length > after + 3 ? page.at(-1)?.id : undefined });
+  }
   if (path.startsWith('/api/connection-folder-access-changes/')) {
     const change = accessChanges.get(path.split('/').at(-1)!);
     if (!change) return json({ error: 'Access change not found' }, 404);
