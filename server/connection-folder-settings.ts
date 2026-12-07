@@ -1,3 +1,4 @@
+import { connectionCatalogueChanged } from './connection-events.ts';
 import type { Context } from 'hono';
 import type { Env } from './auth.ts';
 import { onAccessChange } from './access-events.ts';
@@ -309,6 +310,11 @@ export async function saveFolderSettings(actor: Actor, target: Omit<Target, 'rev
   draft.busy = true;
   draft.armedDigest = digest;
   let prepared: Awaited<ReturnType<FolderSettings['prepare']>> | undefined;
+  function releasePrepared() {
+    const pin = prepared;
+    prepared = undefined;
+    try { pin?.release(); } catch { /* The database outcome is already determined. */ }
+  }
   try {
     const current = draft.connectionId ? saved(actor, draft.connectionId) : undefined;
     const prepareInput = selection ? { selection: selection.value } : current && write && !current.allow_write
@@ -362,10 +368,12 @@ export async function saveFolderSettings(actor: Actor, target: Omit<Target, 'rev
       try { draftFor(actor, key); } catch {}
       throw error;
     }
+    releasePrepared();
     discard(key, false);
+    connectionCatalogueChanged();
     return result;
   } finally {
-    try { prepared?.release(); } catch { /* The database outcome is already determined. */ }
+    releasePrepared();
     draft.busy = false;
   }
 }

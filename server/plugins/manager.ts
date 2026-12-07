@@ -13,7 +13,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { callbackUrl, config } from '../config.ts';
 import { hasConfiguredPeers } from '../peer-settings.ts';
-import { decrypt, encrypt } from '../crypto.ts';
+import { decrypt, encrypt, randomToken } from '../crypto.ts';
 import { all, now, one, run } from '../db.ts';
 import { HttpError, badRequest, notFound } from '../http.ts';
 import type { Field, Logger, PluginContext, PluginInstance, PluginManifest, ServiceDefinition } from './api.ts';
@@ -62,6 +62,7 @@ class PluginManager {
   services = new Map<string, { service: ServiceDefinition; pluginId: string }>();
   private readonly fencedServices = new Map<string, string>();
   private loadCounter = 0;
+  private readonly nativeGenerations = new WeakMap<PluginInstance, string>();
   private queue: Promise<unknown> = Promise.resolve();
   private watchers: fs.FSWatcher[] = [];
   private pendingWatch = new Map<string, NodeJS.Timeout>();
@@ -201,6 +202,21 @@ class PluginManager {
     for (const id of this.order(ids).reverse()) await this.unload(id);
   }
 
+  private fenceGeneration(id: string, instance: PluginInstance) {
+    if (!instance.retirementMustSucceed || this.nativeGenerations.has(instance)) return;
+    if (!instance.dispose) throw new Error('Native generation requires a retirement callback');
+    const generation = randomToken();
+    run('INSERT INTO plugin_retirement_fences(plugin_id,generation) VALUES(?,?)', id, generation);
+    this.nativeGenerations.set(instance, generation);
+  }
+
+  private async disposeGeneration(id: string, instance: PluginInstance) {
+    this.fenceGeneration(id, instance);
+    await instance.dispose?.();
+    const generation = this.nativeGenerations.get(instance);
+    if (generation) run('DELETE FROM plugin_retirement_fences WHERE plugin_id = ? AND generation = ?', id, generation);
+  }
+
   private async unload(id: string) {
     const p = this.plugins.get(id);
     if (!p?.instance) return;
@@ -210,7 +226,7 @@ class PluginManager {
     }
     await stopBrowserProfiles(id);
     try {
-      await p.instance.dispose?.();
+      await this.disposeGeneration(id, p.instance);
     } catch (e: any) {
       this.log(p, 'error', `dispose failed: ${e.message}`);
     }
@@ -223,6 +239,9 @@ class PluginManager {
     const p = this.plugins.get(id);
     if (!p) return;
     p.error = undefined;
+    if (one('SELECT 1 FROM plugin_retirement_fences WHERE plugin_id = ?', id)) {
+      return this.block(p, 'Previous native generation retirement was not confirmed');
+    }
     if (id === 'switchboard') {
       p.enabled = false; p.status = 'disabled'; p.error = 'Replaced by built-in Peers. Configure sharing in Connections → Sharing.';
       upsertRow(id); run('UPDATE plugins SET enabled = 0 WHERE id = ?', id); return;
@@ -262,7 +281,7 @@ class PluginManager {
     const cleanup = async () => {
       if (!candidate || cleanupStarted) return;
       cleanupStarted = true;
-      try { await candidate.dispose?.(); }
+      try { await this.disposeGeneration(id, candidate); }
       catch (error: any) { this.log(p, 'error', `dispose failed after rejected setup: ${error.message}`); }
     };
     try {
@@ -291,6 +310,7 @@ class PluginManager {
         const taken = this.services.get(s.id);
         if (taken && taken.pluginId !== id) throw new Error(`Service id "${s.id}" is already provided by plugin "${taken.pluginId}"`);
       }
+      this.fenceGeneration(id, instance);
       for (const s of services) {
         s.icon = resolveIcon(s.icon, p.dir);
         this.services.set(s.id, { service: s, pluginId: id });

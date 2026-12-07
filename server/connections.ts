@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { credentialCall, credentialMethod } from './credential-providers.ts';
 import { assertBinding, assertCompatible, binding, covers, exportCredential, importCredential, getCredential, notifyCredential, privateConfig, replaceCredential, sourceConnection } from './credentials.ts';
 import { callbackUrl } from './config.ts';
-import { connectionChanged, credentialsChanged } from './connection-events.ts';
+import { connectionCatalogueChanged, connectionChanged, credentialsChanged } from './connection-events.ts';
 import { decrypt, encrypt, randomId, randomToken } from './crypto.ts';
 import { all, db, now, one, run } from './db.ts';
 import { HttpError, badRequest, notFound } from './http.ts';
@@ -240,6 +240,7 @@ export function renameConnection(userId: string, ref: string, name: string) {
   if (!NAME.test(name)) throw badRequest('Names may contain letters, digits, ".", "_", "@", "+" and "-"');
   if (one('SELECT 1 FROM connections WHERE user_id = ? AND name = ? AND id != ?', userId, name, row.id)) throw badRequest('You already have a connection with that name');
   run('UPDATE connections SET name = ?, updated_at = ? WHERE id = ?', name, now(), row.id);
+  connectionCatalogueChanged();
   return toView(one('SELECT * FROM connections WHERE id = ?', row.id));
 }
 

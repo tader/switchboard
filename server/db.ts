@@ -412,6 +412,11 @@ const migrations: string[] = [
      WHERE kind = 'disconnect' AND confirmed_at IS NULL;`,
   `ALTER TABLE folder_mutation_fences ADD COLUMN fenced INTEGER NOT NULL DEFAULT 1 CHECK (fenced IN (0, 1));
    ALTER TABLE folder_access_changes ADD COLUMN affected_revision TEXT;`,
+  `CREATE TABLE plugin_retirement_fences (
+     plugin_id TEXT NOT NULL,
+     generation TEXT NOT NULL,
+     PRIMARY KEY (plugin_id, generation)
+   );`,
 ];
 
 export function initDb() {

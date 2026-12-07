@@ -94,6 +94,8 @@ export interface PluginInstance {
   services?: ServiceDefinition[];
   /** Made available to dependent plugins via ctx.require(). */
   exports?: unknown;
+  /** A replacement must stay fenced unless dispose definitively retires this generation. */
+  retirementMustSucceed?: true;
   dispose?(): void | Promise<void>;
 }
 

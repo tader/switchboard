@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { config } from './config.ts';
 import { HTTP_TRANSPORT_FEATURE, CONTRACT_PEER_FEATURE, CONTRACT_BINDINGS_FEATURE, FILESYSTEM_PEER_FEATURE, contractPeerOperation, peerFeatures } from './peer-protocol.ts';
 import { peerDisconnected } from './peer-events.ts';
@@ -7,7 +8,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { encrypt, randomId, randomToken, sha256 } from './crypto.ts';
 import { all, db, now, one, run } from './db.ts';
 import { HttpError, badRequest, notFound } from './http.ts';
-import { connectionChanged, credentialsChanged, onConnectionChange } from './connection-events.ts';
+import { connectionCatalogueChanged, connectionChanged, credentialsChanged, onConnectionCatalogueChange, onConnectionChange } from './connection-events.ts';
 import { acceptRoute, peerRoute, instanceId, forwardingRoute, PEER_PROTOCOL, PEER_MAX_MESSAGE, PEER_OPERATIONS, MAX_PEER_HOPS } from './peer-protocol.ts';
 
 const PROTOCOL = PEER_PROTOCOL;
@@ -101,7 +102,7 @@ export function pinContractPeer(userId: string, peerId: string, connectionId: st
     throw new HttpError(503, 'peer_offline');
   const entry = session.contractCatalog?.get(connectionId);
   const features = session.features;
-  const evidence = JSON.stringify(entry);
+  const evidence = catalogueBinding(entry);
   if (!entry?.hasContracts || !features.includes(CONTRACT_PEER_FEATURE))
     throw new HttpError(501, 'contract_peer_upgrade_required');
   return {
@@ -111,7 +112,7 @@ export function pinContractPeer(userId: string, peerId: string, connectionId: st
       peerConnection(userId, peerId, connectionId);
       if (sessions.get(peerId) !== session || session.socket.readyState !== WebSocket.OPEN ||
           JSON.stringify(session.features) !== JSON.stringify(features) ||
-          JSON.stringify(session.contractCatalog?.get(connectionId)) !== evidence)
+          !isDeepStrictEqual(catalogueBinding(session.contractCatalog?.get(connectionId)), evidence))
         throw new HttpError(501, 'contract_peer_upgrade_required');
     },
   };
@@ -231,6 +232,12 @@ export function validatePeerCatalog(value: any): { instanceId: string; connectio
   return { instanceId: value.instanceId, connections, features };
 }
 
+function catalogueBinding(entry: PeerConnection | undefined) {
+  if (!entry) return undefined;
+  const { name: _name, displayLabel: _label, serviceName: _serviceName, icon: _icon, ...binding } = entry;
+  return Object.fromEntries(Object.entries(binding).filter(([, value]) => value !== undefined));
+}
+
 function closeSession(id: string, code: number, reason: string) {
   const session = sessions.get(id);
   if (!session) return;
@@ -273,6 +280,7 @@ function registerSession(socket: WebSocket, peerId: string, remote?: string, fea
     for (const active of session.inFlight.values()) if (!id || active.connection === id) active.controller.abort();
     void refresh();
   });
+  const uncatalogue = onConnectionCatalogueChange(() => { void refresh(); });
   const unshare = onPeersChanged(() => {
     const row = one('SELECT * FROM peers WHERE id = ?', peerId);
     if (!row || row.disabled || row.removed) { closeSession(peerId, 4001, 'Peer disabled or removed'); return; }
@@ -283,7 +291,7 @@ function registerSession(socket: WebSocket, peerId: string, remote?: string, fea
     if (session.lastHeartbeat < now() - 70_000) { closeSession(peerId, 4000, 'Heartbeat expired'); return; }
     send({ type: 'heartbeat' }); void refresh();
   }, 20_000); timer.unref();
-  session.dispose = () => { clearInterval(timer); unlisten(); unshare(); };
+  session.dispose = () => { clearInterval(timer); unlisten(); unshare(); uncatalogue(); };
   socket.on('message', async raw => {
     let message: any;
     try { message = JSON.parse(String(raw)); } catch { socket.close(1007, 'Invalid JSON'); return; }
@@ -294,19 +302,21 @@ function registerSession(socket: WebSocket, peerId: string, remote?: string, fea
       try {
         const value = validatePeerCatalog(message.catalog);
         session.remoteInstance = bindIdentity(peerId, value.instanceId);
+        const featuresChanged = !isDeepStrictEqual(session.features, value.features);
+        const previous = one('SELECT * FROM peers WHERE id = ?', peerId);
+        const before = new Map(catalog(previous).connections.map(c => [c.id, c]));
         session.features = value.features;
         session.contractCatalog = new Map(value.connections.map(c => [c.id, c]));
-        const previous = one('SELECT * FROM peers WHERE id = ?', peerId);
-        if (JSON.stringify(catalog(previous)) !== JSON.stringify({ connections: value.connections })) {
-          for (const row of all('SELECT id FROM connections WHERE peer_id = ?', peerId)) connectionChanged(row.id);
-        }
         run('UPDATE peers SET catalog_json = ?, catalog_version = ?, updated_at = ? WHERE id = ?', JSON.stringify(value), String(message.version ?? '').slice(0, 100) || null, now(), peerId);
         for (const row of all('SELECT id,remote_connection_id FROM connections WHERE peer_id = ?', peerId)) {
-          const before = catalog(previous).connections.find(c => c.id === row.remote_connection_id)?.contractAuthRevision;
-          const after = value.connections.find(c => c.id === row.remote_connection_id)?.contractAuthRevision;
-          if (after && after !== before) credentialsChanged(row.id);
+          const prior = before.get(row.remote_connection_id);
+          const current = session.contractCatalog.get(row.remote_connection_id);
+          if (featuresChanged || !isDeepStrictEqual(catalogueBinding(prior), catalogueBinding(current))) connectionChanged(row.id);
+          if (current?.contractAuthRevision && current.contractAuthRevision !== prior?.contractAuthRevision) credentialsChanged(row.id);
         }
-        send({ type: 'catalog.accepted', version: message.version ?? null }); void refresh();
+        send({ type: 'catalog.accepted', version: message.version ?? null });
+        if (featuresChanged || JSON.stringify([...before.values()]) !== JSON.stringify(value.connections)) connectionCatalogueChanged();
+        else void refresh();
       } catch (error: any) { send({ type: 'catalog.rejected', error: String(error.message).slice(0, 500) }); socket.close(1008, 'Invalid peer catalogue or identity'); }
       return;
     }

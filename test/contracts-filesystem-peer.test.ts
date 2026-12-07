@@ -52,6 +52,19 @@ async function launch(name: string, enabled = true, source = currentSource) {
     const schemas = Object.fromEntries(Object.entries(spec.operations).map(([name, op]) => [name, { inputSchema: { ...op.input, definitions: spec.definitions }, outputSchema: { ...op.output, definitions: spec.definitions } }]));
     export default function () {
       const provider = filesystemProvider(schemas);
+      const roots = provider.definition.operations['filesystem.roots.list'];
+      const list = roots.invoke;
+      roots.invoke = async (args, ctx) => {
+        if (ctx.connection.name === 'held-transfer') {
+          const dir = process.env.SWITCHBOARD_DATA_DIR;
+          fs.writeFileSync(path.join(dir, 'catalogue-read-started'), '');
+          while (!fs.existsSync(path.join(dir, 'catalogue-read-release'))) {
+            if (ctx.signal.aborted) throw Error('Fixture transfer cancelled');
+            await new Promise(resolve => setTimeout(resolve, 10));
+          }
+        }
+        return list(args, ctx);
+      };
       const commit = provider.definition.operations['filesystem.uploads.commit'];
       const invoke = commit.invoke;
       const count = effect => fs.appendFileSync(path.join(process.env.SWITCHBOARD_DATA_DIR, 'fixture-effects'), effect + '\n');
@@ -312,6 +325,47 @@ test("filesystem conformance, authorization and receipts traverse two real peers
     assert.equal(recorded.includes('"arguments"'), false);
   }
 });
+test("a live relay label update leaves an unrelated pending filesystem operation intact", { timeout: 30000 }, async () => {
+  const origin = await launch("label-origin"), middle = await launch("label-middle"), gateway = await launch("label-gateway");
+  const first = await pair(middle, origin), second = await pair(gateway, middle);
+  const connect = (name: string) => origin.request("POST", "/api/connections", { service: "filesystem-test", method: "fixture", name });
+  const changing = (await connect("label-target")).data.connection.id;
+  const transferring = (await connect("held-transfer")).data.connection.id;
+  sql(origin, db => db.prepare(
+    "INSERT INTO folder_connection_settings(connection_id,revision,allow_write,display_label) VALUES(?,?,0,?)",
+  ).run(changing, "fixture-revision", "Project files"));
+  for (const id of [changing, transferring]) {
+    assert.equal((await origin.request("PUT", `/api/connections/${id}/shares`, { peerIds: [first.outgoing] })).status, 200);
+  }
+  let imports: any[] = [];
+  await until(async () => {
+    imports = (await middle.request("GET", "/api/connections")).data.filter((c: any) => c.peer?.id === first.incoming);
+    return imports.length === 2;
+  });
+  for (const connection of imports) {
+    assert.equal((await middle.request("PUT", `/api/connections/${connection.id}/shares`, { peerIds: [second.outgoing] })).status, 200);
+  }
+  let remote: any;
+  await until(async () => {
+    remote = (await gateway.request("GET", "/api/connections")).data.find((c: any) => c.name === "held-transfer");
+    return !!remote;
+  });
+  const pending = gateway.request("POST", `/api/connections/${remote.id}/contracts/v1/call`, {
+    operation: "filesystem.roots.list", arguments: {},
+  });
+  try {
+    await until(() => fs.existsSync(path.join(origin.dir, "catalogue-read-started")), "held filesystem operation");
+    sql(origin, db => db.prepare("UPDATE folder_connection_settings SET display_label = ? WHERE connection_id = ?")
+      .run("Updated project files", changing));
+    assert.equal((await origin.request("PATCH", `/api/connections/${changing}`, { name: "updated-target" })).status, 200);
+    await until(async () => (await gateway.request("GET", "/api/connections")).data.some(
+      (c: any) => c.displayLabel === "Updated project files",
+    ), "new label through both peer hops");
+  } finally { fs.writeFileSync(path.join(origin.dir, "catalogue-read-release"), ""); }
+  const result = await pending;
+  assert.equal(result.status, 200, JSON.stringify(result.data));
+});
+
 test("a contracts.v1 peer without filesystem negotiation gets a stable upgrade error", { timeout: 30000 }, async () => {
   const server = await launch("compatibility");
   const incoming = await server.request("POST", "/api/admin/peers", { name: "Legacy contract core", ownerUserId: server.user.id });
