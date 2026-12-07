@@ -251,7 +251,11 @@ test('direct owner grants fence revocation against native publication and old re
     continuePreparation();
     await losing;
     assert.equal(native.counters.effects, 1, 'revocation before the final native check prevents the second effect');
-    assert.deepEqual((await confirm()).data, { state: 'confirmed' });
+    assert.deepEqual((await confirm()).data, { state: 'pending' }, 'a failed final check does not prove private cleanup');
+    database.run('UPDATE folder_publication_admissions SET provider_generation = ? WHERE connection_id = ?', 'retired-fixture', id);
+    const reclaimed = t.mock.method(plugins, 'recoverFolderPublication', async () => 'fenced' as const);
+    try { assert.deepEqual((await confirm()).data, { state: 'confirmed' }); }
+    finally { reclaimed.mock.restore(); }
   } finally { continuePreparation(); }
 
   beforeFinalCheck = undefined;

@@ -446,7 +446,11 @@ async function callContractOnBinding(
       } catch (error: any) {
         if (finishPublication) {
           const rejection = filesystemRejection(error);
-          if (!publicationAuthorized || rejection) recordOutcome(rejection ?? { status: "uncertain" });
+          // A rejected publication can still own a private stage: preparation's
+          // reply or discard may have failed. Retain the admission for verified
+          // recovery even when the client outcome is already definitive.
+          if (durable && (!publicationAuthorized || rejection))
+            store.receipt(row.id, key, rejection ?? { status: "uncertain" });
         }
         throw error;
       } finally {
