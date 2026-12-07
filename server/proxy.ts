@@ -134,13 +134,13 @@ function describeSent(method: string, before: { url: URL; headers: Headers }, af
   return { method, url: url.toString(), headers, authQuery, body: body ?? undefined, retried };
 }
 
-export async function execute(user: User, connectionRef: string, input: CallInput, signal?: AbortSignal, caller?: Caller): Promise<Executed> {
+export async function execute(user: User, connectionRef: string, input: CallInput, signal?: AbortSignal, caller?: Caller, beforeSend?: () => void): Promise<Executed> {
   const method = (input.method || 'GET').toUpperCase();
   if (!/^[A-Z]+$/.test(method)) throw badRequest('Invalid HTTP method');
   const remoteRow = getConnectionRow(user.id, connectionRef);
   if (remoteRow.kind === 'mcp') throw badRequest('This connection is an MCP server; use an MCP operation');
   if (remoteRow.peer_id) {
-    const result = await executeRemote(user, remoteRow, input, method, signal, caller);
+    const result = await executeRemote(user, remoteRow, input, method, signal, caller, beforeSend);
     await checkResponseTransport(result.response);
     return result;
   }
@@ -148,7 +148,7 @@ export async function execute(user: User, connectionRef: string, input: CallInpu
   const { conn } = loaded;
   const started = Date.now();
   try {
-    const ex = await executeLoaded(loaded, user, input, method, signal);
+    const ex = await executeLoaded(loaded, user, input, method, signal, beforeSend);
     await checkResponseTransport(ex.response);
     if (caller) {
       const type = ex.sent.headers.find(([k]) => k === 'content-type')?.[1] ?? '';
@@ -199,7 +199,7 @@ export async function execute(user: User, connectionRef: string, input: CallInpu
   }
 }
 
-async function executeRemote(user: User, row: any, input: CallInput, method: string, signal?: AbortSignal, caller?: Caller): Promise<Executed> {
+async function executeRemote(user: User, row: any, input: CallInput, method: string, signal?: AbortSignal, caller?: Caller, beforeSend?: () => void): Promise<Executed> {
   const started = Date.now();
   const recovered = trackConnectionHealth(row.id);
   const encoded = {
@@ -213,6 +213,7 @@ async function executeRemote(user: User, row: any, input: CallInput, method: str
   signal?.addEventListener('abort', abort, { once: true });
   try {
     if (signal?.aborted) throw new HttpError(499, 'Request cancelled');
+    beforeSend?.();
     const r = await requestPeer<any>(row.peer_id, user.id, 'call', { connection: row.remote_connection_id, input: encoded, caller, transport: { sse: canStream() } }, 120_000, signal);
     if (aborted) throw new HttpError(499, 'Request cancelled; the outcome may be unknown');
     const sent: SentRequest = {
@@ -247,7 +248,7 @@ async function executeRemote(user: User, row: any, input: CallInput, method: str
   }
 }
 
-async function executeLoaded(loaded: ReturnType<typeof loadConnection>, user: User, input: CallInput, method: string, signal?: AbortSignal): Promise<Executed> {
+async function executeLoaded(loaded: ReturnType<typeof loadConnection>, user: User, input: CallInput, method: string, signal?: AbortSignal, beforeSend?: () => void): Promise<Executed> {
   const { conn, service, method: auth } = loaded;
   const recovered = trackConnectionHealth(conn.id);
   const url = buildUrl(service, conn, input);
@@ -259,6 +260,7 @@ async function executeLoaded(loaded: ReturnType<typeof loadConnection>, user: Us
     const req = { method, url: new URL(url), headers: new Headers(baseHeaders) };
     const before = { url: new URL(url), headers: new Headers(baseHeaders) };
     await withLock(conn.id, async () => {
+      beforeSend?.();
       // Re-read inside the lock: another request may just have refreshed the credentials.
       const fresh = loadConnection(user.id, conn.id).conn;
       try {
@@ -266,6 +268,7 @@ async function executeLoaded(loaded: ReturnType<typeof loadConnection>, user: Us
         authenticationRecovered(conn.id);
         if (result && result.credentials !== undefined) saveCredentials(conn.id, result.credentials);
       } catch (e: any) {
+        beforeSend?.();
         authenticationFailed(conn.id, e);
         const terminal = terminalAuthenticationError(e);
         if (terminal) Object.assign(e, { code: 'authentication_required' });
@@ -278,6 +281,8 @@ async function executeLoaded(loaded: ReturnType<typeof loadConnection>, user: Us
       }
     });
     if (!hostAllowed(req.url.host, allowedHosts(service, conn))) throw badRequest('The plugin changed the request to a host that is not allowed');
+    // Keep this synchronous and outside the transport error wrapper.
+    beforeSend?.();
     const started = performance.now();
     let response: Response;
     try {

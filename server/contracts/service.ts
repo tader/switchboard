@@ -132,11 +132,12 @@ export function collectors() {
                 checkAccess: async () => check(),
                 request: async (input) => {
                   check();
-                  return (await execute(user, connection, input, signal)).response;
+                  return (await execute(user, connection, input, signal, undefined, check)).response;
                 },
               },
             );
           } catch (e: any) {
+            if (e?.code === "contract_binding_unavailable") throw e;
             if (e?.status === 401 || e?.status === 403)
               return failure("authentication_required");
             throw e;
@@ -186,11 +187,12 @@ export function pushSources() {
                     checkAccess: async () => check(),
                     request: async (input) => {
                       check();
-                      return (await execute(user, connection, input, signal)).response;
+                      return (await execute(user, connection, input, signal, undefined, check)).response;
                     },
                   },
                 );
               } catch (e: any) {
+                if (e?.code === "contract_binding_unavailable") throw e;
                 if (e?.status === 401 || e?.status === 403)
                   return failure("authentication_required");
                 throw e;

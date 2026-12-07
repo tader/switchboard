@@ -415,7 +415,7 @@ class PluginManager {
       release,
       check: () => {
         if (!service || this.service(serviceId) !== service)
-          throw new HttpError(403, 'contract_binding_unavailable');
+          throw Object.assign(new HttpError(403, 'contract_binding_unavailable'), { code: 'contract_binding_unavailable' });
       },
     };
   }

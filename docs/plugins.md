@@ -540,7 +540,8 @@ upload operation. Retry the lifecycle action after the binding becomes idle.
 Contract handlers can call `await context.checkAccess?.()` immediately before
 a native effect, including after any wait. The check covers the current
 binding, package authority, and request access. Requests sent through
-`context.request()` receive the live check automatically. Local event producers
+`context.request()` receive the live check after authorization and before each
+outbound attempt, including retries. Local event producers
 hold the provider binding through publication, and a rejected batch leaves its
 checkpoint unchanged. Administrators can remove quarantined packages one at a
 time while the corresponding keys remain revoked.

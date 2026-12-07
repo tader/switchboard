@@ -399,7 +399,7 @@ function gate() {
   return { promise, resolve };
 }
 
-test('provider admission fences writes, collectors and watchers against lifecycle changes and revocation', { timeout: 10_000 }, async () => {
+test('provider admission fences writes, collectors and watchers against lifecycle changes and revocation', { timeout: 10_000 }, async t => {
   const { callContract } = await import('../server/contracts/engine.ts');
   const { createUser, createToken } = await import('../server/users.ts');
   const { bindActivity, collectors, pushSources } = await import('../server/contracts/service.ts');
@@ -412,7 +412,8 @@ test('provider admission fences writes, collectors and watchers against lifecycl
   await install(independent.request);
   const provider = 'example-live';
   const hooks = { writes: 0, disposed: 0, before: async () => {}, invoke: async () => {},
-    collect: async () => {}, watch: async () => {}, watchDone: () => {} };
+    collect: async () => {}, watch: async () => {}, watchDone: () => {},
+    transport: false, authorize: async (_force: boolean) => {} };
   const globals = globalThis as typeof globalThis & { switchboardAdmissionFixture?: typeof hooks };
   globals.switchboardAdmissionFixture = hooks;
   const commit = 'f'.repeat(40);
@@ -444,11 +445,15 @@ test('provider admission fences writes, collectors and watchers against lifecycl
     export default () => ({
       dispose: () => { hooks.disposed++; },
       services: [{ id: '${provider}', name: 'Admission fixture', baseUrl: 'https://fixture.invalid',
-        authMethods: [{ id: 'fixture', connect() {}, authorize() {} }],
+        authMethods: [{ id: 'fixture', connect() {}, async authorize(_req, _conn, options) { await hooks.authorize(options.force); } }],
         contracts: {
           version: 1,
           async available() { await hooks.before(); return ['messaging.messages.send', 'messaging.messages.list']; },
-          async collect() { await hooks.collect(); return batch; },
+          async collect(_input, context) {
+            await hooks.collect();
+            await context.checkAccess();
+            return batch;
+          },
           async watch(_input, context) {
             try {
               await hooks.watch(context.signal);
@@ -460,6 +465,10 @@ test('provider admission fences writes, collectors and watchers against lifecycl
             'messaging.messages.send': {
               category: 'messaging', readOnly: false, inputSchema: {}, outputSchema: {},
               async invoke(_input, context) {
+                if (hooks.transport) {
+                  await context.request({ method: 'POST', url: '/send', body: 'fixture' });
+                  return { status: 'accepted', resourceId: 'message' };
+                }
                 await hooks.invoke();
                 await context.checkAccess();
                 hooks.writes++;
@@ -482,7 +491,7 @@ test('provider admission fences writes, collectors and watchers against lifecycl
     { user, principal: 'fixture', check() {} }, provider,
     { operation: 'messaging.messages.send', arguments: { conversationId: 'fixture', text: 'hello' }, idempotencyKey },
     new AbortController().signal, undefined,
-    { state: () => ({ status: 'idle', lastSuccess: null, nextAllowed: 0 }), pauseAuthentication() {} },
+    collectors(),
   );
 
   const entered = gate();
@@ -550,11 +559,16 @@ test('provider admission fences writes, collectors and watchers against lifecycl
   assert.equal(plugins.service(provider), undefined);
   watchCanPublish.resolve();
   await watchEndedAfterRevoke.promise;
+  // Let the watcher runtime classify the error before shutdown can mask it.
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(pushSources().state(provider).status, 'backoff');
+  assert.notEqual(collectors().state(provider).status, 'auth_required');
   await pushSources().stop();
   await assert.rejects(plugins.reload([helperId]), busy);
   resume.resolve();
   await assert.rejects(revoked, /contract_binding_unavailable/);
-  assert.notEqual((await refresh).status, 'completed');
+  assert.equal((await refresh).status, 'failed');
+  assert.notEqual(collectors().state(provider).status, 'auth_required');
   assert.equal(one('SELECT 1 FROM contract_events WHERE connection=?', provider), undefined);
   assert.equal(one('SELECT 1 FROM contract_checkpoints WHERE connection=?', provider), undefined);
   assert.equal(one('SELECT 1 FROM contract_push_checkpoints WHERE connection=?', provider), undefined);
@@ -566,6 +580,40 @@ test('provider admission fences writes, collectors and watchers against lifecycl
   saveTrust();
   assert.equal((await call('first')).result.status, 'accepted');
   assert.equal((await call('blocked')).result.status, 'uncertain');
+  hooks.transport = true;
+  let sends = 0;
+  let upstreamStatus = 200;
+  const mockedGithub = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    if (String(input) !== 'https://fixture.invalid/send') return mockedGithub(input, init);
+    assert.equal(init?.method, 'POST');
+    sends++;
+    return new Response('', { status: upstreamStatus });
+  });
+  const revokeTrust = () => saveTrust(releases.filter(entry =>
+    (entry.release as { packageId: string }).packageId !== dependency.id));
+  for (const forceRetry of [false, true]) {
+    const authorizing = gate();
+    const authorizationFinished = gate();
+    upstreamStatus = forceRetry ? 401 : 200;
+    hooks.authorize = async force => {
+      if (force !== forceRetry) return;
+      authorizing.resolve();
+      await authorizationFinished.promise;
+    };
+    const id = forceRetry ? 'transport-retry' : 'transport-first';
+    const blocked = call(id);
+    await Promise.race([authorizing.promise, blocked]);
+    assert.equal(sends, forceRetry ? 1 : 0);
+    revokeTrust();
+    authorizationFinished.resolve();
+    await assert.rejects(blocked, /contract_binding_unavailable/);
+    assert.equal(sends, forceRetry ? 1 : 0);
+    saveTrust();
+    assert.equal((await call(id)).result.status, 'uncertain');
+  }
+  assert.equal((await call('first')).result.status, 'accepted');
+  assert.equal(hooks.writes, 1);
   await uninstall(provider);
   await uninstall(helperId);
   await uninstall(dependency.id);

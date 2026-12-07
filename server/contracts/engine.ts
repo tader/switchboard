@@ -323,9 +323,13 @@ async function callContractOnBinding(
             checkBinding();
           },
           request: async (request) => {
-            checkBinding();
-            access.check(row.id);
-            return (await execute(access.user, row.id, request, signal)).response;
+            const beforeSend = () => {
+              if (signal.aborted) throw new HttpError(499, "request_cancelled");
+              access.check(row.id);
+              checkBinding();
+            };
+            beforeSend();
+            return (await execute(access.user, row.id, request, signal, undefined, beforeSend)).response;
           },
         });
       } finally {
