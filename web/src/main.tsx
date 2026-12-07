@@ -4,9 +4,14 @@ import { BrowserRouter } from 'react-router';
 import '@fontsource-variable/inter';
 import './index.css';
 import { App } from './App';
+import { desktopProofHandler, PrivateConsole } from './owner-console/PrivateConsole';
 import { Providers } from './components/ui';
 
-createRoot(document.getElementById('root')!).render(
+const proof = desktopProofHandler();
+const root = createRoot(document.getElementById('root')!);
+if (proof) {
+  root.render(<PrivateConsole proof={proof} />);
+} else root.render(
   <StrictMode>
     <BrowserRouter>
       <Providers>
