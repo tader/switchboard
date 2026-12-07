@@ -264,14 +264,14 @@ if (mode) {
       if (abrupt) {
         await start({ ...recoveryEnv(old), FIXTURE_EXPECT_PENDING: "1", FIXTURE_INVALID_PROOF: "1" }, "recover");
       }
-      const fresh = await start(recoveryEnv(old), "recover");
-      assert.equal(fresh.state, "confirmed");
+      const fresh = await start({ ...recoveryEnv(old), ...(abrupt ? { FIXTURE_EXPECT_PENDING: "1" } : {}) }, "recover");
+      assert.equal(fresh.state, abrupt ? "pending" : "confirmed");
       const unchanged = await stat(target, { bigint: true });
       assert.equal(unchanged.ino, installed.ino);
       assert.equal(unchanged.ctimeNs, installed.ctimeNs);
       assert.equal(await readFile(target, "utf8"), "after");
       assert.deepEqual(await readdir(staging), evidence);
-      console.log(abrupt ? "Windows crash recovery required exact process evidence and did not publish twice" :
+      console.log(abrupt ? "Windows unacknowledged retirement stayed fenced despite intact file evidence" :
         "Windows acknowledged restart settled the real native rename without another effect");
     } finally {
       await rm(scratch, { recursive: true, force: true });

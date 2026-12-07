@@ -423,10 +423,13 @@ test("received managed metadata and reads require a live owner grant and a token
   assert.equal((await relayGrant()).status, 200);
   await until(async () => (await third.request("GET", thirdEndpoint)).data.displayLabel === "Project files", "explicit downstream grant arrives");
   assert.equal((await thirdRoots()).data.items[0].mode, "read-only");
+  const receiptCounts = [owner, recipient, third].map(receipts);
   assert.notEqual((await third.request("POST", thirdEndpoint + "/contracts/v1/call", {
     operation: "filesystem.files.create", arguments: { rootId: "managed-root", path: ["denied.txt"], data: "" },
     idempotencyKey: "denied-relay-write",
   })).status, 200);
+  assert.deepEqual([owner, recipient, third].map(receipts), receiptCounts);
+  assert.equal(sql(owner, db => db.prepare("SELECT COUNT(*) n FROM folder_publication_admissions").get()?.n), 0);
 
   assert.equal((await recipient.request("PUT", endpoint + "/folder-peer-grants/" + second.outgoing, { mode: null })).status, 200);
   assert.notEqual((await thirdRoots()).status, 200);
