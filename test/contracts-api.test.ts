@@ -735,6 +735,13 @@ test("canonical email validation cannot be bypassed by permissive adapter schema
   };
   assert.equal((await emailCall(send)).status, 200);
   assert.equal((await emailCall(send)).status, 200);
+  for (const raw of ["false", "0", "null", "[]", "{broken"]) {
+    database.run("UPDATE contract_receipts SET result=? WHERE connection=? AND key=?", raw, "email", "email-replay");
+    const retry = await emailCall(send);
+    assert.equal(retry.status, 202);
+    assert.deepEqual(await retry.json(), { status: "uncertain" });
+    assert.equal(database.one("SELECT result FROM contract_receipts WHERE connection=? AND key=?", "email", "email-replay")?.result, raw);
+  }
   assert.equal(emailWrites, 1);
 });
 after(async () => {

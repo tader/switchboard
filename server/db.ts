@@ -1,7 +1,7 @@
 import { CONTRACT_PEER_SCHEMA } from './contracts/auth-revision.ts';
 import { CONTRACT_PUSH_SCHEMA } from './contracts/push.ts';
 import { CONTRACT_RUNTIME_SCHEMA } from './contracts/runtime.ts';
-import { CONTRACT_SCHEMA } from './contracts/store.ts';
+import { CONTRACT_RECEIPT_BINDINGS_SCHEMA, CONTRACT_SCHEMA } from './contracts/store.ts';
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -366,6 +366,17 @@ const migrations: string[] = [
      legacy_enabled INTEGER NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0,
      PRIMARY KEY(plugin_id, version)
    );`,
+  CONTRACT_RECEIPT_BINDINGS_SCHEMA,
+  `CREATE TABLE contract_generations (
+     generation INTEGER PRIMARY KEY,
+     packages TEXT NOT NULL
+   );
+   CREATE TABLE active_contract_generation (
+     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+     generation INTEGER NOT NULL REFERENCES contract_generations(generation)
+   );
+   INSERT INTO contract_generations VALUES (0, '[]');
+   INSERT INTO active_contract_generation VALUES (1, 0);`,
 ];
 
 export function initDb() {

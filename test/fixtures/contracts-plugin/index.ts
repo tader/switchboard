@@ -20,6 +20,22 @@ export default function () {
     return r.json();
   }
   const operations: any = {
+    "email.mailboxes.list": {
+      category: "email",
+      readOnly: true,
+      inputSchema: { type: "object" },
+      outputSchema: { type: "object" },
+      invoke: async () => ({ items: [], coverage: { complete: true } }),
+    },
+    "email.messages.send": {
+      category: "email",
+      readOnly: false,
+      inputSchema: { type: "object" },
+      inputConstraints: async () => ({ properties: { html: false } }),
+      outputSchema: { type: "object" },
+      invoke: async (input: any, ctx: any) =>
+        request(ctx, "send", "POST", { ...input, key: ctx.idempotencyKey }),
+    },
     "messaging.conversations.list": {
       category: "messaging",
       readOnly: true,
@@ -111,7 +127,7 @@ export default function () {
                 events: page.events.map((e: any) => ({
                   sourceId: "event:" + e.seq,
                   event: {
-                    category: "messaging",
+                    category: e.category ?? "messaging",
                     type: "created",
                     resourceType: "message",
                     resourceId: e.id,

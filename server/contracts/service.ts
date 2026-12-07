@@ -1,3 +1,5 @@
+import { plugins } from "../plugins/manager.ts";
+import { hasEventRead } from "./registry.ts";
 import { peerConnection } from "../peers.ts";
 import { contractCredentialsChanged } from "./auth-revision.ts";
 import { sharedConnection } from "../peer-settings.ts";
@@ -101,45 +103,48 @@ function actor(connection: string) {
 let runtime: ContractCollectors | undefined;
 export function collectors() {
   if (!runtime) {
-    runtime = new ContractCollectors(new ContractStore(db), (connection) => ({
-      check() {
+    runtime = new ContractCollectors(new ContractStore(db), (connection) => {
+      const user = actor(connection);
+      if (getConnectionRow(user.id, connection).peer_id)
+        return failure("collector_not_supported");
+      const { conn, service } = loadConnection(user.id, connection);
+      const definition = service.contracts;
+      if (!definition?.collect) return failure("collector_not_supported");
+      const binding = plugins.captureServiceContract(conn.serviceId);
+      const check = () => {
         actor(connection);
-      },
-      async collect(checkpoint, signal) {
-        const user = actor(connection);
-        if (getConnectionRow(user.id, connection).peer_id)
-          return failure("collector_not_supported");
-        const { conn, service } = loadConnection(user.id, connection);
-        const definition = service.contracts;
-        if (!definition?.collect)
-          throw Object.assign(Error("collector_not_supported"), {
-            code: "collector_not_supported",
-          });
-        const available = await definition.available(conn);
-        if (!available.some((name) => definition.operations[name]?.readOnly))
-          return failure("collector_not_supported");
-        try {
-          return await definition.collect(
-            { checkpoint },
-            {
-              connection: conn,
-              signal,
-              request: async (input) => {
-                actor(connection);
-                return (await execute(user, connection, input, signal))
-                  .response;
+        binding.check();
+      };
+      return {
+        check,
+        close: binding.release,
+        async collect(checkpoint, signal) {
+          const available = await definition.available(conn);
+          check();
+          if (!hasEventRead(definition, available))
+            return failure("collector_not_supported");
+          try {
+            return await definition.collect!(
+              { checkpoint },
+              {
+                connection: conn,
+                signal,
+                checkAccess: async () => check(),
+                request: async (input) => {
+                  check();
+                  return (await execute(user, connection, input, signal, undefined, check)).response;
+                },
               },
-            },
-          );
-        } catch (e: any) {
-          if (e?.status === 401 || e?.status === 403)
-            throw Object.assign(Error("authentication_required"), {
-              code: "authentication_required",
-            });
-          throw e;
-        }
-      },
-    }));
+            );
+          } catch (e: any) {
+            if (e?.code === "contract_binding_unavailable") throw e;
+            if (e?.status === 401 || e?.status === 403)
+              return failure("authentication_required");
+            throw e;
+          }
+        },
+      };
+    });
   }
   return runtime;
 }
@@ -148,7 +153,7 @@ export function pushSources() {
   if (!pushes)
     pushes = new ContractPushSources(
       new ContractStore(db),
-      (connection) => {
+      (connection, cancel) => {
         const user = actor(connection);
         const row = getConnectionRow(user.id, connection);
         if (row.peer_id)
@@ -157,42 +162,42 @@ export function pushSources() {
           );
         const { conn, service } = loadConnection(user.id, connection);
         const definition = service.contracts;
+        if (!definition?.watch) return { check: () => { actor(connection); } };
+        const binding = plugins.captureServiceContract(conn.serviceId, cancel);
+        const check = () => {
+          actor(connection);
+          binding.check();
+        };
         return {
-          check() {
-            actor(connection);
-          },
-          watch: definition?.watch
-            ? (checkpoint, publish, signal) =>
-                peerRoute.exit(async () => {
-                  const available = await definition.available(conn);
-                  if (
-                    !available.some(
-                      (name) => definition.operations[name]?.readOnly,
-                    )
-                  )
-                    return failure("watch_not_supported");
-                  try {
-                    await definition.watch!(
-                      { checkpoint },
-                      {
-                        connection: conn,
-                        signal,
-                        publish,
-                        request: async (input) => {
-                          actor(connection);
-                          return (
-                            await execute(user, connection, input, signal)
-                          ).response;
-                        },
-                      },
-                    );
-                  } catch (e: any) {
-                    if (e?.status === 401 || e?.status === 403)
-                      return failure("authentication_required");
-                    throw e;
-                  }
-                })
-            : undefined,
+          check,
+          close: binding.release,
+          watch: (checkpoint, publish, signal) =>
+            peerRoute.exit(async () => {
+              const available = await definition.available(conn);
+              if (signal.aborted) return;
+              check();
+              if (!hasEventRead(definition, available)) return failure("watch_not_supported");
+              try {
+                await definition.watch!(
+                  { checkpoint },
+                  {
+                    connection: conn,
+                    signal,
+                    publish,
+                    checkAccess: async () => check(),
+                    request: async (input) => {
+                      check();
+                      return (await execute(user, connection, input, signal, undefined, check)).response;
+                    },
+                  },
+                );
+              } catch (e: any) {
+                if (e?.code === "contract_binding_unavailable") throw e;
+                if (e?.status === 401 || e?.status === 403)
+                  return failure("authentication_required");
+                throw e;
+              }
+            }),
         };
       },
       collectors(),

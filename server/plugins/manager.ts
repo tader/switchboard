@@ -1,3 +1,4 @@
+import { admitContract, fenceContracts, retainUploadBinding } from '../contracts/admission.ts';
 import { browserProfileOwner, pluginBrowserProfiles, registerServiceProfiles, stopBrowserProfiles } from '../browser-profiles.ts';
 import { pluginConnectionPolicies } from '../connection-policies.ts';
 import { captureConnectionPolicyNotice } from '../connection-policy-upgrades.ts';
@@ -14,8 +15,10 @@ import { callbackUrl, config } from '../config.ts';
 import { hasConfiguredPeers } from '../peer-settings.ts';
 import { decrypt, encrypt } from '../crypto.ts';
 import { all, now, one, run } from '../db.ts';
-import { badRequest, notFound } from '../http.ts';
+import { HttpError, badRequest, notFound } from '../http.ts';
 import type { Field, Logger, PluginContext, PluginInstance, PluginManifest, ServiceDefinition } from './api.ts';
+
+import { activeContractPackages, activeGeneration, commitContracts, contractInventory, contractTrustFilename, currentLocks, previousLocks, recoverContracts, replaceLock, requireContractDependencies, validateRequirements } from './contract-packages.ts';
 
 export type PluginStatus = 'active' | 'error' | 'disabled' | 'blocked';
 
@@ -57,6 +60,7 @@ class PluginManager {
   plugins = new Map<string, PluginRecord>();
   /** serviceId -> { service, pluginId } of active plugins. */
   services = new Map<string, { service: ServiceDefinition; pluginId: string }>();
+  private readonly fencedServices = new Map<string, string>();
   private loadCounter = 0;
   private queue: Promise<unknown> = Promise.resolve();
   private watchers: fs.FSWatcher[] = [];
@@ -74,6 +78,7 @@ class PluginManager {
     fs.rmSync(runtimeDir(), { recursive: true, force: true });
     fs.mkdirSync(runtimeDir(), { recursive: true });
     await this.serial(async () => {
+      recoverContracts();
       this.discover();
       await this.loadMany([...this.plugins.keys()]);
     });
@@ -92,6 +97,7 @@ class PluginManager {
   private readManifest(dir: string): PluginManifest {
     const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'plugin.json'), 'utf8')) as PluginManifest;
     validateManifest(manifest);
+    if (manifest.kind === 'contract') throw badRequest('Install contract packages through the signed plugin installer');
     return manifest;
   }
 
@@ -221,6 +227,10 @@ class PluginManager {
       p.enabled = false; p.status = 'disabled'; p.error = 'Replaced by built-in Peers. Configure sharing in Connections → Sharing.';
       upsertRow(id); run('UPDATE plugins SET enabled = 0 WHERE id = ?', id); return;
     }
+    if (contractInventory().some(pkg => pkg.manifest.id === id)) {
+      this.block(p, 'Plugin id belongs to a committed contract package');
+      return;
+    }
     if (p.manifestError) {
       p.status = 'error';
       p.error = p.manifestError;
@@ -238,6 +248,12 @@ class PluginManager {
       if (range && (!valid(d.manifest.version) || !satisfies(d.manifest.version, range))) {
         return this.block(p, `Requires ${dep} ${range}; installed version is ${d.manifest.version}`);
       }
+    }
+
+    try {
+      this.checkContractAuthority(p.id);
+    } catch (error) {
+      return this.block(p, (error as Error).message);
     }
 
     let candidate: PluginInstance | undefined;
@@ -363,32 +379,130 @@ class PluginManager {
 
   private async reloadNow(ids: string[]) {
     const affected = new Set(ids);
-    for (const id of ids) for (const d of this.dependents(id)) affected.add(d);
-    await this.unloadMany(affected);
-    for (const id of this.discover(affected)) affected.add(id);
-    // Plugins that were waiting for a dependency get another chance.
-    for (const p of this.plugins.values()) if (p.status === 'blocked') affected.add(p.id);
-    for (const id of [...affected]) if (!this.plugins.has(id)) affected.delete(id);
-    await this.loadMany([...affected]);
+    if (currentLocks().length) recoverContracts();
+    await this.fenceLifecycle(affected, async () => {
+      for (const id of affected) for (const dependent of this.dependents(id)) affected.add(dependent);
+      await this.unloadMany(affected);
+      for (const id of this.discover(affected)) affected.add(id);
+      // Plugins that were waiting for a dependency get another chance.
+      for (const p of this.plugins.values()) if (p.status === 'blocked') affected.add(p.id);
+      for (const id of [...affected]) if (!this.plugins.has(id)) affected.delete(id);
+      await this.loadMany([...affected]);
+    });
   }
 
-  async setEnabled(id: string, enabled: boolean) {
-    const p = this.get(id);
-    if (id === 'switchboard' && enabled) throw badRequest('The Switchboard plugin has been replaced by Peers');
-    upsertRow(id);
-    run('UPDATE plugins SET enabled = ? WHERE id = ?', enabled ? 1 : 0, id);
-    p.enabled = enabled;
-    await this.reload([id]);
+  fenceLifecycle<T>(ids: Iterable<string>, fn: () => Promise<T>) {
+    const affected = new Set(ids);
+    for (const id of affected) for (const dependant of this.dependents(id)) affected.add(dependant);
+    return fenceContracts(affected, async () => {
+      const added: string[] = [];
+      for (const [id, service] of this.services) {
+        if (affected.has(service.pluginId) && !this.fencedServices.has(id)) {
+          this.fencedServices.set(id, service.pluginId);
+          added.push(id);
+        }
+      }
+      try { return await fn(); }
+      finally { for (const id of added) this.fencedServices.delete(id); }
+    });
+  }
+
+  captureServiceContract(serviceId: string, cancel?: () => void) {
+    const owner = this.fencedServices.get(serviceId) ?? this.services.get(serviceId)?.pluginId;
+    const release = owner ? admitContract(owner, cancel) : () => {};
+    const service = this.service(serviceId);
+    return {
+      release,
+      check: () => {
+        if (!service || this.service(serviceId) !== service)
+          throw Object.assign(new HttpError(403, 'contract_binding_unavailable'), { code: 'contract_binding_unavailable' });
+      },
+    };
+  }
+
+  retainUploadBinding(serviceId: string) {
+    const owner = this.services.get(serviceId);
+    if (owner) retainUploadBinding(owner.pluginId);
+  }
+
+  contractDependants() {
+    return [...this.plugins.values(), ...[...contractInventory()].map(pkg => ({
+      manifest: pkg.manifest, enabled: pkg.lock.enabled,
+    }))];
+  }
+
+  changeContract(id: string, action: 'enable' | 'disable' | 'remove' | 'rollback') {
+    const pkg = contractInventory().find(candidate => candidate.manifest.id === id);
+    if (!pkg) throw notFound(`Contract package "${id}" not found`);
+    const locks = action === 'rollback' ? previousLocks(id) : replaceLock(currentLocks(),
+      action === 'remove' ? undefined : { ...pkg.lock, enabled: action === 'enable' }, id);
+    commitContracts(activeGeneration().generation, locks, this.plugins.values(), action === 'remove' && !!pkg.error);
+  }
+
+  private packageRecord(pkg: ReturnType<typeof contractInventory>[number]): PluginRecord {
+    return {
+      id: pkg.manifest.id, manifest: pkg.manifest, dir: '', origin: 'installed', overridesBuiltin: false,
+      source: pkg.lock.source, enabled: pkg.lock.enabled,
+      status: pkg.error ? 'error' : pkg.lock.enabled ? 'active' : 'disabled', error: pkg.error,
+      services: [], logs: [],
+    };
+  }
+
+  list() {
+    const inventory = contractInventory();
+    const packageIds = new Set(inventory.map(pkg => pkg.manifest.id));
+    return [
+      ...[...this.plugins.values()].filter(plugin => !packageIds.has(plugin.id)),
+      ...inventory.map(pkg => this.packageRecord(pkg)),
+    ];
+  }
+
+  setEnabled(id: string, enabled: boolean) {
+    return this.mutate(async reload => {
+      if (contractInventory().some(pkg => pkg.manifest.id === id)) {
+        this.changeContract(id, enabled ? 'enable' : 'disable');
+        return;
+      }
+      const p = this.get(id);
+      if (enabled) requireContractDependencies(p.manifest, activeContractPackages());
+      if (id === 'switchboard' && enabled) throw badRequest('The Switchboard plugin has been replaced by Peers');
+      await this.fenceLifecycle([id], async () => {
+        upsertRow(id);
+        run('UPDATE plugins SET enabled = ? WHERE id = ?', enabled ? 1 : 0, id);
+        p.enabled = enabled;
+        await reload([id]);
+      });
+    });
   }
 
   get(id: string): PluginRecord {
+    const pkg = contractInventory().find(candidate => candidate.manifest.id === id);
+    if (pkg) return this.packageRecord(pkg);
     const p = this.plugins.get(id);
     if (!p) throw notFound(`Plugin "${id}" not found`);
     return p;
   }
 
   service(id: string) {
-    return this.services.get(id)?.service;
+    const owner = this.services.get(id);
+    if (!owner) return;
+    try { this.checkContractAuthority(owner.pluginId); }
+    catch { return; }
+    return owner.service;
+  }
+
+  private checkContractAuthority(id: string) {
+    const seen = new Set<string>();
+    const visit = (target: string) => {
+      if (seen.has(target)) return;
+      seen.add(target);
+      const manifest = this.plugins.get(target)?.manifest;
+      if (!manifest) return;
+      if (manifest.contractDependencies?.length)
+        requireContractDependencies(manifest, activeContractPackages());
+      for (const dependency of manifest.dependencies ?? []) visit(dependency);
+    };
+    visit(id);
   }
 
   /** Settings for the admin UI: secrets are never returned, only whether they are set. */
@@ -406,8 +520,13 @@ class PluginManager {
   }
 
   /** Secret fields that are missing from `values` keep their stored value. */
-  async saveSettings(id: string, values: Record<string, any>) {
+  saveSettings(id: string, values: Record<string, any>) {
+    return this.mutate(reload => this.fenceLifecycle([id], () => this.saveSettingsNow(id, values, reload)));
+  }
+
+  private async saveSettingsNow(id: string, values: Record<string, any>, reload: (ids: string[]) => Promise<void>) {
     const p = this.get(id);
+    if (p.manifest.kind === 'contract') throw badRequest('Contract packages have no settings');
     const stored = this.storedSettings(id);
     const next: Record<string, any> = {};
     for (const f of p.manifest.settings ?? []) {
@@ -420,7 +539,7 @@ class PluginManager {
     }
     upsertRow(id);
     run('UPDATE plugins SET settings_enc = ? WHERE id = ?', encrypt(next), id);
-    await this.reload([id]);
+    await reload([id]);
   }
 
   private storedSettings(id: string): Record<string, any> {
@@ -447,6 +566,17 @@ class PluginManager {
 
   private watch() {
     for (const root of [config.builtinPluginsDir, installedDir()]) this.watchRoot(root);
+    if (!config.sharedContracts) return;
+    try {
+      const watcher = fs.watch(config.dataDir, (_event, file) => {
+        if (file === contractTrustFilename && !this.stopped)
+          this.reload([]).catch(error => console.error('[contracts] Could not reload trust', error));
+      });
+      watcher.on('error', error => console.error('[contracts] Could not watch trust', error));
+      this.watchers.push(watcher);
+    } catch (error) {
+      console.error('[contracts] Could not watch trust', error);
+    }
   }
 
   private watchRoot(root: string) {
@@ -527,6 +657,8 @@ export function validateManifest(m: PluginManifest) {
   if (!ID.test(m.id ?? '')) throw new Error('"id" must be lowercase letters, digits and dashes');
   if (!m.name) throw new Error('"name" is required');
   if (!m.version) throw new Error('"version" is required');
+  validateRequirements(m.contractDependencies);
+  if (m.kind !== undefined && m.kind !== 'contract') throw badRequest('Unknown plugin kind');
   if (m.connectionPolicyUpgrade) {
     const u = m.connectionPolicyUpgrade;
     if (!valid(u.version) || typeof u.legacySetting !== 'string' || !u.legacySetting.trim() || typeof u.serviceId !== 'string' || !u.serviceId.trim()) throw new Error('Invalid connection policy upgrade declaration');
