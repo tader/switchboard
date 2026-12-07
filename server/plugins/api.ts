@@ -3,7 +3,18 @@
 // Plugins only need `import type` from this file, which is erased at runtime, so a
 // plugin installed from any repository can use these types without depending on Switchboard.
 
+export interface ContractRequirement {
+  packageId: string;
+  id: string;
+  major: number;
+  range: string;
+  digests: string[];
+}
+
 export interface PluginManifest {
+  kind?: 'contract';
+  /** Data-only contract requirements, separate from executable dependencies. */
+  contractDependencies?: ContractRequirement[];
   /** Declare the release that replaces a legacy global write setting. Used for
    * pre-update advice and a persisted admin notice; never confers a grant. */
   connectionPolicyUpgrade?: { version: string; legacySetting: string; serviceId: string };
