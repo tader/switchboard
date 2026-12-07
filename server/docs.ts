@@ -87,14 +87,17 @@ function collect(): Doc[] {
   for (const p of plugins.plugins.values()) {
     if (p.status !== 'active') continue;
     const dir = path.join(p.dir, 'docs');
-    if (p.services.length) {
+    const setupServices = p.services.map(service => ({
+      ...service, authMethods: service.authMethods.filter(method => !method.hidden && !method.privateManagement),
+    })).filter(service => service.authMethods.length > 0);
+    if (setupServices.length) {
       docs.push({
         id: `${p.id}/service-overview`, title: `${p.manifest.name} services`, section: 'Services', order: 0,
-        source: p.id, sourceName: p.manifest.name, services: p.services.map(s => s.id), adminOnly: false,
+        source: p.id, sourceName: p.manifest.name, services: setupServices.map(s => s.id), adminOnly: false,
         generate: () => [
           `# ${p.manifest.name} services`,
           'Open [Connections](/connections) to add a service and choose a sign-in method.',
-          ...p.services.flatMap(s => [
+          ...setupServices.flatMap(s => [
             `## ${s.name}`, s.description ?? '',
             ...s.authMethods.map(m => `- **${m.name}**${m.unavailable ? ' — ' + m.unavailable : m.description ? ' — ' + m.description : ''}`),
           ]),

@@ -377,6 +377,7 @@ const migrations: string[] = [
    );
    INSERT INTO contract_generations VALUES (0, '[]');
    INSERT INTO active_contract_generation VALUES (1, 0);`,
+  `ALTER TABLE connections ADD COLUMN private_management INTEGER NOT NULL DEFAULT 0 CHECK (private_management IN (0, 1));`,
 ];
 
 export function initDb() {

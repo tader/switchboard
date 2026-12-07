@@ -4,6 +4,7 @@ import { all, db, now, one, run } from './db.ts';
 import { hashPassword, randomId, randomToken, sha256, verifyPassword } from './crypto.ts';
 import { config } from './config.ts';
 import { badRequest, notFound } from './http.ts';
+import { denyPrivateTokenExpansion } from './connections.ts';
 import { connectionChanged } from './connection-events.ts';
 
 export type Role = 'admin' | 'user';
@@ -258,6 +259,7 @@ export function createToken(
   opts: { audience?: string | null; clientName?: string | null; originKey?: string } = {},
 ) {
   assertOriginActive();
+  if (connectionIds) denyPrivateTokenExpansion(userId, [], connectionIds);
   name = name.trim();
   if (!name) throw badRequest('Give the token a name');
   const secret = `${TOKEN_PREFIX}${randomToken(24)}`;
@@ -271,7 +273,9 @@ export function createToken(
 }
 
 export function updateToken(userId: string, id: string, patch: { name?: string; connectionIds?: string[] | null }) {
-  if (!one('SELECT 1 FROM api_tokens WHERE id = ? AND user_id = ?', id, userId)) throw notFound();
+  const previous = one('SELECT * FROM api_tokens WHERE id = ? AND user_id = ?', id, userId);
+  if (!previous) throw notFound();
+  if (patch.connectionIds !== undefined && (patch.connectionIds !== null || previous.connection_ids !== null)) denyPrivateTokenExpansion(userId, toToken(previous).connectionIds, patch.connectionIds);
   if (patch.name !== undefined) run('UPDATE api_tokens SET name = ? WHERE id = ?', patch.name.trim(), id);
   if (patch.connectionIds !== undefined) {
     run('UPDATE api_tokens SET connection_ids = ? WHERE id = ?', patch.connectionIds ? JSON.stringify(patch.connectionIds) : null, id);

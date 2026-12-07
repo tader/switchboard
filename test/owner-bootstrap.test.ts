@@ -33,18 +33,22 @@ test('owner bootstrap stops at Connect without a profile, flow, connection or up
         fields: [{ key: 'acknowledged', label: 'Acknowledge', type: 'boolean', default: true }],
         async connect() { await fetch('https://resource.invalid'); },
       };
+      const privateMethod = { ...legacy, id: 'private', privateManagement: true, beforeDelete() { throw Error('Unexpected delete'); } };
       return { services: [{ id: 'fixture', name: 'Fixture', baseUrl: 'https://resource.invalid',
-        authMethods: [{ ...legacy, id: 'private', privateManagement: true }, legacy, browser, bootstrap, { ...bootstrap, id: 'no-fresh-profile', browserProfile: {} }],
-      }] };
+        authMethods: [privateMethod, legacy, browser, bootstrap, { ...bootstrap, id: 'no-fresh-profile', browserProfile: {} }],
+      }, { id: 'private-only', name: 'Private only', baseUrl: 'https://resource.invalid', authMethods: [privateMethod] }] };
     };
   `);
   const fetch = t.mock.method(globalThis, 'fetch', () => { throw Error('Outbound networking disabled'); });
   const { initKey } = await import('../server/crypto.ts');
   const database = await import('../server/db.ts');
   const { initDb, all, run } = database;
-  const { createUser, createSession, createToken } = await import('../server/users.ts');
+  const { createUser, createSession, createToken, deleteUser, setPassword, updateToken } = await import('../server/users.ts');
   const { plugins } = await import('../server/plugins/manager.ts');
   const { api } = await import('../server/routes/connections.ts');
+  const { cancelFlow, completeRedirect, listServices, pollDevice } = await import('../server/connections.ts');
+  const { setConnectionShares } = await import('../server/peer-settings.ts');
+  const { encrypt } = await import('../server/crypto.ts');
   const { HttpError } = await import('../server/http.ts');
   const { requestOrigin } = await import('../server/request-origin.ts');
   const { createPeer, remoteServiceId } = await import('../server/peers.ts');
@@ -53,6 +57,7 @@ test('owner bootstrap stops at Connect without a profile, flow, connection or up
   t.after(async () => { await plugins.stop(); database.db.close(); await fs.rm(dir, { recursive: true, force: true }); });
   await plugins.start();
   const user = createUser('owner', 'admin');
+  setPassword(user.id, 'test password');
   const peer = createPeer('Synthetic peer', user.id);
   const cookie = 'switchboard_session=' + createSession(user.id);
   const bearer = 'Bearer ' + createToken(user.id, 'Full access', null).secret;
@@ -105,6 +110,9 @@ test('owner bootstrap stops at Connect without a profile, flow, connection or up
   assert.equal(fetch.mock.callCount(), 0);
 
   const forbidden = { status: 403, data: { error: 'Manage this connection in the private owner console' } };
+  assert.deepEqual(listServices().map(service => service.id), ['fixture']);
+  assert.ok(listServices()[0].methods.some(method => method.id === 'legacy'));
+  assert.ok(!listServices()[0].methods.some(method => method.id === 'private'));
   const privateSetup = { service: 'fixture', method: 'private', privateManagement: true };
   for (const headers of [{}, { authorization: bearer }]) {
     assert.deepEqual(await connect(privateSetup, headers), forbidden);
@@ -120,12 +128,31 @@ test('owner bootstrap stops at Connect without a profile, flow, connection or up
   const ordinary = await connect({ service: 'fixture' }, { authorization: bearer });
   assert.equal(ordinary.data.connection.methodId, 'legacy');
   const id = ordinary.data.connection.id;
-  run('UPDATE connections SET method_id = ? WHERE id = ?', 'private', id);
+  run('UPDATE connections SET method_id = ?, private_management = 1 WHERE id = ?', 'private', id);
   const target = '/api/connections/' + id;
   assert.deepEqual(await connect({ method: 'legacy' }, {}, target + '/reconnect'), forbidden);
   assert.deepEqual(await connect({ name: 'changed' }, {}, target, 'PATCH'), forbidden);
   assert.deepEqual(await connect({}, {}, target, 'DELETE'), forbidden);
+  assert.throws(() => setConnectionShares(user.id, id, { peerIds: [peer.peer.id] }), /private owner console/);
+  assert.throws(() => createToken(user.id, 'Private scope', [id]), /private owner console/);
+  const scoped = createToken(user.id, 'Scoped', []);
+  assert.throws(() => updateToken(user.id, scoped.token.id, { connectionIds: null }), /private owner console/);
+
+  const stamp = Date.now();
+  for (const kind of ['redirect', 'device']) {
+    run(`INSERT INTO connect_flows(id, user_id, service_id, method_id, connection_id, config_enc, pending_enc, kind,
+      expires_at, created_at, origin_key) VALUES (?, ?, 'fixture', 'legacy', ?, ?, ?, ?, ?, ?, 'local')`,
+      kind, user.id, id, encrypt({}), encrypt({}), kind, stamp + 30_000, stamp);
+  }
+  await assert.rejects(completeRedirect('redirect', {}, user), /private owner console/);
+  await assert.rejects(pollDevice('device', user), /private owner console/);
+  await assert.rejects(cancelFlow('device', user), /private owner console/);
+  assert.equal(all('SELECT id FROM connect_flows').length, 2);
+  await cancelFlow('device', user, true);
+  assert.deepEqual(all('SELECT id FROM connect_flows').map(row => row.id), ['redirect']);
+  await cancelFlow('redirect', user, true);
   const otherAdmin = createUser('other-admin', 'admin');
+  setPassword(otherAdmin.id, 'backup password');
   const otherCookie = 'switchboard_session=' + createSession(otherAdmin.id);
   assert.equal((await connect({}, { cookie: otherCookie }, target, 'DELETE')).status, 404);
   assert.equal(all('SELECT method_id FROM connections WHERE id = ?', id)[0].method_id, 'private');
@@ -138,4 +165,10 @@ test('owner bootstrap stops at Connect without a profile, flow, connection or up
   assert.deepEqual(await connect({ ...body, browserProfileId: profiles[0].id }), denied);
   assert.deepEqual(all('SELECT id FROM browser_profiles'), profiles);
   assert.equal(fetch.mock.callCount(), 0);
+  await plugins.stop();
+  assert.equal(plugins.service('fixture'), undefined);
+  assert.deepEqual(await connect({}, {}, target, 'DELETE'), forbidden);
+  const saved = all('SELECT id FROM connections WHERE user_id = ? ORDER BY id', user.id);
+  await assert.rejects(deleteUser(user.id), /private owner console/);
+  assert.deepEqual(all('SELECT id FROM connections WHERE user_id = ? ORDER BY id', user.id), saved);
 });

@@ -1,4 +1,4 @@
-import { loadConnection } from './connections.ts';
+import { denyPrivateConnectionMutation, loadConnection } from './connections.ts';
 import * as peerAccess from './peers.ts';
 import { encrypt, decrypt, randomId } from './crypto.ts';
 import { all, db, now, one, run } from './db.ts';
@@ -49,7 +49,9 @@ function ownedConnection(userId: string, ref: string) {
   if (!row) throw notFound('Connection not found'); return row;
 }
 export function setConnectionShares(userId: string, ref: string, input: unknown) {
-  const row = ownedConnection(userId, ref); const ids = (input as any)?.peerIds;
+  const row = ownedConnection(userId, ref);
+  denyPrivateConnectionMutation(row);
+  const ids = (input as any)?.peerIds;
   if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string') || ids.length > 100) throw badRequest('peerIds must be an array of peer ids');
   const unique = [...new Set<string>(ids)];
   const credentialIds = (input as any)?.credentialPeerIds;
