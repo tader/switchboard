@@ -164,6 +164,20 @@ test("filesystem conformance, authorization and receipts traverse two real peers
   const token = tokenResult.data.secret, base = `/api/connections/${local.id}/contracts/v1`;
   const driver = { describe: () => gateway.request("GET", base, undefined, token), call: (operation: string, args: Record<string, unknown>, idempotencyKey?: string) => gateway.request("POST", base + "/call", { operation, arguments: args, ...(idempotencyKey ? { idempotencyKey } : {}) }, token) };
   await filesystemConformance(driver, "peer");
+  assert.deepEqual((await driver.describe()).data.changes, { native: false, reconciliation: false });
+  const subscriptions = "/api/contracts/v1/subscriptions";
+  const sub = await gateway.request("POST", subscriptions, { connections: [local.id] }, token);
+  assert.equal(sub.status, 201);
+  const subscription = subscriptions + "/" + sub.data.id;
+  assert.equal((await gateway.request("POST", subscription + "/activity", { active: true }, token)).status, 200);
+  await until(async () =>
+    (await gateway.request("GET", subscription + "/status", undefined, token)).data.sources?.[0]?.native.status === "unsupported",
+    "filesystem relay reports unsupported before opening an upstream subscription",
+  );
+  for (const node of [middle, origin])
+    assert.equal(sql(node, db => (db.prepare("SELECT count(*) AS n FROM contract_subscriptions").get() as any).n), 0);
+  assert.equal((await gateway.request("DELETE", subscription, undefined, token)).status, 200);
+
   for (let i = 0; i < 2; i++) {
     const r = await driver.call("filesystem.files.create", { rootId: "rw", path: ["throttled"], data: "" }, "throttled"); assert.equal(r.status, 429, JSON.stringify(r.data)); assert.equal(r.data.error.retryAfterMs, 2345);
   }

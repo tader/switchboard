@@ -1,3 +1,4 @@
+import { supportsContractEvents } from "./registry.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { EventEmitter } from "node:events";
 import { createHash, randomUUID } from "node:crypto";
@@ -143,7 +144,7 @@ export class ContractStore {
           typeof sourceId !== "string" ||
           !sourceId ||
           sourceId.length > 1024 ||
-          !["calendar", "email", "messaging"].includes(event.category) ||
+          !supportsContractEvents(event.category) ||
           ![
             "created",
             "updated",

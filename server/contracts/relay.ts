@@ -1,3 +1,4 @@
+import { peerEventCategories } from "./peer-view.ts";
 import { randomUUID } from "node:crypto";
 import { db } from "../db.ts";
 import { getPeer, requestPeer } from "../peers.ts";
@@ -50,9 +51,6 @@ function parsed(
       return p;
   } catch {}
 }
-function viewCategories(view: ContractView) {
-  return [...new Set(view.operations.map((o) => o.category))];
-}
 export function peerContractSource(
   connection: string,
   row: any,
@@ -84,6 +82,12 @@ export function peerContractSource(
           );
         };
         const description = (await rpc("describe")) as ContractView;
+        const categories = peerEventCategories(description);
+        if (
+          !categories.length ||
+          (description.changes.native !== true && description.changes.reconciliation !== true)
+        )
+          throw Object.assign(Error("watch_not_supported"), { code: "watch_not_supported" });
         let state = parsed(_checkpoint, owner, row.remote_connection_id);
         let nextRenew = 0;
         async function open(resync: boolean) {
@@ -105,7 +109,7 @@ export function peerContractSource(
           await publish({
             events:
               resync || !previous
-                ? viewCategories(description).map((category) => ({
+                ? categories.map((category) => ({
                     sourceId: `peer:${state!.generation}:resync:${category}`,
                     event: {
                       category,
@@ -143,14 +147,16 @@ export function peerContractSource(
               if (page.events.length || page.cursor !== state!.cursor) {
                 const next = { ...state!, cursor: page.cursor };
                 await publish({
-                  events: page.events.map((event: any) => {
-                    if (typeof event.id !== "string" || !/^\d+$/.test(event.id))
-                      throw new HttpError(502, "invalid_contract_response");
-                    return {
-                      sourceId: `peer:${state!.generation}:${event.id}`,
-                      event,
-                    };
-                  }),
+                  events: page.events
+                    .filter((event: any) => categories.includes(event?.category))
+                    .map((event: any) => {
+                      if (typeof event.id !== "string" || !/^\d+$/.test(event.id))
+                        throw new HttpError(502, "invalid_contract_response");
+                      return {
+                        sourceId: `peer:${state!.generation}:${event.id}`,
+                        event,
+                      };
+                    }),
                   checkpoint: JSON.stringify(next),
                 });
                 state = next;
@@ -224,16 +230,19 @@ export async function refreshPeerContract(
       120000,
       abort,
     );
+  const descriptor = (await rpc("describe")) as ContractView;
+  const categories = peerEventCategories(descriptor);
+  if (descriptor.changes.reconciliation !== true || !categories.length)
+    throw new HttpError(501, "collector_not_supported");
   const sub = await rpc("open", { clientKey: "refresh:" + randomUUID() });
   try {
     await rpc("activity", { id: sub.id, activeForMs: 0, pollForMs: 30000 });
     const result = await rpc("refresh", { id: sub.id });
     if (result.status === "completed") {
-      const descriptor = (await rpc("describe")) as ContractView;
       const id = "peer-refresh:" + randomUUID();
       new ContractStore(db).append(
         connection,
-        viewCategories(descriptor).map((category) => ({
+        categories.map((category) => ({
           sourceId: id + ":" + category,
           event: { category, type: "invalidated", resourceType: "scope" },
         })),
