@@ -35,6 +35,34 @@ export async function api<T = any>(path: string, opts: { method?: string; body?:
   return data as T;
 }
 
+export interface FolderAccessChange {
+  id: string;
+  connectionId: string;
+  label: string;
+  kind: 'reduce' | 'replace' | 'disconnect';
+  createdAt: number;
+  affectedRevision?: string | null;
+  state: 'pending' | 'confirmed';
+}
+
+export type FolderMutationReceipt = { state: 'unknown' | 'uncommitted' }
+  | { state: 'committed'; connectionId: string; revision: string; accessChange?: FolderAccessChange };
+
+export function folderMutationReceipt(mutationId: string) {
+  return api<FolderMutationReceipt>(`/connection-folder-mutations/${encodeURIComponent(mutationId)}`, { cache: 'no-store' });
+}
+
+export function listFolderAccessChanges(cursor?: string) {
+  const query = cursor === undefined ? '' : `?${new URLSearchParams({ cursor })}`;
+  return api<{ changes: FolderAccessChange[]; nextCursor?: string }>(
+    `/connection-folder-access-changes${query}`, { cache: 'no-store' },
+  );
+}
+
+export function folderAccessChange(id: string) {
+  return api<FolderAccessChange>(`/connection-folder-access-changes/${encodeURIComponent(id)}`, { cache: 'no-store' });
+}
+
 export interface User {
   id: string;
   username: string;
@@ -58,6 +86,7 @@ export interface Field {
 }
 
 export interface AuthMethod {
+  folderSettings?: true;
   reusable?: boolean;
   id: string;
   name: string;
@@ -95,6 +124,7 @@ export interface Credential {
 export interface BrowserProfile { id: string; name: string | null; connections: {id:string;name:string;serviceId:string}[] }
 
 export interface Connection {
+  displayLabel?: string;
   connectionPolicyLabels?: ConnectionPolicy[];
   bindingRevision?: string;
   connectionPolicies?: Record<string, boolean>;
