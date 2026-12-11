@@ -77,12 +77,24 @@ export function syncPeerConnections(userId: string) {
       run('UPDATE connections SET kind = ?, status = ?, config_enc = NULL, credentials_enc = NULL, account_id = NULL, account_label = NULL, account_avatar = NULL WHERE id = ?', c.kind, c.status, existing.id);
       continue;
     }
-    const base = c.name.replace(/[^a-zA-Z0-9._@+-]+/g, '-').replace(/^[^a-zA-Z0-9]+/, '') || 'shared';
+    let base = localPeerName(c.name);
     let name = base;
-    for (let n = 2; one('SELECT 1 FROM connections WHERE user_id = ? AND name = ?', userId, name); n++) name = `${base}-${n}`;
+    if (one('SELECT 1 FROM connections WHERE user_id = ? AND name = ?', userId, name)) {
+      const peerName = localPeerName(peer.name).slice(0, 98);
+      base = `${base.slice(0, 99 - peerName.length)}-${peerName}`;
+      name = base;
+      for (let n = 2; one('SELECT 1 FROM connections WHERE user_id = ? AND name = ?', userId, name); n++) {
+        const suffix = `-${n}`;
+        name = `${base.slice(0, 100 - suffix.length)}${suffix}`;
+      }
+    }
     run(`INSERT INTO connections (id, user_id, service_id, method_id, name, status, created_at, updated_at, peer_id, remote_connection_id, kind)
       VALUES (?, ?, ?, 'shared', ?, ?, ?, ?, ?, ?, ?)`, randomId('c'), userId, remoteServiceId(peer.id, c.serviceId), name, c.status, t, t, peer.id, c.id, c.kind);
   }
+}
+
+function localPeerName(label: string): string {
+  return (label.replace(/[^a-zA-Z0-9._@+-]+/g, '-').replace(/^[^a-zA-Z0-9]+/, '') || 'shared').slice(0, 100);
 }
 
 export function peerConnection(userId: string, peerId: string, connectionId: string): PeerConnection {

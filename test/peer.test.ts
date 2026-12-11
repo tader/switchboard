@@ -437,8 +437,8 @@ test('a real peer keeps credentials local and executes a per-user connection', a
   const recreated = await peerRequest('POST', '/api/connections', { service: 'mcp', method: 'token', name: 'persisted-local', config: { endpoint: `${peerUrl}/mcp`, token: 'peer-mcp-secret' } });
   assert.notEqual(recreated.data.connection.id, originId);
   await peerRequest('PUT', `/api/connections/${recreated.data.connection.id}/shares`, { peerIds: [peerId] });
-  await waitFor(async () => (await request('GET', '/api/connections')).data.some((c: any) => c.name === 'persisted-local-2'));
-  const replacement = (await request('GET', '/api/connections')).data.find((c: any) => c.name === 'persisted-local-2');
+  await waitFor(async () => (await request('GET', '/api/connections')).data.some((c: any) => c.name === 'persisted-local-Test-laptop'));
+  const replacement = (await request('GET', '/api/connections')).data.find((c: any) => c.name === 'persisted-local-Test-laptop');
   assert.notEqual(replacement.id, handleId);
   assert.equal((await request('GET', `/api/calls/${savedRemote.data.id}`)).data.connectionId, handleId);
   assert.equal((await request('POST', `/api/calls/${savedRemote.data.id}/run`, {})).status, 403, 'saved calls never rebind to a recreated origin');
