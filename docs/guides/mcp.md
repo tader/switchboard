@@ -36,7 +36,7 @@ Everything an assistant does is listed under [Activity](/activity?source=mcp) wi
 - Read validation errors for the field and supported inputs, then correct the request. Repeating an identical failing call does not fix validation.
 - “Sign in to the authentication source on its device” requires a person to sign in on that device. Retrying cannot complete sign-in.
 - HTTP response bodies over 100,000 characters are truncated. Use filters, field selection or a smaller page size, and follow the operation's pagination metadata.
-- HTTP redirects (3xx) are returned as-is with their `location` header. Inspect the destination before making another request; allowed-host checks still apply.
+- HTTP redirects (3xx) are returned as-is by default. Set `follow_redirects: true` on `call` or `call_operation` to follow up to five HTTPS redirects to allowed API hosts or credential-free download hosts configured by the service. The result lists the redirect chain hosts. Other targets and peer redirects remain unchanged with a note.
 
 ## Long-running commands
 
