@@ -15,7 +15,7 @@ import { decrypt, randomId } from '../crypto.ts';
 import { all, now, one, run } from '../db.ts';
 import { HttpError, badRequest, notFound } from '../http.ts';
 import { describe } from '../openapi.ts';
-import { type CallInput, envelope, execute, issueToken, passThrough } from '../proxy.ts';
+import { type CallInput, envelope, execute, passThrough } from '../proxy.ts';
 import { auditFacets, auditHistogram, callerFrom, getAudit, queryAudit } from '../audit.ts';
 import { getDoc, guidesByService, listDocs } from '../docs.ts';
 import { listPeers, requestPeer } from '../peers.ts';
@@ -53,13 +53,13 @@ api.put('/connections/:ref/shares', requireFullAccess, async (c) => c.json(setCo
 api.get('/browser-profiles', requireFullAccess, c => { listConnections(c.get('user').id); return c.json(listBrowserProfiles(c.get('user').id)); });
 api.patch('/browser-profiles/:id', requireFullAccess, async c => c.json(renameBrowserProfile(c.get('user').id, c.req.param('id'), (await c.req.json()).name)));
 
-api.get('/connections', (c) => c.json(listConnections(c.get('user').id, c.get('token')?.connectionIds).map(view => c.get('token')?.connectionIds && view.credential ? { ...view, credential: null, reusable: false, canIssueToken: false } : view)));
+api.get('/connections', (c) => c.json(listConnections(c.get('user').id, c.get('token')?.connectionIds).map(view => c.get('token')?.connectionIds && view.credential ? { ...view, credential: null, reusable: false } : view)));
 
 api.get('/connections/:ref', (c) => {
   const row = getConnectionRow(c.get('user').id, c.req.param('ref'));
   assertConnectionAccess(c, row.id);
   const view = listConnections(c.get('user').id, c.get('token')?.connectionIds).find(view => view.id === row.id)!;
-  return c.json(c.get('token')?.connectionIds && view.credential ? { ...view, credential: null, reusable: false, canIssueToken: false } : view);
+  return c.json(c.get('token')?.connectionIds && view.credential ? { ...view, credential: null, reusable: false } : view);
 });
 
 // POST keeps argument values out of query strings and requires same-origin cookie requests.
@@ -174,14 +174,6 @@ api.delete('/connections/:ref', requireFullAccess, async (c) => {
   await deleteConnection(c.get('user').id, c.req.param('ref'));
   return c.json({ ok: true });
 });
-
-const tokenHandler = async (c: Context<Env>) => {
-  const row = getConnectionRow(c.get('user').id, c.req.param('ref')!);
-  assertConnectionAccess(c, row.id);
-  return c.json(await issueToken(c.get('user'), row.id, c.req.query('force') === '1', callerFrom(c, 'token')));
-};
-api.get('/connections/:ref/token', tokenHandler);
-api.post('/connections/:ref/token', tokenHandler);
 
 api.get('/connections/:ref/openapi', async (c) => {
   const row = getConnectionRow(c.get('user').id, c.req.param('ref'));

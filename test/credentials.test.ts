@@ -64,7 +64,7 @@ before(async () => {
 after(async () => { await plugins.stop(); provider.close(); database.db.close(); fs.rmSync(dir,{recursive:true,force:true}); });
 async function request(route: string, body?: unknown, token = owner.secret, method?: string) {
   const res = await app.request(`/api${route}`,{method:method ?? (body === undefined ? 'GET':'POST'),headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:body === undefined ? undefined:JSON.stringify(body)});
-  return { status:res.status, data:await res.json() as any };
+  return { status:res.status, data:await res.text().then(text => { try { return JSON.parse(text); } catch { return text; } }) as any };
 }
 async function connect(product: string, method = 'token', token = 'original') {
   const flow = await startConnect(user,{service:`reuse-${product}`,method,name:`${product}-${Math.random().toString(36).slice(2)}`,config:{baseUrl:origin,token}});
@@ -96,13 +96,14 @@ test('rotation activates atomically with an outage, rejects invalid credentials,
   assert.equal((await request(`/credentials/${source.id}/rotate`,{version:rotated.data.credential.version,config:{token:'broken'}})).status,400);
   assert.equal(loadConnection(user.id,a.id).conn.credentials.token,'active-during-outage');
 });
-test('owners alone manage credentials and scoped callers cannot retrieve shared SDK tokens', async () => {
+test('owners alone manage credentials and no client can retrieve provider tokens', async () => {
   const a=await connect('a');const source=await promote(a,'Private owner');
   const scoped=createToken(user.id,'scoped',[a.id]);const stranger=createToken(other.id,'other',null);
   assert.equal((await request('/credentials',undefined,scoped.secret)).status,403);
   assert.equal((await request(`/credentials/${source.id}`,undefined,stranger.secret)).status,404);
-  assert.equal((await request(`/connections/${a.id}/token`,undefined,scoped.secret)).status,403);
-  assert.equal((await request(`/connections/${a.id}/token`)).status,200);
+  for (const token of [owner.secret, scoped.secret]) for (const method of ['GET', 'POST']) {
+    assert.equal((await request(`/connections/${a.id}/token`,undefined,token,method)).status,404);
+  }
   assert.equal((await request('/call',{connection:a.id,url:'/a/resource'},scoped.secret)).status,200);
   assert.equal((await request(`/connections/${a.id}/reconnect`,{config:{baseUrl:origin,token:'steal'}},scoped.secret)).status,403);
 });
@@ -216,7 +217,7 @@ test('OAuth independence authorizes a new private grant without changing the sha
   assert.equal(getCredential(user.id, source.id).version, sharedBefore.version);
   assert.equal(loadConnection(user.id, a.id).conn.credentials.accessToken, originalToken);
   const scoped=createToken(user.id,'private-broader-grant',[b.id]);
-  assert.equal((await request(`/connections/${b.id}/token`,undefined,scoped.secret)).status,403);
+  assert.equal((await request(`/connections/${b.id}/token`,undefined,scoped.secret)).status,404);
   assert.equal((await request('/call',{connection:b.id,url:'/a/resource'},scoped.secret)).status,403);
 });
 test('cookie management writes require the same origin and audit never retains replacement secrets', async () => {
@@ -312,9 +313,10 @@ test('credential persistence and failed upstream calls do not hide a still-unres
  try {assert.equal((await request('/call',{connection:a.id,url:'/a/resource'})).data.status,503);assert.equal(connectionStatus(a.id).status,'error');}finally{outage='';}
  assert.equal((await request('/call',{connection:a.id,url:'/a/resource'})).data.status,200);assert.equal(connectionStatus(a.id).status,'ok');
 });
-test('successful cached token issuance clears stale errors without rotated credentials',async()=>{
+test('successful proxy authentication clears stale errors without rotated credentials',async()=>{
  const a=await connect('a');markError(a.id,'Old token provider failure');const before=one('SELECT credentials_enc FROM connections WHERE id=?',a.id).credentials_enc;
- assert.equal((await request(`/connections/${a.id}/token`)).status,200);assert.deepEqual(connectionStatus(a.id),{status:'ok',status_message:null});
+ assert.equal((await request('/call',{connection:a.id,url:'/a/resource'})).data.status,200);
+ assert.equal(requests.at(-1)!.authorization,'Bearer original');assert.deepEqual(connectionStatus(a.id),{status:'ok',status_message:null});
  assert.equal(one('SELECT credentials_enc FROM connections WHERE id=?',a.id).credentials_enc,before);
 });
 test('an older successful request cannot clear a newer error with the same message',async()=>{

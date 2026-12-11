@@ -119,7 +119,6 @@ export interface Connection {
   baseUrl: string | null;
   hasOpenapi: boolean;
   hasWebSocket: boolean;
-  canIssueToken: boolean;
   redirectUri: string | null;
   createdAt: number;
   updatedAt: number;

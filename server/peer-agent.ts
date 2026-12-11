@@ -8,7 +8,7 @@ import { executeWebSocket } from './websocket.ts';
 import { peerWebsocketAccess } from './websocket-access.ts';
 import { toView, loadConnection } from './connections.ts';
 import { plugins } from './plugins/manager.ts';
-import { execute, type CallInput } from './proxy.ts';
+import { credentialSafeHeaders, execute, type CallInput } from './proxy.ts';
 import { setResponseSize, type AuditSource, type Caller } from './audit.ts';
 import { describe } from './openapi.ts';
 import { getUser } from './users.ts';
@@ -85,7 +85,7 @@ export async function handleSharedRequest(peerId: string, peerUserId: string, op
       chunks.push(Buffer.from(chunk.value)); }
   } finally { reader.releaseLock(); }
   const body = Buffer.concat(chunks); if (ex.auditId) setResponseSize(ex.auditId, body.length);
-  return { status: ex.response.status, statusText: ex.response.statusText, headers: [...ex.response.headers.entries()], body: body.toString('base64'),
+  return { status: ex.response.status, statusText: ex.response.statusText, headers: credentialSafeHeaders(ex.response.headers), body: body.toString('base64'),
     url: ex.sent.url, durationMs: ex.durationMs,
     sent: { ...ex.sent, body: ex.sent.body == null ? undefined : Buffer.from(ex.sent.body as any).toString('base64'), bodyEncoding: ex.sent.body == null ? undefined : 'base64' } };
 }

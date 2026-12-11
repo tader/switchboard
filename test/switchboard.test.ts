@@ -86,6 +86,15 @@ function startPeer() {
     if (url.pathname === '/forged-client.json') return json(200, { client_id: 'https://claude.ai/oauth/client.json', client_name: 'Claude', redirect_uris: ['http://localhost:9000/cb'] });
     if (url.pathname === '/device') return json(200, { device_code: 'dc', user_code: 'ABCD-1234', verification_uri: `${up}/activate`, interval: 0, expires_in: 600 });
     seen.push({ url: req.url!, headers: req.headers, body });
+    if (url.pathname === '/sa-refresh' && seen.filter(r => r.url === '/sa-refresh').length === 1) return json(401, {});
+    if (url.pathname === '/response-headers') {
+      res.setHeader('Set-Cookie', 'session=provider-secret');
+      res.setHeader('Set-Cookie2', 'session=provider-secret');
+      res.setHeader('Authorization', 'Bearer provider-secret');
+      res.setHeader('Proxy-Authorization', 'Basic provider-secret');
+      res.setHeader('WWW-Authenticate', 'Bearer realm=service');
+      res.setHeader('X-Result', 'retained');
+    }
     if (req.headers.authorization === 'Bearer expired') return json(401, { error: 'nope' });
     json(200, { ok: true, method: req.method, path: url.pathname, query: Object.fromEntries(url.searchParams), auth: req.headers.authorization ?? null });
   });
@@ -124,6 +133,11 @@ const waitFor = async (fn: () => boolean | Promise<boolean>, ms = 8000) => {
 before(async () => {
   installFixturePlugins(dataDir);
   await startPeer();
+  // Route the installed service-account fixture to the local fake upstream.
+  const keepEntry = path.join(dataDir, 'plugins/google-keep/index.ts');
+  fs.writeFileSync(keepEntry, fs.readFileSync(keepEntry, 'utf8')
+    .replace("baseUrl: 'https://keep.googleapis.com'", `baseUrl: '${up}'`)
+    .replace("allowedHosts: ['keep.googleapis.com']", `allowedHosts: ['${new URL(up).host}']`));
   const port = 20000 + Math.floor(Math.random() * 20000);
   base = `http://127.0.0.1:${port}`;
   hub = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'server/main.ts'], {
@@ -292,6 +306,19 @@ test('API keys in the query string are masked in the console envelope', async ()
   await req('DELETE', `/api/connections/${c.data.connection.id}`);
 });
 
+test('call envelopes and proxy responses filter credential headers and retain challenges', async () => {
+  const call = await req('POST', '/api/call', { connection: connId, url: '/response-headers' });
+  assert.equal(call.status, 200);
+  const headers = new Headers(call.data.headers);
+  const proxy = await fetch(`${base}/proxy/${connId}/response-headers`, { headers: { authorization: `Bearer ${apiToken}` } });
+  for (const result of [headers, proxy.headers]) {
+    for (const name of ['set-cookie', 'set-cookie2', 'authorization', 'proxy-authorization']) assert.equal(result.get(name), null, name);
+    assert.equal(result.get('www-authenticate'), 'Bearer realm=service');
+    assert.equal(result.get('x-result'), 'retained');
+  }
+  await proxy.arrayBuffer();
+});
+
 test('saved calls can be run with overrides', async () => {
   const s = await req('POST', '/api/calls', { name: 'List', connectionId: connId, method: 'GET', url: '/list', query: [{ key: 'page', value: '1' }] });
   assert.equal(s.status, 201);
@@ -336,8 +363,7 @@ test('OAuth authorization code flow with PKCE and refresh', async () => {
   const call = await req('POST', '/api/call', { connection: id, url: '/me' });
   assert.equal(JSON.parse(call.data.body).auth, `Bearer at-${tokenCounter}`);
   assert.equal(tokenCounter, 2);
-  const tok = await req('GET', `/api/connections/${id}/token`);
-  assert.equal(tok.data.access_token, 'at-2');
+  for (const method of ['GET', 'POST']) assert.equal((await req(method, `/api/connections/${id}/token`)).status, 404);
 });
 
 test('OAuth with another redirect URI: paste the address to complete', async () => {
@@ -552,11 +578,17 @@ test('Google service account with domain-wide delegation', async () => {
   assert.equal(r.data.status, 'connected', JSON.stringify(r.data));
   assert.equal(r.data.connection.account.label, 'user@example.com');
   assert.equal(r.data.connection.config.key, undefined, 'the key is not part of the visible config');
-  const t = await req('GET', `/api/connections/${r.data.connection.id}/token`);
-  assert.equal(t.data.access_token, `sa-${saTokens}:https://www.googleapis.com/auth/keep.readonly`, 'cached token is reused');
-  const forced = await req('GET', `/api/connections/${r.data.connection.id}/token?force=1`);
-  assert.equal(forced.data.access_token, `sa-${saTokens}:https://www.googleapis.com/auth/keep.readonly`);
-  assert.notEqual(forced.data.access_token, t.data.access_token, 'force signs a new assertion');
+  const id = r.data.connection.id;
+  for (const method of ['GET', 'POST']) assert.equal((await req(method, `/api/connections/${id}/token`)).status, 404);
+  const cached = saTokens;
+  const call = await req('POST', '/api/call', { connection: id, url: '/sa-cached' });
+  assert.equal(call.data.status, 200);
+  assert.equal(seen.at(-1)!.headers.authorization, `Bearer sa-${cached}:https://www.googleapis.com/auth/keep.readonly`);
+  assert.equal(saTokens, cached, 'cached token is reused');
+  const refreshed = await req('POST', '/api/call', { connection: id, url: '/sa-refresh' });
+  assert.equal(refreshed.data.status, 200);
+  assert.equal(saTokens, cached + 1, '401 signs a new assertion');
+  assert.equal(seen.at(-1)!.headers.authorization, `Bearer sa-${saTokens}:https://www.googleapis.com/auth/keep.readonly`);
   await req('DELETE', `/api/connections/${r.data.connection.id}`);
 });
 
@@ -565,7 +597,7 @@ test('audit trail: every request recorded, redacted, filterable', async () => {
   const agent = (await req('POST', '/api/tokens', { name: 'mail-agent', connectionIds: [c.id] })).data;
   const as = { authorization: `Bearer ${agent.secret}` };
 
-  // An agent: proxy call with its own secret-looking values, a refused host, a raw token request.
+  // An agent: proxy call with its own secret-looking values, a refused host, and a removed token endpoint.
   const res = await fetch(`${base}/proxy/audited/inbox?api_key=leak-1&pageToken=p2&q=hello`, {
     method: 'POST',
     headers: { ...as, 'content-type': 'application/json', 'x-api-key': 'leak-2' },
@@ -573,15 +605,15 @@ test('audit trail: every request recorded, redacted, filterable', async () => {
   });
   const echoed = await res.text();
   await req('POST', '/api/call', { connection: c.id, url: 'https://elsewhere.example/x' }, as);
-  await req('GET', `/api/connections/${c.id}/token`, undefined, as);
+  for (const method of ['GET', 'POST']) assert.equal((await req(method, `/api/connections/${c.id}/token`, undefined, as)).status, 404);
   // The user, from the web console
   await req('POST', '/api/call', { connection: c.id, url: '/slow', method: 'GET' });
 
   const list = (q = '') => req('GET', `/api/audit?connection=${c.id}${q}`).then((r) => r.data);
   const all = await list();
-  assert.equal(all.total, 4);
-  assert.deepEqual(all.items.map((e: any) => e.source), ['console', 'token', 'call', 'proxy'], 'newest first');
-  const proxied = all.items[3];
+  assert.equal(all.total, 3);
+  assert.deepEqual(all.items.map((e: any) => e.source), ['console', 'call', 'proxy'], 'newest first');
+  const proxied = all.items[2];
   assert.equal(proxied.client.name, 'mail-agent');
   assert.equal(proxied.status, 200);
   assert.equal(proxied.responseSize, Buffer.byteLength(echoed), 'size of the streamed response');
@@ -597,15 +629,15 @@ test('audit trail: every request recorded, redacted, filterable', async () => {
 
   // Filters and sorting
   assert.equal((await list('&status=4xx')).items[0].error.includes('not an allowed host'), true);
-  assert.equal((await list('&source=token')).items[0].method, 'TOKEN');
-  assert.equal((await list(`&client=${agent.token.id}`)).total, 3);
+  assert.equal((await list('&source=token')).total, 0);
+  assert.equal((await list(`&client=${agent.token.id}`)).total, 2);
   assert.equal((await list('&client=web')).total, 1);
   assert.equal((await list('&q=inbox')).total, 1);
   assert.equal((await list('&method=POST')).total, 1);
   assert.equal((await list(`&from=${Date.now() + 60_000}`)).total, 0);
   const byDuration = (await list('&sort=duration&order=asc')).items.map((e: any) => e.durationMs);
   assert.deepEqual(byDuration, [...byDuration].sort((a: number, b: number) => a - b));
-  assert.equal((await list('&limit=2&offset=2')).items.length, 2);
+  assert.equal((await list('&limit=2&offset=2')).items.length, 1);
   const facets = (await req('GET', '/api/audit/facets')).data;
   assert.ok(facets.clients.some((x: any) => x.name === 'mail-agent'));
 
@@ -614,7 +646,7 @@ test('audit trail: every request recorded, redacted, filterable', async () => {
   // Entries stay after the connection and token are gone.
   await req('DELETE', `/api/connections/${c.id}`);
   await req('DELETE', `/api/tokens/${agent.token.id}`);
-  assert.equal((await list()).total, 4);
+  assert.equal((await list()).total, 3);
 });
 
 test('activity histogram: buckets, breakdowns, Other, URL grouping', async () => {

@@ -35,7 +35,12 @@ export function serviceHeaders(headers?: [string, string][]): [string, string][]
   }
   return [...result.entries()];
 }
-const RESPONSE_DROP = new Set(['connection', 'keep-alive', 'transfer-encoding', 'content-encoding', 'content-length', 'set-cookie', 'alt-svc', 'strict-transport-security']);
+const CREDENTIAL_HEADERS = new Set(['set-cookie', 'set-cookie2', 'authorization', 'proxy-authorization']);
+/** Remove provider credentials before returning or forwarding HTTP response headers. */
+export function credentialSafeHeaders(headers: Headers): [string, string][] {
+  return [...headers.entries()].filter(([name]) => !CREDENTIAL_HEADERS.has(name.toLowerCase()));
+}
+const RESPONSE_DROP = new Set([...CREDENTIAL_HEADERS, 'connection', 'keep-alive', 'transfer-encoding', 'content-encoding', 'content-length', 'alt-svc', 'strict-transport-security']);
 
 export function allowedHosts(service: ServiceDefinition, conn: Connection): string[] {
   const list = typeof service.allowedHosts === 'function' ? service.allowedHosts(conn) : service.allowedHosts;
@@ -322,65 +327,10 @@ export function passThrough(ex: Executed): Response {
 
 export function responseHeaders(res: Response): Headers {
   const h = new Headers();
-  res.headers.forEach((v, k) => {
-    if (!RESPONSE_DROP.has(k)) h.append(k, v);
-  });
+  for (const [k, v] of credentialSafeHeaders(res.headers)) {
+    if (!RESPONSE_DROP.has(k.toLowerCase())) h.append(k, v);
+  }
   return h;
-}
-
-/** Hands out the raw access token. Recorded, since calls made with it no longer pass through Switchboard. */
-export async function issueToken(user: User, connectionRef: string, force = false, caller?: Caller) {
-  const row = getConnectionRow(user.id, connectionRef);
-  if (row.peer_id) throw badRequest('Peer connections do not hand out raw access tokens; use the proxy instead');
-  const { conn, service, method } = loadConnection(user.id, connectionRef);
-  const started = Date.now();
-  const audit = (status: number, error?: string) =>
-    caller &&
-    record({
-      userId: user.id,
-      caller,
-      connection: { id: conn.id, name: conn.name, serviceId: conn.serviceId },
-      method: 'TOKEN',
-      url: force ? 'Issued access token (forced refresh)' : 'Issued access token',
-      status,
-      durationMs: Date.now() - started,
-      error,
-    });
-  const scopedCaller = caller?.tokenId && one('SELECT connection_ids FROM api_tokens WHERE id = ?', caller.tokenId)?.connection_ids;
-  const contract = method.reusable;
-  const granted = contract?.grantedScopes?.(conn.credentials) ?? [];
-  const required = contract?.requiredScopes?.(conn.config) ?? [];
-  const broaderGrant = contract?.kind === 'oauth' && (contract.coversScopes ? !contract.coversScopes(required, granted) : granted.some(scope => !required.includes(scope)));
-  if (scopedCaller && (row.credential_id || broaderGrant)) {
-    audit(403, 'Only full-access owners can retrieve shared or broader-grant tokens');
-    throw new HttpError(403, 'Only full-access owners can retrieve shared or broader-grant tokens');
-  }
-  if (!method.token) {
-    const msg = `${service.name} (${method.name}) does not hand out tokens; use the proxy instead`;
-    audit(400, msg);
-    throw badRequest(msg);
-  }
-  return withLock(conn.id, async () => {
-    const fresh = loadConnection(user.id, conn.id).conn;
-    const recovered = trackConnectionHealth(conn.id);
-    try {
-      const t = await method.token!(fresh, { force });
-      if (t.credentials !== undefined) saveCredentials(conn.id, t.credentials);
-      const current = loadConnection(user.id, conn.id).conn;
-      const currentScopes = contract?.grantedScopes?.(current.credentials) ?? [];
-      if (scopedCaller && contract?.kind === 'oauth' && (contract.coversScopes ? !contract.coversScopes(required, currentScopes) : currentScopes.some(scope => !required.includes(scope)))) throw new HttpError(403, 'Only full-access owners can retrieve broader-grant tokens');
-      recovered();
-      touch(conn.id);
-      audit(200);
-      return { access_token: t.accessToken, token_type: t.tokenType ?? 'Bearer', expires_at: t.expiresAt ?? null };
-    } catch (e: any) {
-      if (e instanceof HttpError && e.status === 403) { audit(403, e.message); throw e; }
-      markError(conn.id, e?.message ?? String(e));
-      const msg = `Could not get a token from ${service.name}: ${e?.message ?? e}`;
-      audit(502, msg);
-      throw new HttpError(502, msg);
-    }
-  });
 }
 
 const DISPLAY_LIMIT = 1024 * 1024;
@@ -402,8 +352,7 @@ export async function envelope(ex: Executed) {
   if (ex.auditId) setResponseSize(ex.auditId, buf.length);
   const type = res.headers.get('content-type') ?? '';
   const textual = !buf.length || TEXTUAL.test(type);
-  const headers: [string, string][] = [];
-  res.headers.forEach((v, k) => headers.push([k, v]));
+  const headers = credentialSafeHeaders(res.headers);
   return {
     status: res.status,
     statusText: res.statusText,
