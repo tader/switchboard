@@ -30,7 +30,13 @@ These are MCP tools. If your host exposes them as deferred tools, invoke them th
 Paths are relative to the connection's base URL. Credentials are added by Switchboard; never send your own Authorization header.
 For MCP connections use search_mcp_tools → get_mcp_tool → call_mcp_tool, or list/read_mcp_resources and list/get_mcp_prompts. Native resources and prompts use immutable connection IDs in their namespace.
 For connections with hasWebSocket use search_websocket_operations → get_websocket_operation → call_websocket_operation or subscribe_websocket. Preserve event cursors, inspect gaps and terminal status, and unsubscribe when finished. Results are in structuredContent.
-For paginated operations, preserve the same filters and keep calling with the returned nextToken until it is absent before claiming the result is complete. Prefer restrictive filters before paginating.`;
+For paginated operations, preserve the same filters and keep calling with the returned nextToken until it is absent before claiming the result is complete. Prefer restrictive filters before paginating.
+Search with one or two API nouns (messages, issue, comment) from paths, operationIds or summaries, not task phrases. All words must match; partial matches are labeled. For zero hits, retry one noun or an empty query before using call.
+call_operation takes all path, query and header parameters in parameters by documented name, and the request body in body; call uses path_params, query and headers.
+Read validation errors for the named field and supported inputs; correct the input instead of repeating an identical failing call.
+Resolve connections with list_connections each session; names can change, so do not hard-code them.
+status: ok means configured, not verified upstream sign-in. "Sign in to the authentication source on its device" needs a person; retrying does not help.
+HTTP response bodies over 100,000 characters are truncated; narrow with filters, field selection or a smaller page size.`;
 
 type Json = Record<string, any>;
 
@@ -76,12 +82,12 @@ const tools = [
   {
     name: 'search_operations',
     title: 'Search API operations',
-    description: "Search a connection's API reference (OpenAPI) by keywords, e.g. 'list messages' or 'create issue'. Returns method, path, supported parameters, and pagination metadata. Follow with get_operation before call.",
+    description: "Search a connection's API reference (OpenAPI) using one or two API nouns, e.g. 'messages', 'issue' or 'comment'. All words must match; multiword queries without all-word hits return labeled partial matches. Returns method, path, supported parameters, and pagination metadata. Follow with get_operation before call.",
     inputSchema: {
       type: 'object',
       properties: {
         connection: { type: 'string', description: 'Connection name or id' },
-        query: { type: 'string', description: 'Keywords; all must match. Empty lists the first operations.' },
+        query: { type: 'string', description: 'API nouns; all words must match, with a labeled partial fallback when no exact matches exist. Empty lists the first operations.' },
         limit: { type: 'integer', minimum: 1, maximum: 100, default: 20 },
       },
       required: ['connection'],
@@ -110,7 +116,7 @@ const tools = [
     name: 'call',
     title: 'Call an API',
     description:
-      'Make an HTTP request through a connection. Switchboard adds the credentials. path is relative to the base URL (e.g. /gmail/v1/users/me/messages) or an absolute URL on an allowed host; {placeholders} are filled from path_params.',
+      'Make an HTTP request through a connection. Switchboard adds the credentials. path is relative to the base URL (e.g. /gmail/v1/users/me/messages) or an absolute URL on an allowed host; {placeholders} are filled from path_params. 3xx responses are returned as-is with their location header.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -118,7 +124,7 @@ const tools = [
         method: { type: 'string', enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'], default: 'GET' },
         path: { type: 'string' },
         path_params: { type: 'object', additionalProperties: { type: 'string' } },
-        query: { type: 'object', additionalProperties: { type: 'string' }, description: 'Query parameters' },
+        query: { type: 'object', additionalProperties: { type: ['string', 'number', 'boolean'] }, description: 'Query parameters; numbers and booleans are sent as text' },
         headers: { type: 'object', additionalProperties: { type: 'string' } },
         body: { description: 'Request body: a string, or JSON (sent as application/json)' },
       },
@@ -136,7 +142,7 @@ const tools = [
       properties: {
         connection: { type: 'string', description: 'Connection name or id' },
         operationId: { type: 'string', description: 'Exact operationId returned by search_operations or get_operation' },
-        parameters: { type: 'object', additionalProperties: {}, description: 'Parameters by their documented names' },
+        parameters: { type: 'object', additionalProperties: {}, description: 'Path, query and header parameters keyed by their documented names' },
         body: { description: 'Documented request body' },
       },
       required: ['connection', 'operationId'],
@@ -326,9 +332,12 @@ async function runCall(ctx: Ctx, connectionId: string, req: { method: string; ur
   const keep = ['content-type', 'location', 'link', 'etag', 'retry-after', 'x-ratelimit-remaining', 'x-ratelimit-reset'];
   const shown: Json = {};
   for (const k of keep) if (res.headers.get(k)) shown[k] = res.headers.get(k);
-  const textual = !buf.length || /json|text|xml|javascript|yaml|form-urlencoded|graphql/i.test(type);
+  let textual = !buf.length || /json|text|xml|javascript|yaml|form-urlencoded|graphql/i.test(type);
+  if (!textual && !buf.includes(0)) {
+    try { new TextDecoder('utf-8', { fatal: true }).decode(buf); textual = true; } catch { /* Invalid UTF-8 stays binary. */ }
+  }
   let bodyText = textual ? buf.toString('utf8') : `[binary body, ${buf.length} bytes, ${type || 'unknown type'}]`;
-  if (bodyText.length > MAX_TEXT) bodyText = `${bodyText.slice(0, MAX_TEXT)}\n… [truncated; ${buf.length} bytes in total]`;
+  if (bodyText.length > MAX_TEXT) bodyText = `${bodyText.slice(0, MAX_TEXT)}\n… [truncated; ${buf.length} bytes in total; narrow the request with filters, field selection or a smaller page size and paginate]`;
   const head = `HTTP ${res.status} ${res.statusText}\n${Object.entries(shown).map(([k, v]) => `${k}: ${v}`).join('\n')}`;
   return text(`${head}\n\n${bodyText}`, res.status >= 400);
 }
@@ -403,13 +412,17 @@ async function callTool(ctx: Ctx, name: string, args: Json, allowTask = false) {
       if (name === 'search_operations') {
         const words = String(args.query ?? '').toLowerCase().split(/\s+/).filter(Boolean);
         const limit = Math.min(Math.max(Number(args.limit) || 20, 1), 100);
-        const hits = d.operations.filter((o) => {
+        const scored = d.operations.map((o) => {
           const hay = `${o.method} ${o.path} ${o.summary ?? ''} ${o.id} ${o.tag} ${o.description ?? ''}`.toLowerCase();
-          return words.every((w) => hay.includes(w));
+          return { operation: o, score: words.filter((w) => hay.includes(w)).length };
         });
+        let hits = scored.filter(({ score }) => score === words.length).map(({ operation }) => operation);
+        const partial = !hits.length && words.length >= 2;
+        if (partial) hits = scored.filter(({ score }) => score > 0).sort((a, b) => b.score - a.score).map(({ operation }) => operation);
         return json({
           total: hits.length,
-          instruction: 'Use get_operation for the selected operation before call.',
+          ...(partial ? { match: 'partial' } : {}),
+          instruction: `${partial ? 'No operation matched all query words; partial matches are ranked by matched word count. Retry a single API noun or an empty query if needed. ' : ''}Use get_operation for the selected operation before call.`,
           operations: hits.slice(0, limit).map((o) => ({ operationId: o.id, method: o.method, path: api.pathFor(o.path), summary: o.summary, ...operationMetadata(o), ...(o.deprecated ? { deprecated: true } : {}) })),
         });
       }

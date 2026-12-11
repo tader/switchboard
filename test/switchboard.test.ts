@@ -82,6 +82,17 @@ function startPeer() {
         } },
       });
     }
+    if (url.pathname === '/mcp-body') {
+      res.writeHead(200, { 'content-type': 'application/vnd.fixture.raw' });
+      const kind = url.searchParams.get('kind');
+      res.end(kind === 'invalid' ? Buffer.from([0xc3, 0x28]) : kind === 'nul' ? Buffer.from([65, 0, 66]) : kind === 'large' ? 'x'.repeat(100_001) : 'Plain file content: café');
+      return;
+    }
+    if (url.pathname === '/mcp-redirect') {
+      res.writeHead(302, { location: '/mcp-body' });
+      res.end();
+      return;
+    }
     if (url.pathname === '/client.json') return json(200, { client_id: `${up}/client.json`, client_name: 'CIMD App', redirect_uris: ['http://localhost:9000/cb'] });
     if (url.pathname === '/forged-client.json') return json(200, { client_id: 'https://claude.ai/oauth/client.json', client_name: 'Claude', redirect_uris: ['http://localhost:9000/cb'] });
     if (url.pathname === '/device') return json(200, { device_code: 'dc', user_code: 'ABCD-1234', verification_uri: `${up}/activate`, interval: 0, expires_in: 600 });
@@ -935,7 +946,7 @@ test('MCP: legacy initialize, tools and calls through a connection', async () =>
   assert.match(toolText(invalidEnum), /x-mode must be one of: safe, fast/);
 
   const called = await rpc(
-    { id: 6, method: 'tools/call', params: { name: 'call', arguments: { connection: 'mcp-api', method: 'POST', path: '/api/v2/things/{id}', path_params: { id: 'x/1' }, query: { a: '1' }, body: { hello: 'world' } } } },
+    { id: 6, method: 'tools/call', params: { name: 'call', arguments: { connection: 'mcp-api', method: 'POST', path: '/api/v2/things/{id}', path_params: { id: 'x/1' }, query: { a: '1', n: 25, flag: true }, body: { hello: 'world' } } } },
     { token: mcpToken },
   );
   assert.equal(called.data.result.isError, undefined);
@@ -943,6 +954,7 @@ test('MCP: legacy initialize, tools and calls through a connection', async () =>
   const echoed = JSON.parse(toolText(called).split('\n\n')[1]);
   assert.equal(echoed.auth, 'Bearer mcp-secret');
   assert.equal(echoed.path, '/api/v2/things/x/1');
+  assert.deepEqual([echoed.query.n, echoed.query.flag], ['25', 'true'], 'scalar query values are sent as text');
   assert.equal(seen.at(-1)!.body, '{"hello":"world"}');
   assert.equal(seen.at(-1)!.headers['content-type'], 'application/json');
 
@@ -958,6 +970,42 @@ test('MCP: legacy initialize, tools and calls through a connection', async () =>
   assert.equal(audit.total, 5);
   assert.equal(audit.items[0].savedCall, 'MCP saved');
   assert.equal(audit.items[0].client.name, 'claude-desktop');
+});
+
+test('MCP: operation search falls back only without all-word matches and ranks partial results stably', async () => {
+  const search = async (query: string, limit = 20) => (await rpc({ id: 1, method: 'tools/call', params: { name: 'search_operations', arguments: { connection: mcpConn.id, query, limit } } }, { token: mcpToken })).data.result.structuredContent;
+  const ids = (result: any) => result.operations.map((o: any) => o.operationId);
+  const all = await search('');
+  assert.deepEqual(ids(all), ['get /things/{id}', 'updateThing']);
+  const exact = await search('UPDATE thing');
+  assert.deepEqual(ids(exact), ['updateThing']);
+  assert.equal(exact.match, undefined);
+  const ranked = await search('thing update missing');
+  assert.equal(ranked.match, 'partial');
+  assert.match(ranked.instruction, /No operation matched all query words/);
+  assert.deepEqual(ids(ranked), ['updateThing', 'get /things/{id}']);
+  const limited = await search('thing update missing', 1);
+  assert.equal(limited.total, 2);
+  assert.deepEqual(ids(limited), ['updateThing']);
+  assert.deepEqual(ids(await search('thing missing')), ids(all), 'ties retain API order');
+  assert.equal((await search('missing')).total, 0);
+  assert.equal((await search('missing')).match, undefined);
+  assert.equal((await search('missing absent')).total, 0);
+});
+
+test('MCP: vendor text, binary bodies, truncation and manual redirects', async () => {
+  const call = (path: string) => rpc({ id: 1, method: 'tools/call', params: { name: 'call', arguments: { connection: mcpConn.id, path } } }, { token: mcpToken });
+  assert.match(toolText(await call('/mcp-body')), /Plain file content: café/);
+  for (const [kind, size] of [['invalid', 2], ['nul', 3]]) {
+    assert.match(toolText(await call(`/mcp-body?kind=${kind}`)), new RegExp(`\\[binary body, ${size} bytes, application/vnd.fixture.raw\\]`));
+  }
+  const large = toolText(await call('/mcp-body?kind=large'));
+  assert.equal(large.split('\n\n')[1].split('\n')[0].length, 100_000);
+  assert.match(large, /truncated; 100001 bytes in total; narrow.*paginate/);
+  const redirect = toolText(await call('/mcp-redirect'));
+  assert.match(redirect, /^HTTP 302/);
+  assert.match(redirect, /location: \/mcp-body/);
+  assert.doesNotMatch(redirect, /Plain file content/);
 });
 
 test('MCP: pinned SDK negotiates modern and legacy protocols', async () => {
