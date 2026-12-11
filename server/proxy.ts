@@ -276,6 +276,7 @@ async function executeLoaded(loaded: ReturnType<typeof loadConnection>, user: Us
         beforeSend?.();
         authenticationFailed(conn.id, e);
         const terminal = terminalAuthenticationError(e);
+        if (auth.credentialConsumer && e instanceof HttpError && e.status === 503 && ['signin_required', 'authentication_required'].includes((e as any).code)) markError(conn.id, e.message);
         if (terminal) Object.assign(e, { code: 'authentication_required' });
         if (e instanceof HttpError && ([403, 409].includes(e.status) || auth.credentialConsumer && [503, 504].includes(e.status))) throw e;
         const reason = loaded.row.credential_id ? 'Shared credential authentication failed; check or reconnect it' : e?.message ?? String(e);
