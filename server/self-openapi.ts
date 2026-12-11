@@ -158,11 +158,6 @@ export function openapiDocument() {
         delete: op('Connections', 'Disconnect or remove a stale peer handle', { parameters: [ref], description: 'Disconnects a local connection, or removes an imported handle no longer shared by its peer. Saved calls are kept. Removing a stale handle does not change the remote connection. Still-shared handles cannot be removed. Disconnecting the last reference to a local browser profile also deletes its disk data and upgrade backup.' }),
       },
       '/api/connections/{ref}/reconnect': { post: op('Connections', 'Sign in again', { parameters: [ref], description: 'Full-access owners only. Browser authentication retains its original profile; another profile cannot be selected on reconnect. Shared reconnection updates the credential for every linked service; independent requires a fresh private OAuth grant.', requestBody: json({ type: 'object', properties: { method: { type: 'string' }, config: { type: 'object' }, credentialId: { type: 'string' }, independent: { type: 'boolean' } } }, {}) }) },
-      '/api/connections/{ref}/token': {
-        get: op('Connections', 'Get a fresh access token for a provider SDK', {
-          parameters: [ref, { name: 'force', in: 'query', description: '1 to refresh even if still valid', schema: { type: 'string' } }],
-        }),
-      },
       ...Object.fromEntries(['tools/list', 'tools/get', 'tools/call', 'resources/list', 'resources/templates/list', 'resources/read', 'prompts/list', 'prompts/get', 'completion/complete'].map(operation => [
         `/api/connections/{ref}/mcp/${operation}`, { post: op('MCP connections', `MCP ${operation}`, {
           parameters: [ref], requestBody: json(mcpRequest, {}),

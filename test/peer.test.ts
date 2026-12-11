@@ -237,7 +237,7 @@ test('a real peer keeps credentials local and executes a per-user connection', a
 
   const centralDb = fs.readFileSync(path.join(centralDir, 'switchboard.db'));
   assert.equal(centralDb.includes(Buffer.from('peer-only-secret')), false, 'central database contains no local credential plaintext');
-  assert.equal((await request('GET', `/api/connections/${connected.data.connection.id}/token`)).status, 400, 'raw tokens stay on the peer');
+  assert.equal((await request('GET', `/api/connections/${connected.data.connection.id}/token`)).status, 404, 'raw token endpoint is absent');
   assert.equal((await request('DELETE', `/api/connections/${connected.data.connection.id}`)).status, 403);
   assert.equal(connected.data.connection.canRemove, false, 'active shared handles cannot be removed');
 

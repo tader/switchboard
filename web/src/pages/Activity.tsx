@@ -65,7 +65,7 @@ const SOURCES: Record<Entry['source'], string> = {
   call: 'Call API',
   'saved-call': 'Saved call',
   console: 'Console',
-  token: 'Token handed out',
+  token: 'Historical token retrieval',
   plugin: 'Plugin installer',
   mcp: 'MCP',
 };
@@ -446,7 +446,7 @@ function EntryDialog({ id, onClose, onFilter }: { id: number | null; onClose: ()
     </button>
   );
   return (
-    <Dialog open={id !== null} onClose={onClose} size="lg" title={e ? (e.method === 'TOKEN' ? 'Access token handed out' : `${e.method} request`) : 'Request'} description={e && new Date(e.at).toLocaleString()}>
+    <Dialog open={id !== null} onClose={onClose} size="lg" title={e ? (e.method === 'TOKEN' ? 'Historical token retrieval' : `${e.method} request`) : 'Request'} description={e && new Date(e.at).toLocaleString()}>
       {!e ? (
         <div className="flex justify-center py-10">
           <Spinner />
@@ -456,7 +456,7 @@ function EntryDialog({ id, onClose, onFilter }: { id: number | null; onClose: ()
           {e.url && e.method !== 'TOKEN' && <CopyField value={e.url} />}
           {e.error && <Alert>{e.error}</Alert>}
           {e.method === 'TOKEN' && !e.error && (
-            <Alert tone="amber">The raw access token was handed out. Requests made with it go to the service directly and are not in this trail.</Alert>
+            <Alert tone="amber">Historical token retrieval from an older version. Any subsequent requests made directly to the service are absent from this trail.</Alert>
           )}
           <dl className="grid grid-cols-[6rem_1fr] gap-x-3 sm:grid-cols-[8rem_1fr] sm:gap-x-4 gap-y-1.5">
             {e.wsOperation && <><Row label="Operation">{e.wsOperation}</Row><Row label="Target">{e.wsTarget ?? '—'}</Row><Row label="Outcome">{e.wsOutcome}</Row></>}

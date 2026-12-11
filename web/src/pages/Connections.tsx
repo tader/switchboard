@@ -888,18 +888,11 @@ function ScriptsDialog({ connection: c, onClose }: { connection: Connection | nu
           <h3 className="font-medium">Through Switchboard</h3>
           <p className="text-zinc-500 dark:text-zinc-400">
             Send requests to the proxy URL with your Switchboard token. Paths are relative to <code className="font-mono text-xs">{c.baseUrl ?? 'the service'}</code>; Switchboard adds the
-            credentials.
+            credentials server-side. Stored provider credentials are never returned to clients.
           </p>
           <CopyField value={proxy} />
           <CopyField multiline value={`curl -H "Authorization: Bearer $SWITCHBOARD_TOKEN" \\\n  ${proxy}${examplePath}`} />
         </section>
-        {c.canIssueToken && (
-          <section className="space-y-2">
-            <h3 className="font-medium">Access token for an SDK</h3>
-            <p className="text-zinc-500 dark:text-zinc-400">Returns a fresh access token. It is refreshed when needed, so ask for a new one instead of storing it.</p>
-            <CopyField multiline value={`curl -H "Authorization: Bearer $SWITCHBOARD_TOKEN" \\\n  ${info.publicUrl}/api/connections/${c.name}/token`} />
-          </section>
-        )}
         <p className="text-zinc-500 dark:text-zinc-400">
           Need a token?{' '}
           <Link to="/tokens" onClick={onClose} className="font-medium text-indigo-600 hover:underline dark:text-indigo-400">

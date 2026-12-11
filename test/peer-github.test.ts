@@ -160,7 +160,7 @@ test('plugin releases, installation and updates use a shared GitHub connection w
   assert(seen.some(r => r.instance === 'consumer' && r.host === 'api.github.com' && !r.auth), 'automatic public access was tried');
   assert(seen.filter(r => r.auth).every(r => r.instance === 'owner' && r.auth === `Bearer ${secret}`));
   assert(seen.filter(r => r.host === 'codeload.github.com').every(r => r.instance === 'consumer' && !r.auth));
-  assert.equal((await consumer.call('GET', `/api/connections/${shared.id}/token`)).status, 400);
+  assert.equal((await consumer.call('GET', `/api/connections/${shared.id}/token`)).status, 404);
   assert(!JSON.stringify((await consumer.call('GET', '/api/audit')).data).includes(secret));
   const ownerAudit = (await owner.call('GET', '/api/audit?source=plugin')).data;
   assert(ownerAudit.total > 0, 'plugin activity is classified on the owning peer too');

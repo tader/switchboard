@@ -25,7 +25,7 @@ Deleting a connection leaves its credential and other connections intact. Unused
 
 ## Permissions and compatibility
 
-Only the owner with full access can manage reusable credentials or retrieve their SDK tokens. Connection-scoped callers can continue using their permitted proxies and operations; they cannot manage credentials, retrieve shared tokens, or inspect other linked connections. Broader OAuth grants also cannot be exported to connection-scoped callers after fresh independent consent.
+Only the owner with full access can manage reusable credentials. Stored provider credentials are never returned to clients, including full-access owners. Connection-scoped callers can use their permitted proxies and operations; they cannot manage credentials or inspect other linked connections. Use `/proxy/<connection>/<path>` or `POST /api/call` for authenticated requests; Switchboard injects credentials server-side.
 
 Auth methods opt into reuse through a plugin contract. Tokens can be projected between bearer and header/query authentication without exposing them. OAuth additionally checks provider/client identity, account, granted scopes, and the connection's request policy. Destination and permission changes require explicit reapproval. Secret client configuration is held centrally on the credential.
 

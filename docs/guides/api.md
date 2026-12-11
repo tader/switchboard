@@ -25,11 +25,11 @@ A token has one of three kinds of access:
 
 Connections are made in the web app, or with `POST /api/connections`. If a provider only accepts a redirect URI that does not lead to Switchboard (often `http://localhost`), pass it as `redirectUri`. After signing in, send the address the browser ended up on to `POST /api/connect/<flow>/complete`.
 
-Connections are referred to by id or by name, for example `gmail-work`. Names can be changed on the [Connections](/connections) page.
+Connections are referred to by id or by name, for example `work-api`. Names can be changed on the [Connections](/connections) page.
 
 ## Calling a service
 
-HTTP connections support the four methods below. MCP connections use the scoped MCP endpoints described afterwards.
+HTTP connections support the three methods below. MCP connections use the scoped MCP endpoints described afterwards.
 
 ### 1. Proxy
 
@@ -37,10 +37,10 @@ Send the request to `{{publicUrl}}/proxy/<connection>/<path>`, with the path rel
 
 ```bash
 curl -H "Authorization: Bearer $SWITCHBOARD_TOKEN" \
-  "{{publicUrl}}/proxy/gmail-work/gmail/v1/users/me/messages?maxResults=5"
+  "{{publicUrl}}/proxy/work-api/messages?maxResults=5"
 ```
 
-An absolute URL works too, as long as it is on one of the service's hosts: `{{publicUrl}}/proxy/gmail-work/https://www.googleapis.com/...`.
+An absolute URL works too, as long as it is on one of the service's hosts: `{{publicUrl}}/proxy/work-api/https://api.example.com/...`.
 
 ### 2. Call API
 
@@ -49,10 +49,10 @@ An absolute URL works too, as long as it is on one of the service's hosts: `{{pu
 ```bash
 curl -H "Authorization: Bearer $SWITCHBOARD_TOKEN" -H "content-type: application/json" \
   {{publicUrl}}/api/call -d '{
-    "connection": "github-me",
+    "connection": "work-api",
     "method": "GET",
-    "url": "/repos/{owner}/{repo}/issues",
-    "pathParams": { "owner": "octocat", "repo": "hello-world" },
+    "url": "/projects/{project}/issues",
+    "pathParams": { "project": "example" },
     "query": { "state": "open" }
   }'
 ```
@@ -72,22 +72,7 @@ curl -X POST -H "Authorization: Bearer $SWITCHBOARD_TOKEN" \
   "{{publicUrl}}/api/calls/Unread%20mail/run" -d '{ "query": { "maxResults": "20" } }'
 ```
 
-### 4. Access token for an SDK
-
-For libraries that want to talk to the service themselves, such as Google's client libraries or Octokit, Switchboard hands out a fresh access token, refreshed when needed:
-
-```bash
-curl -H "Authorization: Bearer $SWITCHBOARD_TOKEN" {{publicUrl}}/api/connections/gmail-work/token
-```
-
-```json
-{ "access_token": "ya29.…", "token_type": "Bearer", "expires_at": 1791279999000 }
-```
-
-Ask again rather than storing it.
-
-> [!NOTE]
-> Calls made with this token go directly to the service, so they do not appear in the activity log. Only the hand-out itself is recorded.
+Stored provider credentials are never returned to clients. Send requests through `/proxy/<connection>/<path>` or `POST /api/call`; Switchboard injects authentication server-side. Response headers omit `set-cookie`, `set-cookie2`, `authorization` and `proxy-authorization`, while retaining `www-authenticate` challenges.
 
 ## MCP connections
 
@@ -101,7 +86,7 @@ curl -H "Authorization: Bearer $SWITCHBOARD_TOKEN" -H "content-type: application
 
 `tools/list` accepts `query`; `tools/get` accepts `name` and returns the schema. Lists collect pages when `cursor` is omitted; supply a cursor (including an empty string for the first page) to request one page. Reads accept `uri`; prompt requests accept `name` and string-valued `arguments`. Completions accept `ref`, `argument` and optional `context` as defined by MCP.
 
-Responses retain rich content, structured results and `isError`. Tool errors return HTTP 200 with `isError: true`; transport, protocol and authentication failures use error statuses. The proxy and raw token endpoint are for HTTP connections.
+Responses retain rich content, structured results and `isError`. Tool errors return HTTP 200 with `isError: true`; transport, protocol and authentication failures use error statuses. The proxy and `/api/call` are for HTTP connections.
 
 Save tool calls, reads and prompts with `POST /api/calls` using `kind: "mcp"`, `connectionId`, `name` and `mcpRequest` (an object with `operation` and its inputs). Run them through `/api/calls/<id-or-name>/run`; `arguments` overrides merge with saved arguments, and `uri` can override a resource URI. Existing saved HTTP calls keep their behavior.
 
@@ -115,7 +100,7 @@ import os, requests
 sb = requests.Session()
 sb.headers["Authorization"] = f"Bearer {os.environ['SWITCHBOARD_TOKEN']}"
 
-r = sb.get("{{publicUrl}}/proxy/gmail-work/gmail/v1/users/me/messages", params={"q": "is:unread"})
+r = sb.get("{{publicUrl}}/proxy/work-api/messages", params={"q": "is:unread"})
 r.raise_for_status()
 print(r.json()["resultSizeEstimate"])
 ```
@@ -126,19 +111,11 @@ JavaScript:
 const sb = (path, init = {}) =>
   fetch(`{{publicUrl}}${path}`, { ...init, headers: { authorization: `Bearer ${process.env.SWITCHBOARD_TOKEN}`, ...init.headers } });
 
-const res = await sb('/proxy/github-me/user/repos?per_page=5');
-console.log((await res.json()).map((r) => r.full_name));
+const res = await sb('/proxy/work-api/projects?limit=5');
+console.log((await res.json()).map((r) => r.name));
 ```
 
-Using Google's own client library with a token from Switchboard:
-
-```python
-from google.oauth2.credentials import Credentials
-from googleapiclient.discovery import build
-
-token = sb.get("{{publicUrl}}/api/connections/gmail-work/token").json()["access_token"]
-gmail = build("gmail", "v1", credentials=Credentials(token))
-```
+For HTTP libraries, use the proxy URL with your Switchboard token. Libraries that require a raw provider token cannot retrieve one from Switchboard.
 
 ## Good to know
 
@@ -200,11 +177,9 @@ For a local connection whose plugin enables frame proxying, upgrade `/api/connec
 
 Plugins may attach a `rest: { method, path }` binding to a declared WebSocket command. These endpoints are served under `/api/connections/:ref/plugin`; GET arguments come from query parameters and POST/PUT arguments from a JSON body. Boolean query arguments use `true` or `false`. The route validates against the command schema, executes the plugin adapter on an authenticated provider WebSocket, and returns the command's result directly as JSON. Its OpenAPI reference is at `/api/connections/:ref/plugin/openapi.json`. Raw proxies and plugin REST bindings currently require local connections.
 
-The Home Assistant plugin declares GET `/plugin/lovelace/dashboards`, GET `/plugin/lovelace/config`, PUT `/plugin/lovelace/config`, and GET `/plugin/system/logs`, each prefixed by `/api/connections/:ref`. Dashboard configuration calls accept `url_path`; reads also accept `force=true`. PUT accepts the full `{ "url_path": "my-home", "config": { ... } }` configuration and returns JSON `null` when HA acknowledges the save. The logs endpoint returns condensed system-log warnings and errors. Both interfaces connect to Home Assistant over WebSocket.
-
 ## Connection errors and recovery
 
-Connection errors clear after a confirmed successful HTTP request, MCP operation, WebSocket authentication/operation, token issue, or credential provision. Recovery does not require token rotation or reconnecting when the existing authentication already works. The Connections page refreshes automatically.
+Connection errors clear after a confirmed successful HTTP request, MCP operation, WebSocket authentication/operation, or backend credential provision. Recovery does not require token rotation or reconnecting when the existing authentication already works. The Connections page refreshes automatically.
 
 Failed requests and MCP tool errors do not count as recovery. An older in-flight success cannot erase a newer failure. Saving refreshed credentials alone does not clear an unresolved connection error; the operation must succeed.
 
