@@ -88,6 +88,10 @@ function startPeer() {
       res.end(kind === 'invalid' ? Buffer.from([0xc3, 0x28]) : kind === 'nul' ? Buffer.from([65, 0, 66]) : kind === 'large' ? 'x'.repeat(100_001) : 'Plain file content: café');
       return;
     }
+    if (url.pathname === '/mcp-json') return json(200, {
+      value: Array.from({ length: 150 }, (_, id) => ({ id, text: 'x'.repeat(1000) })),
+      '@odata.nextLink': '/mcp-json?page=2', nextToken: 'synthetic-cursor',
+    });
     if (url.pathname === '/mcp-redirect') {
       res.writeHead(302, { location: '/mcp-body' });
       res.end();
@@ -1006,6 +1010,19 @@ test('MCP: vendor text, binary bodies, truncation and manual redirects', async (
   assert.match(redirect, /^HTTP 302/);
   assert.match(redirect, /location: \/mcp-body/);
   assert.doesNotMatch(redirect, /Plain file content/);
+});
+
+test('MCP: large JSON calls return valid collection bodies with pagination and an external note', async () => {
+  const result = await rpc({ id: 1, method: 'tools/call', params: { name: 'call', arguments: { connection: mcpConn.id, path: '/mcp-json' } } }, { token: mcpToken });
+  assert.equal(result.data.result.isError, undefined);
+  assert.equal(result.data.result.structuredContent, undefined);
+  const [, body, note] = toolText(result).split('\n\n');
+  assert.ok(body.length <= 100_000);
+  const parsed = JSON.parse(body);
+  assert.ok(parsed.value.length > 0 && parsed.value.length < 150);
+  assert.equal(parsed['@odata.nextLink'], '/mcp-json?page=2');
+  assert.equal(parsed.nextToken, 'synthetic-cursor');
+  assert.match(note, new RegExp(`Showing ${parsed.value.length} of 150 items`));
 });
 
 test('MCP: pinned SDK negotiates modern and legacy protocols', async () => {
