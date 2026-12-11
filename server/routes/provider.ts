@@ -16,7 +16,8 @@ import { randomToken, sha256 } from '../crypto.ts';
 import { now, one, run, all } from '../db.ts';
 import { badRequest } from '../http.ts';
 import { listConnections } from '../connections.ts';
-import { createToken, deleteToken, getUser } from '../users.ts';
+import { deleteToken, getUser } from '../users.ts';
+import { issueOAuthToken, refreshOAuthToken } from '../oauth-tokens.ts';
 
 export const MCP_RESOURCE = () => `${config.publicUrl}/mcp`;
 const DCR_PREFIX = 'swbc_';
@@ -224,7 +225,12 @@ tokenEndpoint.post('/', async (c) => {
   const p: Record<string, string> = type.includes('json') ? await c.req.json() : Object.fromEntries(new URLSearchParams(await c.req.text()));
   const fail = (error: string, description: string) => c.json({ error, error_description: description }, 400);
   c.header('cache-control', 'no-store');
-  if (p.grant_type !== 'authorization_code') return fail('unsupported_grant_type', 'Only authorization_code is supported');
+  if (p.grant_type === 'refresh_token') {
+    const result = refreshOAuthToken(p);
+    if ('error' in result) return fail(result.error, result.error_description);
+    return c.json(result);
+  }
+  if (p.grant_type !== 'authorization_code') return fail('unsupported_grant_type', 'Use authorization_code or refresh_token');
   const row = p.code ? one('SELECT * FROM oauth_codes WHERE code_hash = ?', sha256(p.code)) : undefined;
   if (row && (row.origin_key ?? 'local') === originKey()) run('DELETE FROM oauth_codes WHERE code_hash = ?', row.code_hash);
   if (!row || (row.origin_key ?? 'local') !== originKey() || row.expires_at < now()) return fail('invalid_grant', 'The code is invalid or expired');
@@ -239,8 +245,7 @@ tokenEndpoint.post('/', async (c) => {
   const user = getUser(row.user_id);
   if (!user || user.disabled) return fail('invalid_grant', 'The user is not active');
   const name = audience === 'mcp' ? `${row.token_name} (MCP)` : row.token_name;
-  const { token, secret } = createToken(user.id, name, row.connection_ids ? JSON.parse(row.connection_ids) : null, null, { audience, clientName: row.client_name, originKey: originKey() });
-  return c.json({ access_token: secret, token_type: 'bearer', token_id: token.id, scope: row.connection_ids ? 'connections' : 'full' });
+  return c.json(issueOAuthToken(user.id, name, row.connection_ids ? JSON.parse(row.connection_ids) : null, { audience, clientName: row.client_name, clientId: row.client_id, resource: row.resource ?? config.publicUrl }));
 });
 
 // --- Dynamic Client Registration (RFC 7591) ---
@@ -281,7 +286,7 @@ registerEndpoint.post('/', async (c) => {
       client_name: name,
       redirect_uris: b.redirect_uris,
       token_endpoint_auth_method: 'none',
-      grant_types: ['authorization_code'],
+      grant_types: ['authorization_code', 'refresh_token'],
       response_types: ['code'],
     },
     201,
@@ -297,7 +302,7 @@ export function authorizationServerMetadata() {
     token_endpoint: `${config.publicUrl}/oauth/token`,
     registration_endpoint: `${config.publicUrl}/oauth/register`,
     response_types_supported: ['code'],
-    grant_types_supported: ['authorization_code'],
+    grant_types_supported: ['authorization_code', 'refresh_token'],
     code_challenge_methods_supported: ['S256'],
     token_endpoint_auth_methods_supported: ['none'],
     client_id_metadata_document_supported: true,
