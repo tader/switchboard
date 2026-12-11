@@ -1139,6 +1139,18 @@ test('MCP: OAuth with dynamic client registration, resource binding and iss', as
   assert.equal(listed.name, 'Test Agent (MCP)');
   assert.equal(listed.audience, 'mcp');
 
+  // Renewal retains MCP restrictions and the selected connections.
+  assert.equal(t.expires_in, 3600);
+  const renewed = await fetch(`${base}/oauth/token`, {
+    method: 'POST', body: new URLSearchParams({ grant_type: 'refresh_token',
+      client_id: client.client_id, refresh_token: t.refresh_token, resource: `${base}/mcp` }),
+  }).then(r => r.json());
+  assert.equal(renewed.token_id, t.token_id);
+  assert.equal(renewed.expires_in, 3600);
+  assert.equal((await req('GET', '/api/connections', undefined, { authorization: `Bearer ${renewed.access_token}` })).status, 401);
+  const refreshedMcp = await rpc({ id: 2, method: 'tools/call', params: { name: 'list_connections', arguments: {} } }, { token: renewed.access_token });
+  assert.deepEqual(refreshedMcp.data.result.structuredContent.items.map((x: any) => x.name), ['mcp-api']);
+
   // A second exchange of the same code fails.
   assert.equal((await token()).error, 'invalid_grant');
 });

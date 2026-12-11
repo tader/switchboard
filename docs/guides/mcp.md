@@ -62,6 +62,8 @@ Upstream connections support Streamable HTTP JSON and SSE responses, MCP 2026-07
 
 Most assistants sign in through your browser: they open Switchboard, you approve, and you choose which connections to share. You can also choose **Everything**, but sharing only what the assistant needs is safer. The assistant then appears on the [API tokens](/tokens) page as *name (MCP)*, where you can revoke it. That token only works for MCP, not for the rest of the API.
 
+New browser authorizations issue access tokens valid for one hour. Clients renew them using rotating refresh tokens, which expire after 90 days without renewal. Revoking the entry on the API tokens page revokes renewal too. Clients must save each replacement refresh token; reusing an old one revokes the authorization and requires signing in again. Existing authorizations and manually created API tokens keep their original expiry.
+
 If an assistant cannot sign in through the browser, [create a token](/tokens) limited to the connections it needs and pass it as a header: `Authorization: Bearer swb_…`. The examples below read it from the `SWITCHBOARD_TOKEN` environment variable.
 
 ## Claude Code

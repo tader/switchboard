@@ -377,6 +377,15 @@ const migrations: string[] = [
    );
    INSERT INTO contract_generations VALUES (0, '[]');
    INSERT INTO active_contract_generation VALUES (1, 0);`,
+  `CREATE TABLE oauth_refresh_tokens (
+     token_hash TEXT PRIMARY KEY,
+     token_id TEXT NOT NULL REFERENCES api_tokens(id) ON DELETE CASCADE,
+     client_id TEXT NOT NULL,
+     resource TEXT NOT NULL,
+     expires_at INTEGER NOT NULL,
+     consumed INTEGER NOT NULL DEFAULT 0
+   );
+   CREATE INDEX oauth_refresh_token_grant ON oauth_refresh_tokens(token_id);`,
 ];
 
 export function initDb() {
