@@ -16,7 +16,7 @@ Switchboard is an [MCP](https://modelcontextprotocol.io) server. Claude, Codex, 
 | Tool | What it does |
 |---|---|
 | `list_connections` | See the connections it may use |
-| `search_operations`, `get_operation` | Look up endpoints in a service's API reference, e.g. "list gmail messages" |
+| `search_operations`, `get_operation` | Look up endpoints in a service's API reference, e.g. "messages" |
 | `call_operation` | Call a discovered operation with validated, automatically mapped parameters |
 | `call` | Make a lower-level request for an undocumented or unusual endpoint |
 | `search_mcp_tools`, `get_mcp_tool`, `call_mcp_tool` | Discover, inspect and call tools on an MCP connection |
@@ -27,6 +27,16 @@ Switchboard is an [MCP](https://modelcontextprotocol.io) server. Claude, Codex, 
 For documented APIs, use `list_connections` → `search_operations` → `get_operation` → `call_operation`. Switchboard maps named inputs to the operation's path, query string, headers and body. Paginated operations explain how to pass `nextToken`; keep the same filters and continue until the response no longer contains one.
 
 Everything an assistant does is listed under [Activity](/activity?source=mcp) with source **MCP**.
+
+## Tips for agents
+
+- Run `list_connections` each session and use its current names or IDs; names can change. `status: ok` means configured, not a live check of upstream sign-in.
+- Search with one or two API nouns such as `messages`, `issue` or `comment`. All words must occur in the method, path, operationId, summary, tag or description. If no operation matches all words, multiword searches return labeled partial matches ranked by word count. Zero hits can mean a poor query: retry a single noun or an empty query to list operations before falling back to `call`.
+- Inspect `get_operation` before calling. For `call_operation`, put every path, query and header parameter in `parameters`, keyed by its documented name; put the request body in `body`. For `call`, use `path_params`, `query` and `headers`.
+- Read validation errors for the field and supported inputs, then correct the request. Repeating an identical failing call does not fix validation.
+- “Sign in to the authentication source on its device” requires a person to sign in on that device. Retrying cannot complete sign-in.
+- HTTP response bodies over 100,000 characters are truncated. Use filters, field selection or a smaller page size, and follow the operation's pagination metadata.
+- HTTP redirects (3xx) are returned as-is with their `location` header. Inspect the destination before making another request; allowed-host checks still apply.
 
 ## Long-running commands
 
