@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.22.0](https://github.com/tader/switchboard/compare/v0.21.0...v0.22.0) (2026-12-11)
+
+
+### Features
+
+* **mcp:** keep truncated JSON responses valid ([#110](https://github.com/tader/switchboard/issues/110)) ([bda7404](https://github.com/tader/switchboard/commit/bda740442eba6407d139c07330e0a70c83709871))
+* **mcp:** opt-in redirect following with credential-free download hosts ([#108](https://github.com/tader/switchboard/issues/108)) ([58d414b](https://github.com/tader/switchboard/commit/58d414bfb05ca735a5b78208305f2c9c6d147514))
+
+
+### Bug Fixes
+
+* **peers:** give imported connections deterministic names ([#109](https://github.com/tader/switchboard/issues/109)) ([f7dab1a](https://github.com/tader/switchboard/commit/f7dab1a59e27d34052c9a17f7d40b1f9e7b1f499))
+* report sign-in-required connections in list_connections ([#107](https://github.com/tader/switchboard/issues/107)) ([b3790b3](https://github.com/tader/switchboard/commit/b3790b312f822049a42c29b881a28eb4354aa6f3))
+
 ## [0.21.0](https://github.com/tader/switchboard/compare/v0.20.0...v0.21.0) (2026-12-11)
 
 
