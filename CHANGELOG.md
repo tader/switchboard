@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.22.1](https://github.com/tader/switchboard/compare/v0.22.0...v0.22.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* issue expiring OAuth tokens with refresh support ([#112](https://github.com/tader/switchboard/issues/112)) ([17a9d38](https://github.com/tader/switchboard/commit/17a9d381763add51fae6bd558571ddb50bd6621e))
+
 ## [0.22.0](https://github.com/tader/switchboard/compare/v0.21.0...v0.22.0) (2026-12-11)
 
 
