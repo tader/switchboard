@@ -106,6 +106,8 @@ Credentials and config are stored encrypted. Secrets the user typed are only ret
 
 Credentials are only sent to `allowedHosts` (default: the host of `baseUrl`). Entries may be `*.example.com`. `baseUrl`, `allowedHosts` and `openapi` may be functions of the connection, for services where the user enters the URL.
 
+`downloadHosts?: string[] | ((conn) => string[])` lists credential-free HTTPS download targets using the same host patterns as `allowedHosts` (including `*.example.com`). MCP `call` and `call_operation` follow up to five redirects only when `follow_redirects: true`. Allowed API hosts use the normal authenticated proxy; download hosts receive GET requests with only the caller's `Accept` header, if supplied, and no Authorization, cookies, plugin headers or other caller headers. Never put API hosts that expect credentials in `downloadHosts`. Download targets must resolve to public addresses; private and loopback addresses are blocked. Peer redirects remain unchanged with a note.
+
 ## Shared building blocks
 
 Switchboard bundles only `mcp`, `api-key`, and `oauth2`. Provider integrations are installed from Community.

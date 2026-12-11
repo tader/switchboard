@@ -13,7 +13,8 @@ import { getConnectionRow, listConnections, loadConnection, resolveBaseUrl, toVi
 import { all, one } from './db.ts';
 import { HttpError } from './http.ts';
 import { describe } from './openapi.ts';
-import { execute } from './proxy.ts';
+import { allowedHosts, execute, hostAllowed } from './proxy.ts';
+import { publicOAuthFetch } from './public-network.ts';
 import { isApiToken, tokenUser } from './users.ts';
 import { requestPeer } from './peers.ts';
 import { executeMcp, type McpInput } from './provider-mcp.ts';
@@ -115,7 +116,7 @@ const tools = [
     name: 'call',
     title: 'Call an API',
     description:
-      'Make an HTTP request through a connection. Switchboard adds the credentials. path is relative to the base URL (e.g. /gmail/v1/users/me/messages) or an absolute URL on an allowed host; {placeholders} are filled from path_params. 3xx responses are returned as-is with their location header.',
+      'Make an HTTP request through a connection. Switchboard adds the credentials. path is relative to the base URL (e.g. /gmail/v1/users/me/messages) or an absolute URL on an allowed host; {placeholders} are filled from path_params. 3xx responses are returned as-is unless follow_redirects is true (up to five allowed HTTPS redirects).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -126,6 +127,7 @@ const tools = [
         query: { type: 'object', additionalProperties: { type: ['string', 'number', 'boolean'] }, description: 'Query parameters; numbers and booleans are sent as text' },
         headers: { type: 'object', additionalProperties: { type: 'string' } },
         body: { description: 'Request body: a string, or JSON (sent as application/json)' },
+        follow_redirects: { type: 'boolean', default: false },
       },
       required: ['connection', 'path'],
       additionalProperties: false,
@@ -135,7 +137,7 @@ const tools = [
   {
     name: 'call_operation',
     title: 'Call an API operation',
-    description: 'Call a documented OpenAPI operation by operationId. Switchboard validates and maps its path, query, header, and body inputs automatically. Prefer this over call after get_operation.',
+    description: 'Call a documented OpenAPI operation by operationId. Switchboard validates and maps its path, query, header, and body inputs automatically. Prefer this over call after get_operation. Set follow_redirects to follow up to five allowed HTTPS redirects.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -143,6 +145,7 @@ const tools = [
         operationId: { type: 'string', description: 'Exact operationId returned by search_operations or get_operation' },
         parameters: { type: 'object', additionalProperties: {}, description: 'Path, query and header parameters keyed by their documented names' },
         body: { description: 'Documented request body' },
+        follow_redirects: { type: 'boolean', default: false },
       },
       required: ['connection', 'operationId'],
       additionalProperties: false,
@@ -306,7 +309,7 @@ function operationRequest(operation: any, path: string, supplied: unknown, body:
   return { method: operation.method, url: path, pathParams, query, headers, body: requestBody };
 }
 
-async function runCall(ctx: Ctx, connectionId: string, req: { method: string; url: string; pathParams?: Json; query?: [string, string][]; headers?: [string, string][]; body?: unknown }, savedCall?: string) {
+async function runCall(ctx: Ctx, connectionId: string, req: { method: string; url: string; pathParams?: Json; query?: [string, string][]; headers?: [string, string][]; body?: unknown }, savedCall?: string, followRedirects = false) {
   let body: string | undefined;
   const headers = req.headers ?? [];
   if (req.body !== undefined && req.body !== null && req.body !== '') {
@@ -314,6 +317,8 @@ async function runCall(ctx: Ctx, connectionId: string, req: { method: string; ur
     if (typeof req.body !== 'string' && !headers.some(([k]) => k.toLowerCase() === 'content-type')) headers.push(['content-type', 'application/json']);
   }
   let ex;
+  let redirectNote = '';
+  const chain: string[] = [];
   try {
     ex = await execute(
       ctx.user,
@@ -322,6 +327,45 @@ async function runCall(ctx: Ctx, connectionId: string, req: { method: string; ur
       ctx.c.req.raw.signal,
       callerFrom(ctx.c, 'mcp', savedCall),
     );
+    if (followRedirects) {
+      const row = getConnectionRow(ctx.user.id, connectionId);
+      let method = req.method;
+      let requestBody = body;
+      while ([301, 302, 303, 307, 308].includes(ex.response.status) && ex.response.headers.has('location')) {
+        if (row.peer_id) { redirectNote = 'Redirect not followed: peer connections do not support redirect following.'; break; }
+        // The chain contains the starting host plus one entry per followed hop.
+        if (chain.length > 5) { redirectNote = 'Redirect not followed: limit of 5 hops reached.'; break; }
+        let target: URL;
+        try { target = new URL(ex.response.headers.get('location')!, ex.url); }
+        catch { redirectNote = 'Redirect not followed: invalid location.'; break; }
+        if (target.protocol !== 'https:' || target.username || target.password) {
+          redirectNote = 'Redirect not followed: target must use HTTPS without URL credentials.'; break;
+        }
+        const { service, conn } = loadConnection(ctx.user.id, connectionId);
+        const authenticated = hostAllowed(target.host, allowedHosts(service, conn));
+        const downloads = typeof service.downloadHosts === 'function' ? service.downloadHosts(conn) : service.downloadHosts ?? [];
+        if (!authenticated && !hostAllowed(target.host, downloads.map(host => host.toLowerCase()))) {
+          redirectNote = `Redirect not followed: target host ${target.host} is not allowed.`; break;
+        }
+        const previousHost = ex.url.host;
+        const status = ex.response.status;
+        await ex.response.body?.cancel();
+        if (!authenticated || [301, 302, 303].includes(status)) { method = 'GET'; requestBody = undefined; }
+        if (authenticated) {
+          ex = await execute(ctx.user, connectionId, {
+            method, url: target.href, headers, body: requestBody,
+          }, ctx.c.req.raw.signal, callerFrom(ctx.c, 'mcp', savedCall));
+        } else {
+          const accept = new Headers(headers).get('accept');
+          const response = await publicOAuthFetch(target, {
+            method: 'GET', headers: accept === null ? {} : { accept }, redirect: 'manual', credentials: 'omit',
+          }, AbortSignal.any([ctx.c.req.raw.signal, AbortSignal.timeout(120_000)]));
+          ex = { ...ex, response, url: target, auditId: undefined };
+        }
+        if (!chain.length) chain.push(previousHost);
+        chain.push(ex.url.host);
+      }
+    }
   } catch (e: any) {
     throw new ToolError(e?.message ?? String(e));
   }
@@ -337,7 +381,7 @@ async function runCall(ctx: Ctx, connectionId: string, req: { method: string; ur
   }
   const bodyText = truncateResponseBody(textual ? buf.toString('utf8') : `[binary body, ${buf.length} bytes, ${type || 'unknown type'}]`, buf.length, type);
   const head = `HTTP ${res.status} ${res.statusText}\n${Object.entries(shown).map(([k, v]) => `${k}: ${v}`).join('\n')}`;
-  return text(`${head}\n\n${bodyText}`, res.status >= 400);
+  return text(`${chain.length ? `Redirect chain: ${chain.join(' → ')}\n` : ''}${redirectNote ? `${redirectNote}\n` : ''}${head}\n\n${bodyText}`, res.status >= 400);
 }
 
 async function callTool(ctx: Ctx, name: string, args: Json, allowTask = false) {
@@ -441,7 +485,7 @@ async function callTool(ctx: Ctx, name: string, args: Json, allowTask = false) {
         query: pairs(args.query),
         headers: pairs(args.headers),
         body: args.body,
-      });
+      }, undefined, args.follow_redirects === true);
     }
     case 'call_operation': {
       const row = connectionFor(ctx, args.connection);
@@ -456,7 +500,7 @@ async function callTool(ctx: Ctx, name: string, args: Json, allowTask = false) {
       if (!matches.length) throw new ToolError(`Operation "${args.operationId}" not found; use search_operations.`);
       if (matches.length > 1) throw new ToolError(`OperationId "${args.operationId}" is ambiguous; use the lower-level call tool.`);
       const operation = matches[0];
-      const result = await runCall(ctx, row.id, operationRequest(operation, api.pathFor(operation.path), args.parameters, args.body));
+      const result = await runCall(ctx, row.id, operationRequest(operation, api.pathFor(operation.path), args.parameters, args.body), undefined, args.follow_redirects === true);
       const pagination = operationMetadata(operation).pagination;
       if (pagination) result.content[0].text += `\n\nPagination: ${pagination.instruction}`;
       if (operation.deprecated) result.content[0].text += '\n\nWarning: this operation is deprecated.';

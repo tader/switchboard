@@ -34,9 +34,9 @@ Everything an assistant does is listed under [Activity](/activity?source=mcp) wi
 - Search with one or two API nouns such as `messages`, `issue` or `comment`. All words must occur in the method, path, operationId, summary, tag or description. If no operation matches all words, multiword searches return labeled partial matches ranked by word count. Zero hits can mean a poor query: retry a single noun or an empty query to list operations before falling back to `call`.
 - Inspect `get_operation` before calling. For `call_operation`, put every path, query and header parameter in `parameters`, keyed by its documented name; put the request body in `body`. For `call`, use `path_params`, `query` and `headers`.
 - Read validation errors for the field and supported inputs, then correct the request. Repeating an identical failing call does not fix validation.
-- “Sign in to the authentication source on its device” requires a person to sign in on that device. Retrying cannot complete sign-in.
+- “Sign in to the authentication source on its device” requires a person to sign in on that device. Retrying cannot complete sign-in. A confirmed sign-in failure marks the connection as errored in `list_connections`; the next successful request clears it.
 - HTTP response bodies over 100,000 characters are truncated. Use filters, field selection or a smaller page size, and follow the operation's pagination metadata.
-- HTTP redirects (3xx) are returned as-is with their `location` header. Inspect the destination before making another request; allowed-host checks still apply.
+- HTTP redirects (3xx) are returned as-is by default. Set `follow_redirects: true` on `call` or `call_operation` to follow up to five HTTPS redirects to allowed API hosts or credential-free download hosts configured by the service. The result lists the redirect chain hosts. Other targets and peer redirects remain unchanged with a note.
 
 ## Long-running commands
 
