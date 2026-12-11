@@ -19,6 +19,7 @@ import { isApiToken, tokenUser } from './users.ts';
 import { requestPeer } from './peers.ts';
 import { executeMcp, type McpInput } from './provider-mcp.ts';
 import { federatedList, federatedRequest, namespaceResult } from './mcp-federation.ts';
+import { truncateResponseBody } from './mcp-response.ts';
 
 const MODERN = ['2026-07-28'];
 const LEGACY = ['2025-11-25', '2025-06-18', '2025-03-26'];
@@ -54,8 +55,6 @@ class RpcError extends Error {
 }
 
 // --- tools ---
-
-const MAX_TEXT = 100_000;
 
 const mcpTool = (name: string, description: string, properties: Json, required: string[], readOnlyHint = true) => ({ name, description, inputSchema: { type: 'object', properties: { connection: { type: 'string' }, ...properties }, required: ['connection', ...required], additionalProperties: false }, annotations: { readOnlyHint, openWorldHint: true, ...(readOnlyHint ? {} : { destructiveHint: true, idempotentHint: false }) } });
 
@@ -380,8 +379,7 @@ async function runCall(ctx: Ctx, connectionId: string, req: { method: string; ur
   if (!textual && !buf.includes(0)) {
     try { new TextDecoder('utf-8', { fatal: true }).decode(buf); textual = true; } catch { /* Invalid UTF-8 stays binary. */ }
   }
-  let bodyText = textual ? buf.toString('utf8') : `[binary body, ${buf.length} bytes, ${type || 'unknown type'}]`;
-  if (bodyText.length > MAX_TEXT) bodyText = `${bodyText.slice(0, MAX_TEXT)}\n… [truncated; ${buf.length} bytes in total; narrow the request with filters, field selection or a smaller page size and paginate]`;
+  const bodyText = truncateResponseBody(textual ? buf.toString('utf8') : `[binary body, ${buf.length} bytes, ${type || 'unknown type'}]`, buf.length, type);
   const head = `HTTP ${res.status} ${res.statusText}\n${Object.entries(shown).map(([k, v]) => `${k}: ${v}`).join('\n')}`;
   return text(`${chain.length ? `Redirect chain: ${chain.join(' → ')}\n` : ''}${redirectNote ? `${redirectNote}\n` : ''}${head}\n\n${bodyText}`, res.status >= 400);
 }
