@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.21.0](https://github.com/tader/switchboard/compare/v0.20.0...v0.21.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* GET/POST /api/connections/:ref/token is removed and clients must use the proxy.
+
+### Features
+
+* **mcp:** teach agents discovery, parameter mapping and limits ([#106](https://github.com/tader/switchboard/issues/106)) ([f7f4db9](https://github.com/tader/switchboard/commit/f7f4db9560b2dec35ad195a3853e79fe1c6c5e8e))
+* stop returning provider credentials to API clients ([#104](https://github.com/tader/switchboard/issues/104)) ([4def7aa](https://github.com/tader/switchboard/commit/4def7aa9c089a069afb76e3d974facd82169e6a4))
+
 ## [0.20.0](https://github.com/tader/switchboard/compare/v0.19.0...v0.20.0) (2026-12-07)
 
 
