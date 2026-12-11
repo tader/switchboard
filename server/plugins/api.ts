@@ -347,6 +347,12 @@ export interface ServiceDefinition {
    */
   allowedHosts?: string[] | ((conn: Connection) => string[]);
   /**
+   * Credential-free HTTPS redirect targets for opt-in MCP downloads; same patterns as allowedHosts.
+   * Never include API hosts that expect credentials. Only the caller's Accept header is forwarded:
+   * no Authorization, cookies, plugin headers or other caller headers.
+   */
+  downloadHosts?: string[] | ((conn: Connection) => string[]);
+  /**
    * OpenAPI (3.x) or Swagger (2.0) document: a URL, or the parsed document.
    * When its server is a placeholder or not an allowed host, the connection's base URL is used instead.
    */
