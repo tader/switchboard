@@ -85,26 +85,45 @@ test('keep the launcher dispatcher and its stricter TLS policy', async (t) => {
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const url = 'https://localhost:' + (server.address() as net.AddressInfo).port;
-  await promisify(execFile)(
-    process.execPath,
-    [
-      '--input-type=module',
-      '-e',
-      `
-    import assert from 'node:assert/strict';
-    import {Agent,setGlobalDispatcher,getGlobalDispatcher} from 'undici';
-    const custom=new Agent({connect:{checkServerIdentity:()=>new Error('launcher denied')}});
-    setGlobalDispatcher(custom);
-    const {installTransport,inspectionEnabled,activate}=await import('./server/outbound-transport.ts');
-    installTransport();
-    assert.equal(getGlobalDispatcher(),custom);
-    assert.equal(inspectionEnabled,false);
-    assert.throws(()=>activate([],()=>{}));
-    await assert.rejects(fetch(process.env.FIXTURE_URL),e=>e.cause?.message==='launcher denied');
-    await custom.destroy();
-  `,
-    ],
-    { env: { ...process.env, NODE_EXTRA_CA_CERTS: dir + '/root.pem', FIXTURE_URL: url } },
+  fs.cpSync('node_modules/undici', dir + '/undici', { recursive: true });
+  fs.writeFileSync(dir + '/index.txt', '');
+  fs.writeFileSync(dir + '/root-index.txt', '');
+  fs.writeFileSync(
+    dir + '/ca.cnf',
+    `[ca]
+default_ca = issuer
+[issuer]
+database = index.txt
+certificate = issuer.pem
+private_key = issuer.key
+default_md = sha256
+default_crl_days = 1
+[root]
+database = root-index.txt
+certificate = root.pem
+private_key = root.key
+default_md = sha256
+default_crl_days = 1
+`,
   );
+  for (const args of [
+    ['-name', 'root', '-gencrl', '-out', 'root-crl.pem'],
+    ['-revoke', 'leaf.pem'],
+    ['-gencrl', '-out', 'revoked.pem'],
+  ]) {
+    await promisify(execFile)('openssl', ['ca', '-config', 'ca.cnf', ...args], { cwd: dir });
+  }
+  for (const mode of ['local', 'external', 'crl']) {
+    await promisify(execFile)(process.execPath, ['test/fixtures/launcher.ts'], {
+      env: {
+        ...process.env,
+        NODE_EXTRA_CA_CERTS: dir + '/root.pem',
+        FIXTURE_URL: url,
+        FIXTURE_DIR: dir,
+        FIXTURE_POLICY: mode,
+      },
+      timeout: 10000,
+    });
+  }
   assert.equal(hits, 0);
 });

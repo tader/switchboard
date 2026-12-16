@@ -88,6 +88,7 @@ export function OutboundAuthorities() {
       void load();
     }
     requestAnimationFrame(() => {
+      if (document.activeElement !== document.body) return;
       if (!message && previous.current?.isConnected) previous.current.focus();
       else add.current?.focus();
     });

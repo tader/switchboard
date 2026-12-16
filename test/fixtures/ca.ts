@@ -24,7 +24,7 @@ export function certificates(dir: string) {
     fs.writeFileSync(
       path.join(dir, 'ext'),
       ca
-        ? 'basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign'
+        ? 'basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign'
         : 'basicConstraints=CA:FALSE\nsubjectAltName=' + san + '\nextendedKeyUsage=serverAuth',
     );
     run(

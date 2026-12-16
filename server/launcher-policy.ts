@@ -4,11 +4,43 @@
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
-import { Dispatcher, getGlobalDispatcher } from 'undici';
+import { getGlobalDispatcher } from 'undici';
 
 export const launcherDispatcher = getGlobalDispatcher();
-const initial: object = launcherDispatcher;
-const systemProxy = initial.constructor?.name === 'EnvHttpProxyAgent';
+// Establish the identity of Node's bundled DispatcherBase once, before
+// installing transports. A different Undici copy can have identical class
+// names and still enforce its own TLS or routing policy. The temporary
+// dispatcher is never used for I/O. Restore synchronously before yielding.
+function nativeDispatcherKind() {
+  const agentPrototype = Object.getPrototypeOf(launcherDispatcher);
+  if (
+    !agentPrototype ||
+    launcherDispatcher.dispatch !== agentPrototype.dispatch ||
+    !['Agent', 'EnvHttpProxyAgent'].includes(agentPrototype.constructor?.name)
+  )
+    return;
+  if (typeof http.setGlobalProxyFromEnv !== 'function') return;
+  const restore = http.setGlobalProxyFromEnv({
+    HTTP_PROXY: 'http://proxy.invalid',
+    HTTPS_PROXY: 'http://proxy.invalid',
+  });
+  try {
+    const nativeProxy = Object.getPrototypeOf(getGlobalDispatcher());
+    if (agentPrototype === nativeProxy) return 'proxy';
+    const base = Object.getPrototypeOf(nativeProxy);
+    if (
+      base &&
+      base !== Object.prototype &&
+      Object.getPrototypeOf(agentPrototype) === base &&
+      agentPrototype.constructor.name === 'Agent'
+    )
+      return 'direct';
+  } finally {
+    restore();
+  }
+}
+const kind = nativeDispatcherKind();
+const systemProxy = kind === 'proxy';
 const proxyEnv = (agent: http.Agent & { options?: object }) =>
   (agent.options as { proxyEnv?: NodeJS.ProcessEnv } | undefined)?.proxyEnv;
 const httpEnv = proxyEnv(http.globalAgent);
@@ -17,15 +49,28 @@ const startup = httpsEnv ?? httpEnv;
 const env = process.env;
 const rollback = (env.SWITCHBOARD_OUTBOUND_CA ?? 'enabled') !== 'enabled';
 
+// Only reproduce the standard global HTTPS agent. Unknown options may
+// constrain verification (e.g. crl) or replace the dialer.
+const standardOptions = new Set([
+  'keepAlive',
+  'scheduling',
+  'timeout',
+  'proxyEnv',
+  'defaultPort',
+  'protocol',
+  'noDelay',
+  'path',
+]);
+const nativeAgent = https.globalAgent;
 export const unknownPolicy = !!(
-  initial instanceof Dispatcher ||
-  (systemProxy ? !startup : initial.constructor?.name !== 'Agent' || !!startup) ||
+  !kind ||
+  getGlobalDispatcher() !== launcherDispatcher ||
+  systemProxy !== !!startup ||
   (httpEnv && httpsEnv && httpEnv !== httpsEnv) ||
-  https.globalAgent.constructor !== https.Agent ||
-  !https.globalAgent.options ||
-  ['ca', 'cert', 'key', 'checkServerIdentity', 'secureContext', 'minVersion', 'ciphers'].some(
-    (k) => k in https.globalAgent.options,
-  )
+  Object.getPrototypeOf(nativeAgent) !== https.Agent.prototype ||
+  nativeAgent.createConnection !== https.Agent.prototype.createConnection ||
+  !nativeAgent.options ||
+  Reflect.ownKeys(nativeAgent.options).some((key) => typeof key !== 'string' || !standardOptions.has(key))
 );
 export const disabledReason = rollback
   ? 'Outbound CA trust is disabled by the administrator. Saved approvals are inactive.'
