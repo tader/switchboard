@@ -33,7 +33,8 @@ Local recovery links work once, expire after 10 minutes, and replace older invit
 | `SWITCHBOARD_DATA_DIR` | `.data` (`/data` in the image) | Database, encryption key, installed plugins. |
 | `SWITCHBOARD_SECRET_KEY` | generated in the data dir | 32 bytes (hex or base64) used to encrypt credentials at rest. |
 | `SWITCHBOARD_ADMIN_USERNAME` | `admin` | Who the setup link is for. |
-| `SWITCHBOARD_GITHUB_TOKEN` | | For fetching plugin catalogs, installing from private repos and higher rate limits. |
+| `SWITCHBOARD_GITHUB_TOKEN` | | Server-wide fallback for plugin catalogs, installs and updates, including private repositories. |
+| `SWITCHBOARD_PLUGIN_INSTALL_GITHUB_TOKEN` | | [Rate-limit fallback](#run-a-peer-without-docker) for plugin catalogs and new installs only. |
 | `SWITCHBOARD_PORT` / `SWITCHBOARD_HOST` | `8770` / `0.0.0.0` | |
 | `SWITCHBOARD_SESSION_TTL_SECS` | 14 days | |
 | `SWITCHBOARD_WATCH_PLUGINS` | `true` | Reload plugins when their files change. |
@@ -70,10 +71,25 @@ export SWITCHBOARD_HOST=127.0.0.1
 export SWITCHBOARD_PORT=8770
 export SWITCHBOARD_PUBLIC_URL=http://127.0.0.1:8770
 export SWITCHBOARD_DATA_DIR="$HOME/.local/share/switchboard-peer"
-
-
 npm start
 ```
+
+**Optional GitHub rate-limit fallback.** If GitHub rate-limits **Plugins → Community**, create a [fine-grained personal access token](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens). For public plugins, choose **Public repositories** and leave permissions at their read-only defaults. No extra permissions are needed.
+
+Stop the server with Ctrl+C. In the same terminal, run this instead of `npm start` (requires Bash). Paste the token at the hidden prompt and press Enter. The value stays out of shell history and command arguments.
+
+```bash
+bash -c '
+  read -rsp "GitHub token: " SWITCHBOARD_PLUGIN_INSTALL_GITHUB_TOKEN || exit 1
+  echo
+  export SWITCHBOARD_PLUGIN_INSTALL_GITHUB_TOKEN
+  npm start
+'
+```
+
+The server reads the token at startup. Restart to change or remove it. In automatic mode, Switchboard tries anonymous access first. It retries rate-limited GitHub API requests with this token only for catalog browsing and new installs, including previews and dependencies. Plugin and server updates never use it.
+
+For private plugins or authenticated plugin updates, select a GitHub connection with read access to the repository, or set `SWITCHBOARD_GITHUB_TOKEN` at startup for server-wide plugin access. Automatic mode tries that broader token before saved connections on access failures. An explicit connection takes precedence over both tokens. Neither creates a GitHub service connection.
 
 The local UI is then available only on that machine at `http://127.0.0.1:8770`. Open the setup link printed on first start to create its local administrator. Under **Peers**, add an outgoing peer with the accepting instance’s URL and device token. Machine-specific plugins are configured in this local UI; for example, install **Shell command** from **Plugins → Community**, then enable **Allow shell commands** under **Plugins → Shell command → Settings** before the Shell command service can be shared with peers.
 
