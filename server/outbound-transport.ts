@@ -1,3 +1,5 @@
+import { disabledReason, unknownPolicy, launcherDispatcher, viaProxy } from './launcher-policy.ts';
+export { inspectionEnabled } from './launcher-policy.ts';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
@@ -12,33 +14,6 @@ export function certificateFailure(error: any): boolean {
     'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
     'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
   ].includes(error?.code ?? error?.cause?.code);
-}
-
-const env = process.env;
-const proxyEnv = (https.globalAgent.options as { proxyEnv?: NodeJS.ProcessEnv }).proxyEnv;
-const endpoint =
-  proxyEnv && ((proxyEnv.https_proxy ?? proxyEnv.HTTPS_PROXY) || (proxyEnv.http_proxy ?? proxyEnv.HTTP_PROXY));
-const bypass = proxyEnv?.no_proxy ?? proxyEnv?.NO_PROXY ?? '';
-export const inspectionEnabled =
-  (env.SWITCHBOARD_CA_INSPECTION ?? 'auto') === 'auto' &&
-  ![env, proxyEnv].some(
-    (e) =>
-      e && ['https_proxy', 'HTTPS_PROXY', 'http_proxy', 'HTTP_PROXY', 'ALL_PROXY', 'all_proxy'].some((k) => e[k]),
-  );
-
-// Mirror the packaged fetch dispatcher. Decide before substituting a pinned IP.
-function viaProxy(host: string, port: number) {
-  if (!endpoint || bypass === '*') return;
-  for (const entry of bypass
-    .toLowerCase()
-    .split(/[,\s]+/)
-    .filter(Boolean)) {
-    const match = entry.match(/^(.+):(\d+)$/);
-    if (match && Number(match[2]) && Number(match[2]) !== port) continue;
-    const name = (match?.[1] ?? entry).replace(/^\*?\./, '');
-    if (host === name || host.endsWith('.' + name)) return;
-  }
-  return new URL(endpoint);
 }
 
 function tunnel(proxy: URL, address: string, port: number, signal: AbortSignal) {
@@ -95,9 +70,16 @@ class Generation {
     // Each live pooled socket listens for retirement, until the socket closes.
     setMaxListeners(0, this.controller.signal);
   }
-  async connect(host: string, port: number, address: string, request: AbortSignal, legacy?: string[]) {
+  async connect(
+    host: string,
+    port: number,
+    address: string,
+    request: AbortSignal,
+    legacy?: string[],
+    pinned = false,
+  ) {
     const signal = AbortSignal.any([request, this.controller.signal]);
-    const proxy = viaProxy(net.isIPv6(host) ? '[' + host + ']' : host, port);
+    const proxy = viaProxy(host, port, pinned);
     // Keep partial-chain verification isolated from the default root set.
     for (const ca of [legacy, ...(this.anchors.length ? [this.anchors] : [])]) {
       signal.throwIfAborted();
@@ -124,7 +106,7 @@ class Generation {
         signal.throwIfAborted();
         if (address !== host && socket.remoteAddress !== address && !proxy)
           throw new Error('Unexpected HTTPS peer');
-        if (!legacy) {
+        if (!pinned) {
           // The connect deadline must not end a pooled connection.
           signal.removeEventListener('abort', abort);
           this.controller.signal.addEventListener('abort', abort, { once: true });
@@ -153,8 +135,9 @@ export async function retire() {
   await previous?.agent.destroy(paused());
 }
 export function installTransport() {
-  if (!installed) {
+  if (!disabledReason && !installed) {
     const baseline = getGlobalDispatcher();
+    if (baseline !== launcherDispatcher) throw new Error('HTTPS policy changed during startup');
     class Managed extends Dispatcher {
       dispatch(options: Dispatcher.DispatchOptions, handler: Dispatcher.DispatchHandler) {
         if (!String(options.origin).startsWith('https:') || options.upgrade)
@@ -167,12 +150,17 @@ export function installTransport() {
   }
 }
 export function activate(anchors: string[], beforeOpen: () => void) {
+  if (disabledReason) throw new Error(disabledReason);
   installTransport();
   if (active) throw new Error('Retire the current HTTPS transport first');
   const next = new Generation(anchors);
   beforeOpen();
   active = next;
 }
+// During rollback keep native proxy routing and numeric CONNECT pinning,
+// without installing a fetch dispatcher or loading outbound grants.
+const rollbackTransport = disabledReason && !unknownPolicy ? new Generation([]) : undefined;
 export function pinnedGeneration() {
-  return installed ? generation() : undefined;
+  if (unknownPolicy) throw new HttpError(503, 'Cannot safely pin HTTPS with the current launcher policy.');
+  return installed ? generation() : rollbackTransport;
 }

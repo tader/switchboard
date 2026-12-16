@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import dns from 'node:dns/promises';
-import { execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
+import { execFile, execFileSync } from 'node:child_process';
 import https from 'node:https';
 import tls from 'node:tls';
 import { Resolver } from 'node:dns/promises';
@@ -19,8 +20,32 @@ test('outbound CA review binds session, selection and acknowledgement. Changes f
   for (const key of Object.keys(process.env)) if (/^(https?|all)_proxy$/i.test(key)) delete process.env[key];
   const { root, issuer, issue } = certificates(dir);
   const leaf = issue('host', 'issuer', false, 'DNS:fixture.example,IP:127.0.0.1');
+  const independent = issue('independent');
+  const normal = issue('normal', 'independent', false, 'IP:127.0.0.1');
+  const baselineServer = https.createServer(
+    { key: normal.key, cert: normal.cert + independent.cert },
+    (req, res) => {
+      if (req.url === '/metadata')
+        res.end(
+          JSON.stringify({
+            client_id: baseline + '/metadata',
+            redirect_uris: ['https://client.example/callback'],
+          }),
+        );
+      else res.end('baseline');
+    },
+  );
+  baselineServer.listen(0, '127.0.0.1');
+  await once(baselineServer, 'listening');
+  const baseline = 'https://127.0.0.1:' + (baselineServer.address() as { port: number }).port;
+  let finish!: () => void;
   let hits = 0;
-  const server = https.createServer({ key: leaf.key, cert: leaf.cert + issuer.cert + root.cert }, (_, res) => {
+  const server = https.createServer({ key: leaf.key, cert: leaf.cert + issuer.cert + root.cert }, (req, res) => {
+    if (req.url === '/held') {
+      res.write('before');
+      finish = () => res.end('after');
+      return;
+    }
     hits++;
     res.end('ok');
   });
@@ -37,16 +62,47 @@ test('outbound CA review binds session, selection and acknowledgement. Changes f
   t.after(async () => {
     await retire();
     server.close();
+    baselineServer.close();
     if (db.isOpen) db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
   await refreshTrust();
   const { outbound } = await import('../server/routes/outbound.ts');
-  const app = new Hono().route('/ca', outbound);
+  const { authorizeApi } = await import('../server/routes/provider.ts');
+  const app = new Hono().route('/ca', outbound).route('/authorize', authorizeApi);
   app.onError((e: any, c) => c.json({ error: e.message }, e.status ?? 500));
   const admin = createUser('admin', 'admin');
   const cookie = createSession(admin.id);
   const flow = randomUUID();
+  const authorize = (url = origin) =>
+    app.request(
+      '/authorize?' +
+        new URLSearchParams({
+          response_type: 'code',
+          client_id: url + '/metadata',
+          redirect_uri: 'https://client.example/callback',
+          code_challenge: 'test',
+          code_challenge_method: 'S256',
+        }),
+      { headers: { cookie: 'switchboard_session=' + cookie } },
+    );
+  async function restart(mode: 'disabled' | 'enabled') {
+    const scratch = dir + '/' + mode;
+    fs.mkdirSync(scratch);
+    db.prepare('VACUUM INTO ?').run(scratch + '/switchboard.db');
+    await promisify(execFile)(process.execPath, ['test/fixtures/restart.ts'], {
+      env: {
+        ...process.env,
+        SWITCHBOARD_DATA_DIR: scratch,
+        SWITCHBOARD_OUTBOUND_CA: mode,
+        NODE_EXTRA_CA_CERTS: dir + '/independent.pem',
+        FIXTURE_ORIGIN: origin,
+        FIXTURE_BASELINE: baseline,
+        FIXTURE_SESSION: cookie,
+      },
+      timeout: 10000,
+    });
+  }
   const call = async (
     path: string,
     body?: object,
@@ -126,7 +182,28 @@ test('outbound CA review binds session, selection and acknowledgement. Changes f
   assert.equal((await call('/confirm', confirm)).revision, 1);
   assert.equal((await call('/confirm', { ...confirm, operation: randomUUID() })).status, 409);
   assert.equal((await call('')).entries[0].fingerprint, intermediate.fingerprint);
+  const { saveCertificate } = await import('../server/metadata-trust.ts');
+  saveCertificate(origin, issuer.cert, admin.id);
+  await restart('disabled');
+  db.exec('DELETE FROM metadata_certificates');
+  hits = 0;
+  // Advance only the CA timer while a real response remains open.
+  const realTimer = globalThis.setTimeout;
+  let wake!: () => void;
+  const timer = t.mock.method(globalThis, 'setTimeout', (fn: () => void, delay: number, ...args: any[]) => {
+    if (delay === 2147483647) wake = fn;
+    return realTimer(fn, delay, ...args);
+  });
   await refreshTrust();
+  const held = await fetch(origin + '/held');
+  const future = Date.now() + 2147483647;
+  const advance = t.mock.method(Date, 'now', () => future);
+  wake();
+  assert.equal(timer.mock.calls.filter((call) => call.arguments[1] === 2147483647).length, 2);
+  advance.mock.restore();
+  timer.mock.restore();
+  finish();
+  assert.equal(await held.text(), 'beforeafter');
   assert.equal(await (await fetch(origin)).text(), 'ok');
   // Hold both an unfinished pinned lookup and an origin handshake across commit.
   const { publicOAuthFetch } = await import('../server/public-network.ts');
@@ -161,8 +238,21 @@ test('outbound CA review binds session, selection and acknowledgement. Changes f
   assert.equal(state.entries.length, 0);
   assert.equal(state.change.activation, 'failed');
   await assert.rejects(fetch(origin));
+  assert.equal((await authorize()).status, 503);
+  assert.equal((await authorize(baseline)).status, 503);
   db.exec('DROP TRIGGER fail');
+  await restart('enabled');
   assert.equal((await call('/retry', {})).effective, 2);
+  const defaults = tls.getCACertificates('default');
+  tls.setDefaultCACertificates([...defaults, independent.cert]);
+  try {
+    assert.equal((await authorize(baseline)).status, 200);
+  } finally {
+    tls.setDefaultCACertificates(defaults);
+  }
+  const afterRetry = await authorize();
+  assert.equal(afterRetry.status, 400);
+  assert.match(await afterRetry.text(), /doesn’t trust this certificate/);
   await assert.rejects(fetch(origin));
   assert.equal(hits, 1);
   assert.equal(one("SELECT count(*) n FROM outbound_changes WHERE action='remove'").n, 1);

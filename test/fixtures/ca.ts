@@ -45,7 +45,7 @@ export function certificates(dir: string) {
     return { key: read(name + '.key'), cert: read(name + '.pem') };
   }
   const root = issue('root'),
-    issuer = issue('issuer', 'root'),
+    issuer = issue('issuer', 'root', true, '', 100),
     other = issue('other', 'root');
   const leaf = issue('leaf', 'issuer', false);
   return { issue, root, issuer, other, leaf };

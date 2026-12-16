@@ -2,6 +2,7 @@ import { X509Certificate } from 'node:crypto';
 import { all, one, run, db } from './db.ts';
 import { describe, parseCA } from './ca-review.ts';
 import { activate, retire, inspectionEnabled } from './outbound-transport.ts';
+import { disabledReason } from './launcher-policy.ts';
 import { HttpError } from './http.ts';
 
 let busy = false;
@@ -16,13 +17,25 @@ export function listTrust() {
   const change = latest();
   return {
     inspectionEnabled,
+    disabledReason,
     entries: desired().map(({ pem, ...entry }) => ({ ...entry, ...describe(new X509Certificate(pem)) })),
     revision: change?.revision ?? 0,
     effective,
     change,
     busy,
-    paused: effective === null,
+    paused: !disabledReason && effective === null,
   };
+}
+
+// Timers are capped at a signed 32-bit delay. Only the final wake retires pools.
+function scheduleExpiry(deadline: number) {
+  expiry = setTimeout(
+    () => {
+      if (Date.now() < deadline) scheduleExpiry(deadline);
+      else void refreshTrust().catch(() => {});
+    },
+    Math.max(1, Math.min(2147483647, deadline - Date.now())),
+  ).unref();
 }
 
 function rebuild() {
@@ -40,10 +53,7 @@ function rebuild() {
     effective = revision;
     if (valid.length) {
       const deadline = Math.min(...valid.map((row) => new X509Certificate(row.pem).validToDate.getTime()));
-      expiry = setTimeout(
-        () => void refreshTrust().catch(() => {}),
-        Math.max(1, Math.min(2147483647, deadline - Date.now())),
-      ).unref();
+      scheduleExpiry(deadline);
     }
   } catch {
     run("UPDATE outbound_changes SET activation='failed',failed_at=? WHERE revision=?", Date.now(), revision);
@@ -51,6 +61,7 @@ function rebuild() {
 }
 
 async function rotate(commit?: () => void) {
+  if (disabledReason) throw new HttpError(403, disabledReason);
   if (busy) throw new HttpError(409, 'Certificate activation already in progress.');
   busy = true;
   effective = null;

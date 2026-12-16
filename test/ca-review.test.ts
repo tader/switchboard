@@ -11,7 +11,7 @@ import { observe, parseCA, checkedAddress } from '../server/ca-review.ts';
 
 test('only peer-supplied signing CAs qualify, including when a root is locally known', async (t) => {
   const dir = fs.mkdtempSync(os.tmpdir() + '/review-');
-  const { root, issuer, leaf, other, issue } = certificates(dir);
+  const { root, issuer, leaf, other } = certificates(dir);
   const defaults = tls.getCACertificates('default');
   tls.setDefaultCACertificates([...defaults, root.cert]);
   let hits = 0;
@@ -38,10 +38,13 @@ test('only peer-supplied signing CAs qualify, including when a root is locally k
     root.cert + root.cert,
     root.cert + leaf.key,
     'junk',
-    issue('expired', undefined, true, '', -1).cert,
+
   ])
     assert.throws(() => parseCA(input));
   assert.equal(parseCA(issuer.cert).subject, 'CN=issuer');
+  const afterExpiry = Date.now() + 101 * 86400000;
+  t.mock.method(Date, 'now', () => afterExpiry);
+  assert.throws(() => parseCA(issuer.cert));
 });
 test('refuse entire mixed address sets', () => {
   for (const a of [

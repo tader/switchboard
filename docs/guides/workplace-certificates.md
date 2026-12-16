@@ -22,6 +22,14 @@ The instance stores approvals in its own database. They apply to default Node fe
 
 Use one server process per data directory. Configure proxies before startup. In mandatory-proxy deployments set `SWITCHBOARD_CA_INSPECTION=disabled`. The default `auto` also disables direct inspection when a proxy endpoint is configured, even with a `NO_PROXY` match. Use paste for proxy-only networks or private destinations. These settings control inspection only. When Node environment proxy routing is enabled, pinned discovery tunnels to the checked numeric address. If the proxy refuses that route, discovery fails.
 
+If a launcher installs a custom fetch dispatcher or an unrecognized TLS policy, Switchboard preserves that dispatcher and disables additional trust and inspection. Pinned discovery returns a temporary service error when it cannot safely reproduce the policy. Configure the launcher before starting Switchboard and use the packaged Node proxy settings for managed trust.
+
+### Temporarily disable outbound trust
+
+Set `SWITCHBOARD_OUTBOUND_CA=disabled` and restart the current Switchboard version. This retires existing connections, returns managed HTTPS to baseline authorities and makes outbound approvals read-only. Check **Admin → Certificates** for the inactive notice. Existing OAuth metadata exceptions still apply to their own origins. The database retains the saved approvals and audit history.
+
+Remove the setting or set it to `enabled` and restart to apply the saved approvals again. Keep the current database and binary together. Older binaries cannot open the upgraded schema.
+
 ## OAuth metadata exceptions
 
 If MCP sign-in reports **Switchboard doesn’t trust this certificate**, your workplace may inspect HTTPS traffic using a company certificate authority. Switchboard uses the operating system’s trusted authorities when fetching OAuth client metadata.

@@ -1,3 +1,4 @@
+import http from 'node:http';
 import tls from 'node:tls';
 import dns from 'node:dns';
 dns.setDefaultResultOrder('ipv4first');
@@ -35,6 +36,18 @@ const url = await origin(leaf);
 const renewed = await origin(issue('renewed', 'issuer', false));
 const sibling = await origin(issue('sibling', 'other', false), other);
 const wrong = await origin(issue('wrong', 'issuer', false, 'DNS:wrong.invalid'));
+const launcher = process.env.FIXTURE_LAUNCHER;
+if (launcher) {
+  for (const key of Object.keys(process.env))
+    if (/^(http|https|no|all)_proxy$/i.test(key)) delete process.env[key];
+  http.setGlobalProxyFromEnv(
+    launcher === 'http'
+      ? { HTTP_PROXY: process.env.FIXTURE_PROXY }
+      : { HTTPS_PROXY: process.env.FIXTURE_PROXY, NO_PROXY: '*.localhost' },
+  );
+  // The recorder distinguishes the native request (hostname) from pinned CONNECT (IP).
+  await assert.rejects(new Promise((resolve, reject) => https.get(url, resolve).on('error', reject)));
+}
 const { activate, retire, inspectionEnabled } = await import('../../server/outbound-transport.ts');
 try {
   const { initDb, run } = await import('../../server/db.ts');
@@ -105,7 +118,7 @@ try {
     );
     await assert.rejects(plugin());
   }
-  if (process.env.https_proxy) {
+  if (process.env.https_proxy || launcher) {
     assert.equal(inspectionEnabled, false);
     const { inspect } = await import('../../server/ca-review.ts');
     await assert.rejects(inspect('https://fixture.example', 'tester', AbortSignal.timeout(100)), {

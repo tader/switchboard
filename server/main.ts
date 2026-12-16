@@ -1,3 +1,4 @@
+import { disabledReason } from './launcher-policy.ts';
 import { outbound } from './routes/outbound.ts';
 import { installTransport } from './outbound-transport.ts';
 import { refreshTrust } from './outbound-store.ts';
@@ -53,8 +54,10 @@ ensureUpdateIdentity();
 runningBuild();
 initKey();
 initDb();
-installTransport();
-await refreshTrust();
+if (!disabledReason) {
+  installTransport();
+  await refreshTrust();
+}
 startMcpTasks();
 startLocalManager();
 

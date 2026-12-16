@@ -5,6 +5,7 @@ import { type Env, requireAdmin, requireUser } from '../auth.ts';
 import { sha256 } from '../crypto.ts';
 import { badRequest, forbidden, HttpError } from '../http.ts';
 import { inspect, describe, parseCA } from '../ca-review.ts';
+import { disabledReason } from '../launcher-policy.ts';
 import { mutate, listTrust, retryActivation } from '../outbound-store.ts';
 
 type Review = {
@@ -36,6 +37,7 @@ outbound.use(
   async (c, next) => {
     if (!c.get('sessionToken') || c.req.header('authorization'))
       throw forbidden('Use an administrator browser session.');
+    if (disabledReason && c.req.method !== 'GET') throw forbidden(disabledReason);
     c.header('Cache-Control', 'no-store');
     await next();
   },

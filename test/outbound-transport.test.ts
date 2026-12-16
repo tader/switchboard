@@ -35,26 +35,76 @@ test('managed HTTPS follows startup proxy policy before and after CA rotation', 
   }
   const route = 'http://127.0.0.1:' + (proxy.address() as net.AddressInfo).port;
   const untrusted = 'https://127.0.0.1:' + (secure.address() as net.AddressInfo).port;
-  for (const mode of ['off', 'env', 'flag', 'bypass', 'all', 'unavailable', 'untrusted']) {
+  for (const mode of ['off', 'env', 'flag', 'bypass', 'all', 'http', 'mixed', 'unavailable', 'untrusted']) {
     recorded.length = 0;
     const env = {
       ...process.env,
+      FIXTURE_LAUNCHER: ['http', 'mixed'].includes(mode) ? mode : '',
+      FIXTURE_PROXY: route,
       SWITCHBOARD_CA_INSPECTION: mode === 'all' || mode === 'flag' ? 'disabled' : 'auto',
       https_proxy: mode === 'unavailable' ? 'http://127.0.0.1:1' : mode === 'untrusted' ? untrusted : route,
       HTTPS_PROXY: 'http://127.0.0.1:1',
-      NO_PROXY: '*',
+      NO_PROXY: 'unused.invalid',
       no_proxy: mode === 'bypass' ? 'localhost' : mode === 'all' ? '*' : '',
       NODE_USE_ENV_PROXY: mode === 'env' ? '1' : '0',
       FAIL_PROXY: ['untrusted', 'unavailable'].includes(mode) ? '1' : '',
     };
     await promisify(execFile)(
       process.execPath,
-      [...(['off', 'env'].includes(mode) ? [] : ['--use-env-proxy']), 'test/fixtures/managed.ts'],
+      [...(['off', 'env', 'http', 'mixed'].includes(mode) ? [] : ['--use-env-proxy']), 'test/fixtures/managed.ts'],
       { env, timeout: 15000 },
     );
     if (['env', 'flag'].includes(mode)) {
       assert.ok(recorded.filter((x) => x.startsWith('127.0.0.1:')).length >= 4, mode + ' ' + recorded);
       assert.ok(recorded.filter((x) => x.startsWith('localhost:')).length >= 6);
+    } else if (mode === 'http') {
+      // Fetch falls back to HTTP_PROXY. Native HTTPS has no proxy in this configuration.
+      assert.ok(recorded.length >= 6);
+      assert.ok(recorded.every((x) => x.startsWith('localhost:')));
+    } else if (mode === 'mixed') {
+      // *.localhost bypasses the apex for fetch alone.
+      assert.ok(recorded[0].startsWith('localhost:'));
+      assert.ok(recorded.length >= 5);
+      assert.ok(recorded.slice(1).every((x) => x.startsWith('127.0.0.1:')));
     } else assert.deepEqual(recorded, [], mode);
   }
+});
+
+test('keep the launcher dispatcher and its stricter TLS policy', async (t) => {
+  const dir = fs.mkdtempSync(os.tmpdir() + '/launcher-');
+  const { issuer, leaf } = certificates(dir);
+  let hits = 0;
+  const server = https.createServer({ key: leaf.key, cert: leaf.cert + issuer.cert }, (_, res) => {
+    hits++;
+    res.end('ok');
+  });
+  t.after(() => {
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const url = 'https://localhost:' + (server.address() as net.AddressInfo).port;
+  await promisify(execFile)(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `
+    import assert from 'node:assert/strict';
+    import {Agent,setGlobalDispatcher,getGlobalDispatcher} from 'undici';
+    const custom=new Agent({connect:{checkServerIdentity:()=>new Error('launcher denied')}});
+    setGlobalDispatcher(custom);
+    const {installTransport,inspectionEnabled,activate}=await import('./server/outbound-transport.ts');
+    installTransport();
+    assert.equal(getGlobalDispatcher(),custom);
+    assert.equal(inspectionEnabled,false);
+    assert.throws(()=>activate([],()=>{}));
+    await assert.rejects(fetch(process.env.FIXTURE_URL),e=>e.cause?.message==='launcher denied');
+    await custom.destroy();
+  `,
+    ],
+    { env: { ...process.env, NODE_EXTRA_CA_CERTS: dir + '/root.pem', FIXTURE_URL: url } },
+  );
+  assert.equal(hits, 0);
 });

@@ -38,7 +38,7 @@ export async function publicOAuthFetch(url: URL, init: RequestInit | undefined, 
   headers.set('accept-encoding', 'identity');
   const body = init?.body;
   if (body != null && typeof body !== 'string' && !(body instanceof URLSearchParams) && !(body instanceof Uint8Array)) throw badRequest('Unsupported OAuth request body');
-  const socket = current && await current.connect(hostname, Number(url.port || 443), address.address, signal, trust?.ca);
+  const socket = current && await current.connect(hostname, Number(url.port || 443), address.address, signal, trust?.ca, true);
   if (current?.controller.signal.aborted || signal.aborted) { socket?.destroy(); throw signal.reason ?? current?.controller.signal.reason; }
   return new Promise((resolve, reject) => {
     const req = https.request(url, {

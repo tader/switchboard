@@ -16,6 +16,7 @@ type Saved = Entry & { approver?: string; created_at: number };
 type State = {
   entries: Saved[];
   inspectionEnabled: boolean;
+  disabledReason?: string;
   paused: boolean;
   busy: boolean;
   change?: { action: string; fingerprint: string };
@@ -98,7 +99,7 @@ export function OutboundAuthorities() {
         <Button
           ref={add}
           variant="primary"
-          disabled={!state || state.paused}
+          disabled={!state || state.paused || !!state.disabledReason}
           onClick={(event) => {
             previous.current = event.currentTarget;
             setNotice('');
@@ -117,6 +118,7 @@ export function OutboundAuthorities() {
           {error} <Button onClick={load}>Reload</Button>
         </Alert>
       )}
+      {state?.disabledReason && <Alert tone="amber">{state.disabledReason}</Alert>}
       {state?.paused && (
         <Alert tone="amber">
           <div className="space-y-2 break-all">
@@ -154,7 +156,7 @@ export function OutboundAuthorities() {
           </p>
           {Date.parse(e.validTo) <= Date.now() && <Alert>Expired. This CA is inactive.</Alert>}
           <Button
-            disabled={state.paused}
+            disabled={state.paused || !!state.disabledReason}
             onClick={(event) => {
               previous.current = event.currentTarget;
               setNotice('');
