@@ -1,9 +1,46 @@
+import { formatReport, project, type Site } from '../../shared/reports.ts';
+
+let scope = 0;
+let session = 0;
+export const sessionScope = () => session;
+const listeners = new Set<() => void>();
+export const reportScope = () => scope;
+export function subscribeScope(fn: () => void) {
+  listeners.add(fn);
+  return () => { listeners.delete(fn); };
+}
+export function clearReports(newSession = true) {
+  if (newSession) session++;
+  scope++;
+  listeners.forEach(fn => fn());
+}
+
+// Only attach evidence at the API boundary, never by duck typing thrown values or tool results.
+let occurrence = 0;
+const evidence = new WeakMap<object, { scope: number; id: number; diagnostic?: ReturnType<typeof project>; status?: number }>();
+function remember(value: object, diagnostic: unknown, status?: number) {
+  evidence.set(value, { scope, id: ++occurrence, diagnostic: project(diagnostic), status });
+}
+export function reportFor(site: Site, value?: unknown) {
+  const item = value && typeof value === 'object' ? evidence.get(value) : undefined;
+  const current = item?.scope === scope ? item : undefined;
+  return { text: formatReport(site, current?.diagnostic, current?.status), id: current?.id };
+}
+
+export function hasEvidence(value: object) {
+  const item = evidence.get(value);
+  return item?.scope === scope && !!item.diagnostic;
+}
+
 export class ApiError extends Error {
+  readonly diagnostic?: ReturnType<typeof project>;
   status: number;
   code?: string;
   plan?: PluginPlan;
-  constructor(status: number, message: string, details?: { code?: string; plan?: PluginPlan }) {
+  constructor(status: number, message: string, details?: { code?: string; plan?: PluginPlan; diagnostic?: unknown }) {
     super(message);
+    this.diagnostic = project(details?.diagnostic);
+    remember(this, this.diagnostic, status);
     this.status = status;
     this.code = details?.code;
     this.plan = details?.plan;
@@ -13,6 +50,7 @@ export class ApiError extends Error {
 export const unauthorized = new EventTarget();
 
 export async function api<T = any>(path: string, opts: { method?: string; body?: unknown; signal?: AbortSignal; cache?: RequestCache } = {}): Promise<T> {
+  const initial = scope, started = session;
   const res = await fetch(`/api${path}`, {
     method: opts.method ?? (opts.body === undefined ? 'GET' : 'POST'),
     headers: opts.body === undefined ? {} : { 'content-type': 'application/json' },
@@ -28,9 +66,22 @@ export async function api<T = any>(path: string, opts: { method?: string; body?:
   } catch {
     data = text;
   }
+  if (session !== started) throw new DOMException('Session changed', 'AbortError');
   if (!res.ok) {
+    if ([401, 403, 410].includes(res.status) || (res.status === 404 && path.startsWith('/connections/'))) clearReports(false);
     if (res.status === 401 && !path.startsWith('/auth/')) unauthorized.dispatchEvent(new Event('401'));
-    throw new ApiError(res.status, data?.error ?? `Request failed (${res.status})`, data);
+    throw new ApiError(res.status, typeof data?.error === 'string' ? data.error : `Request failed (${res.status})`,
+      { code: data?.code, plan: data?.plan, diagnostic: initial !== scope || [401, 403, 404, 410].includes(res.status) ? undefined : data?.diagnostic });
+  }
+  if (initial === scope && data && typeof data === 'object') {
+    if (path === '/admin/plugins/check-updates' && Array.isArray(data)) {
+      for (const item of data) if (item?.error) remember(item, item.diagnostic);
+    }
+    if (path === '/call' && data.status >= 400) remember(data, data.diagnostic, data.status);
+    if (path === '/connect/recovery' && project(data.diagnostic) && typeof data.independent === 'boolean' && (data.connection === undefined || typeof data.connection === 'string')) remember(data, data.diagnostic);
+    if (path.endsWith('/mcp/tools/call') && data.isError === true) {
+      try { remember(data, JSON.parse(res.headers.get('Switchboard-Diagnostic') ?? 'null')); } catch { /* optional */ }
+    }
   }
   return data as T;
 }

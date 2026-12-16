@@ -6,7 +6,7 @@ import { Alert, Badge, Button, Checkbox, Dialog, FormField, Input, Select, Spinn
 
 export type PluginChangeRequest =
   | { kind: 'install'; initial?: CommunityPlugin; listings?: CommunityPlugin[] }
-  | { kind: 'update'; plugins: PluginInfo[]; editRef?: boolean; initialError?: string; initialPlan?: PluginPlan };
+  | { kind: 'update'; plugins: PluginInfo[]; editRef?: boolean; initialError?: string | Error; initialPlan?: PluginPlan };
 
 export function CommunityPlugins({ installed, onInstall }: { installed: PluginInfo[]; onInstall: (listings: CommunityPlugin[]) => void }) {
   const [selected, setSelected] = useState<string[]>([]);
@@ -14,12 +14,12 @@ export function CommunityPlugins({ installed, onInstall }: { installed: PluginIn
   const [catalog, setCatalog] = useState<PluginCatalog | null>(null);
   const [details, setDetails] = useState<CommunityPlugin | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<string | Error>('');
   const load = async (signal?: AbortSignal) => {
     setLoading(true);
     setError('');
     try { setCatalog(await api<PluginCatalog>('/admin/plugins/community', { signal })); }
-    catch (e: any) { if (!signal?.aborted) setError(e.message); }
+    catch (e: any) { if (!signal?.aborted) setError(e); }
     finally { if (!signal?.aborted) setLoading(false); }
   };
   useEffect(() => { const controller = new AbortController(); void load(controller.signal); return () => controller.abort(); }, []);
@@ -37,7 +37,7 @@ export function CommunityPlugins({ installed, onInstall }: { installed: PluginIn
     </ListToolbar>
     {!!catalog?.warnings?.length && <Alert tone="amber"><ul>{catalog.warnings.map((warning, i) => <li key={i}>{warning}</li>)}</ul></Alert>}
     {!!chosen.length && <div className="flex flex-wrap items-center gap-2"><Button variant="primary" onClick={() => onInstall(chosen)}>Install selected ({chosen.length})</Button><Button variant="ghost" onClick={() => setSelected([])}>Clear selection</Button></div>}
-    <ListFeedback loading={loading && !catalog} error={error ? new Error(error) : undefined} empty={!list.visible.length} filtered={list.filtered} label="community plugins" retry={() => void load()} reset={list.reset} />
+    <ListFeedback loading={loading && !catalog} error={error instanceof Error ? error : error ? new Error(error) : undefined} empty={!list.visible.length} filtered={list.filtered} label="community plugins" retry={() => void load()} reset={list.reset} />
     {!!list.visible.length && <Table label="Community plugins"><thead><tr><th className="w-10"><Checkbox aria-label="Select all available visible plugins" checked={!!eligible.length && eligible.every(p => selected.includes(p.id))} disabled={!eligible.length} onChange={checked => setSelected(ids => checked ? [...new Set([...ids, ...eligible.map(p => p.id)])] : ids.filter(id => !eligible.some(p => p.id === id)))} /></th><SortHeader list={list} field="name">Plugin</SortHeader><SortHeader list={list} field="status" className="w-28">Status</SortHeader><SortHeader list={list} field="source" className="hidden w-[28%] lg:table-cell">Source</SortHeader><th className="w-12 sm:w-32"><span className="sr-only">Actions</span></th></tr></thead>
       <tbody>{list.visible.map(p => { const state = installation(p); return <tr key={p.id}>
         <td><Checkbox aria-label={`Select ${p.name}`} checked={state !== 'installed' && selected.includes(p.id)} disabled={state === 'installed'} onChange={checked => setSelected(ids => checked ? [...ids, p.id] : ids.filter(id => id !== p.id))} /></td>
@@ -53,13 +53,13 @@ export function CommunityPlugins({ installed, onInstall }: { installed: PluginIn
 
 function CatalogSourcesDialog({ open, onClose, onSaved }: { open: boolean; onClose: () => void; onSaved: () => void }) {
   const [sources, setSources] = useState<CatalogSource[] | null>(null);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<string | Error>('');
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     if (!open) return;
     setSources(null); setError('');
     const controller = new AbortController();
-    api<CatalogSource[]>('/admin/plugins/community/sources', { signal: controller.signal }).then(setSources, e => { if (!controller.signal.aborted) setError(e.message); });
+    api<CatalogSource[]>('/admin/plugins/community/sources', { signal: controller.signal }).then(setSources, e => { if (!controller.signal.aborted) setError(e); });
     return () => controller.abort();
   }, [open]);
   const change = (index: number, field: keyof CatalogSource, value: string) => setSources(items => items!.map((s, i) => i === index ? { ...s, [field]: value } : s));
@@ -67,7 +67,7 @@ function CatalogSourcesDialog({ open, onClose, onSaved }: { open: boolean; onClo
     <form className="space-y-4" onSubmit={async e => {
       e.preventDefault(); setBusy(true); setError('');
       try { await api('/admin/plugins/community/sources', { method: 'PUT', body: { sources: sources!.slice(1) } }); onSaved(); }
-      catch (e: any) { setError(e.message); } finally { setBusy(false); }
+      catch (e: any) { setError(e); } finally { setBusy(false); }
     }}>
       <p className="text-[13px] text-zinc-500">Public GitHub JSON catalogs using the community catalog format. Lists are shared by all administrators. Earlier lists take precedence for duplicate plugin IDs.</p>
       {!sources && !error && <Spinner />}
@@ -81,7 +81,7 @@ function CatalogSourcesDialog({ open, onClose, onSaved }: { open: boolean; onClo
         </>}
       </fieldset>)}
       {sources && <Button disabled={busy || sources.length >= 21} onClick={() => setSources(items => [...items!, { name: '', repo: '', path: 'plugins.json', ref: 'main' }])}>Add list</Button>}
-      {error && <Alert>{error}</Alert>}
+      {error && <Alert site="PluginChanges" failure={error} />}
       <div className="flex justify-end gap-2"><Button disabled={busy} onClick={onClose}>Cancel</Button><Button type="submit" variant="primary" loading={busy} disabled={!sources}>Save</Button></div>
     </form>
   </Dialog>;
@@ -93,12 +93,12 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
   const [subpath, setSubpath] = useState('');
   const [channel, setChannel] = useState<'latest' | 'release' | 'branch'>('latest');
   const [releases, setReleases] = useState<{ tag: string; name: string; prerelease: boolean }[]>([]);
-  const [releaseError, setReleaseError] = useState('');
+  const [releaseError, setReleaseError] = useState<string | Error>('');
   const [loadingReleases, setLoadingReleases] = useState(false);
   const [connection, setConnection] = useState('automatic');
   const [connections, setConnections] = useState<Connection[]>([]);
-  const [connectionError, setConnectionError] = useState('');
-  const [error, setError] = useState('');
+  const [connectionError, setConnectionError] = useState<string | Error>('');
+  const [error, setError] = useState<string | Error>('');
   const [busy, setBusy] = useState(false);
   const [plan, setPlan] = useState<PluginPlan | null>(null);
   useEffect(() => {
@@ -111,7 +111,7 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
     const controller = new AbortController();
     api<Connection[]>('/connections', { signal: controller.signal }).then((list) => {
       setConnections(list.filter((c) => c.kind === 'http' && (c.peer ? /^(?:peer\/[A-Za-z0-9_-]+\/)+github$/.test(c.serviceId) : c.serviceId === 'github') && c.status !== 'unavailable'));
-    }, (e) => { if (!controller.signal.aborted) setConnectionError(e.message); });
+    }, (e) => { if (!controller.signal.aborted) setConnectionError(e); });
     return () => controller.abort();
   }, [request]);
   const batch = request?.kind === 'install' && !!request.listings;
@@ -126,7 +126,7 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
         repo, path: subpath, githubConnectionId: connection === 'remembered' ? undefined : connection === 'automatic' ? null : connection,
         pluginId: request.kind === 'update' ? request.plugins[0]?.id : undefined,
       } }).then((list) => { if (!controller.signal.aborted) setReleases(list); }, (e) => {
-        if (!controller.signal.aborted) setReleaseError(e.message);
+        if (!controller.signal.aborted) setReleaseError(e);
       }).finally(() => { if (!controller.signal.aborted) setLoadingReleases(false); });
     }, 350);
     return () => { clearTimeout(timer); controller.abort(); };
@@ -149,7 +149,7 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
         }
       }
     } catch (e: any) {
-      setError(e.message);
+      setError(e);
       if (e.status === 409) setPlan(null);
     } finally { setBusy(false); }
   };
@@ -197,7 +197,7 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
             <Input id="plugin-ref" value={ref} onChange={(e) => setRef(e.target.value)} placeholder="Default branch" disabled={busy} spellCheck={false} />
           </FormField>}
           {loadingReleases && <p className="flex items-center gap-2 text-xs text-zinc-500"><Spinner /> Loading releases…</p>}
-          {releaseError && <Alert>{releaseError}</Alert>}
+          {releaseError && <Alert site="PluginChanges" failure={releaseError} />}
           {channel !== 'branch' && repo.trim() && !loadingReleases && !releaseError && !releases.some((r) => channel === 'release' || !r.prerelease) && <Alert>No {channel === 'latest' ? 'stable ' : ''}releases available. For repositories with separate plugin releases, choose a plugin folder. You can also select a development branch.</Alert>}
         </>}
         <FormField label="GitHub access" htmlFor="plugin-connection" description="Automatic access tries public access, the configured token, and your accessible GitHub connections, including shared peer connections.">
@@ -207,10 +207,10 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
             {connections.map((c) => <option key={c.id} value={c.id}>{c.name}{c.peer ? ` (${c.peer.name})` : c.account?.label ? ` (${c.account.label})` : ''}</option>)}
           </Select>
         </FormField>
-        {connectionError && <Alert>Could not load the GitHub connection picker: {connectionError}</Alert>}
+        {connectionError && <Alert site="PluginChanges" failure={connectionError}>Could not load the GitHub connection picker: {connectionError instanceof Error ? connectionError.message : connectionError}</Alert>}
       </>}
       <Alert tone="amber">Plugins run inside Switchboard and can read every credential it stores. Only install plugins you trust.</Alert>
-      {error && <Alert>{error}</Alert>}
+      {error && <Alert site="PluginChanges" failure={error} />}
       <div className="flex justify-end gap-2">
         <Button onClick={onClose} disabled={busy}>Cancel</Button>
         {plan && <Button disabled={busy} onClick={() => { setPlan(null); setError(''); }}>Back</Button>}

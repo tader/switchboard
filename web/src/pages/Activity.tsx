@@ -1,10 +1,10 @@
 import { OutputPreview, type OutputMetadata } from '../components/OutputPreview';
 import { useViewState } from '../components/ListControls';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, History, RefreshCw, Search, X } from 'lucide-react';
 import { api, type Connection } from '../api';
 import { JsonView } from '../components/JsonView';
-import { Alert, Badge, Button, Card, CopyField, Dialog, Empty, Input, PageHeader, Select, Spinner, Switch } from '../components/ui';
+import { ErrorReportAction, Alert, Badge, Button, Card, CopyField, Dialog, Empty, Input, PageHeader, Select, Spinner, Switch } from '../components/ui';
 import { ActivityChart, type Breakdown } from '../components/ActivityChart';
 import { METHOD_COLORS, ago, bytes, cx, useResource } from '../lib';
 
@@ -322,9 +322,8 @@ export function Activity() {
         refresh={refresh}
       />
 
-      {page.error ? (
-        <Alert>{page.error.message}</Alert>
-      ) : !data ? (
+      {page.error && <Alert site="Activity" failure={page.error} recovery={<Button onClick={page.reload}>Retry</Button>} />}
+      {page.error && !data ? null : !data ? (
         <div className="flex justify-center py-20">
           <Spinner className="size-5" />
         </div>
@@ -364,8 +363,7 @@ export function Activity() {
                 {data.items.map((e) => {
                   const { host, path } = splitUrl(e.url);
                   return (
-                    <tr
-                      key={e.id}
+                    <Fragment key={e.id}><tr
                       tabIndex={0}
                       aria-label={`View ${e.method ?? 'request'} details`}
                       onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); invoker.current = event.currentTarget; setSelected(e.id); } }}
@@ -397,6 +395,8 @@ export function Activity() {
                       <td className="whitespace-nowrap px-3 py-2 text-right tabular-nums text-zinc-500">{e.durationMs != null ? `${e.durationMs} ms` : '—'}</td>
                       <td className="whitespace-nowrap px-3 py-2 text-right tabular-nums text-zinc-500">{e.responseSize != null ? bytes(e.responseSize) : '—'}</td>
                     </tr>
+                    {failed(e) && <tr><td colSpan={7} className="px-3 pb-2"><div className="max-w-[min(26rem,65vw)]"><ErrorReportAction site="event" label="Activity request failed" /></div></td></tr>}
+                    </Fragment>
                   );
                 })}
               </tbody>
@@ -447,14 +447,14 @@ function EntryDialog({ id, onClose, onFilter }: { id: number | null; onClose: ()
   );
   return (
     <Dialog open={id !== null} onClose={onClose} size="lg" title={e ? (e.method === 'TOKEN' ? 'Historical token retrieval' : `${e.method} request`) : 'Request'} description={e && new Date(e.at).toLocaleString()}>
-      {!e ? (
+      {entry.error ? <Alert site="Activity" failure={entry.error} recovery={<Button onClick={entry.reload}>Retry</Button>} /> : !e ? (
         <div className="flex justify-center py-10">
           <Spinner />
         </div>
       ) : (
         <div className="space-y-5 text-[13px]">
           {e.url && e.method !== 'TOKEN' && <CopyField value={e.url} />}
-          {e.error && <Alert>{e.error}</Alert>}
+          {failed(e) && <Alert site="event" failure={e.error ?? (e.mcpOutcome === 'tool-error' ? 'Tool error' : `Request failed (${e.status})`)} />}
           {e.method === 'TOKEN' && !e.error && (
             <Alert tone="amber">Historical token retrieval from an older version. Any subsequent requests made directly to the service are absent from this trail.</Alert>
           )}
@@ -515,4 +515,9 @@ function EntryDialog({ id, onClose, onFilter }: { id: number | null; onClose: ()
       )}
     </Dialog>
   );
+}
+
+function failed(e: Entry) {
+  return e.status !== 499 && e.mcpOutcome !== 'cancelled' && e.wsOutcome !== 'cancelled' &&
+    (!!e.error || (e.status ?? 0) >= 400 || e.mcpOutcome === 'tool-error' || e.wsOutcome === 'error');
 }

@@ -1,0 +1,189 @@
+// Run from the repository root after building web. Every request is intercepted.
+const { chromium } = await import(process.env.SWITCHBOARD_PLAYWRIGHT_MODULE ?? 'playwright-core');
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+const fixtures = JSON.parse(readFileSync('test/fixtures/reports-v1.json'));
+const browser = await chromium.launch({ executablePath: process.env.SWITCHBOARD_CHROME });
+const origin = 'http://localhost:8771';
+
+try {
+  for (const width of [320, 1024]) {
+    const ctx = await browser.newContext({
+      permissions: ['clipboard-read', 'clipboard-write'],
+      viewport: { width, height: 760 },
+      colorScheme: width === 320 ? 'dark' : 'light',
+    });
+    const p = await ctx.newPage();
+    p.setDefaultTimeout(5000);
+    p.on('pageerror', (e) => console.log('page error', e.message));
+    let mode,
+      calls = 0,
+      redeems = 0,
+      attempt = 0;
+    const service = {
+      id: 'fake',
+      name: 'Example',
+      kind: 'http',
+      guides: [],
+      methods: [{ id: 'oauth', name: 'Sign in', fields: [], redirect: true }],
+    };
+    const conn = {
+      id: 'c',
+      name: 'Example account',
+      methodId: 'oauth',
+      serviceId: 'fake',
+      serviceName: service.name,
+      status: 'ok',
+      config: {},
+      baseUrl: 'https://example.invalid',
+    };
+    await p.route('**/*', async (r) => {
+      const url = new URL(r.request().url()),
+        path = url.pathname;
+      assert.equal(url.origin, origin);
+      if (path.startsWith('/assets/'))
+        return mode === 'boundary' && path.includes('Docs-') ? r.abort() : r.fulfill({ path: 'web/dist' + path });
+      if (!path.startsWith('/api/')) return r.fulfill({ path: 'web/dist/index.html' });
+      calls++;
+      if (path === '/api/connect/recovery') redeems++;
+      if (path === '/api/admin/peers' && r.request().method() === 'POST') return r.abort();
+      if (path === '/api/admin/plugins/check-updates') {
+        if (mode === 'expired') return r.fulfill({ status: 401, json: { error: 'Sign in' } });
+        return r.fulfill({ status: 500, json: { error: 'CANARY', diagnostic: fixtures[attempt++ ? 'independent' : 'reconnect'] } });
+      }
+      if (path === '/api/admin/plugins' && mode === 'offline') return r.abort();
+      if (path === '/api/me' && mode === 'login') return r.fulfill({ status: 401, json: { error: 'Sign in' } });
+      const json = {
+        '/api/me': { id: 'u', username: mode === 'root' ? {} : 'Example', role: 'admin' },
+        '/api/info': { publicUrl: origin, callbackUrl: origin + '/oauth/callback' },
+        '/api/connections': [
+          {
+            ...conn,
+            kind: mode === 'tool' ? 'mcp' : 'http',
+            hasWebSocket: mode === 'socket',
+            status: mode === 'row' ? 'error' : 'ok',
+            statusMessage: 'CANARY',
+          },
+        ],
+        '/api/services': [service],
+        '/api/connect/recovery':
+          mode === 'unmatched' ? null : { independent: mode === 'independent', connection: 'c', diagnostic: fixtures[mode] },
+        '/api/admin/activity-retention': { hours: 4, capture: { available: true } },
+        '/api/admin/updates': { build: { mode: 'runtime', version: '1' }, job: { state: 'failed', error: 'CANARY' } },
+        '/api/call': {
+          status: 502,
+          statusText: 'Bad gateway',
+          headers: [],
+          body: 'CANARY',
+          request: { headers: [], method: 'GET', url: 'CANARY' },
+          diagnostic: fixtures.gateway,
+        },
+        '/api/connections/c/mcp/tools/list': { tools: [{ name: 'exampleTool' }] },
+        '/api/connections/c/mcp/tools/call': { isError: true, content: [], diagnostic: fixtures.gateway },
+        '/api/connections/c/websocket/operations': { proxy: true, operations: [] },
+        '/api/connections/c/websocket/subscriptions': { subscriptions: [] },
+      }[path];
+      return r.fulfill({ json: json === undefined ? [] : json });
+    });
+    const button = p.getByRole('button', { name: 'Copy error report', exact: true });
+    async function check(test, path, prepare) {
+      mode = test;
+      await p.goto(origin + path);
+      if (prepare) await prepare();
+      if (path.includes('error=')) await p.getByText('Checking how to retry', { exact: false }).waitFor({ state: 'hidden' });
+      await button.first().waitFor();
+      const b = button.first();
+      await b.focus();
+      const before = calls;
+      await b.press('Enter');
+      await p.getByText('Error report copied.', { exact: true }).first().waitFor();
+      const text = await p.evaluate(() => navigator.clipboard.readText());
+      if (test === 'root') assert.deepEqual(JSON.parse(text), fixtures.boundary);
+      if (test === 'socket') assert.equal(JSON.parse(text).component, 'WebSocketConsole');
+      if (fixtures[test]) assert.equal(text, JSON.stringify(fixtures[test], null, 2));
+      assert.doesNotMatch(text, /CANARY|exampleTool/);
+      if (test === 'tool') assert.equal(JSON.parse(text).context, 'partial');
+      await p.evaluate(
+        (m) =>
+          Object.defineProperty(navigator, 'clipboard', {
+            value: m === 'reconnect' ? undefined : { writeText: () => Promise.reject(Error('denied')) },
+            configurable: true,
+          }),
+        test,
+      );
+      await b.press('Space');
+      const manual = p.getByLabel('Error report', { exact: true }).first();
+      await manual.waitFor();
+      assert.equal(await manual.inputValue(), text);
+      await p.keyboard.press('Tab');
+      assert.ok(await manual.evaluate((e) => document.activeElement === e && e.selectionEnd === e.value.length));
+      assert.equal(calls, before);
+      assert.ok(await manual.evaluate((e) => e.getBoundingClientRect().right <= innerWidth + 1), test + ' overflow');
+      if (process.env.SWITCHBOARD_QA_ARTIFACTS && ['reconnect', 'inline'].includes(test))
+        await p.screenshot({ path: process.env.SWITCHBOARD_QA_ARTIFACTS + '/' + test + width + '.png' });
+      console.log(width, test, 'OK');
+    }
+    await check('reconnect', '/connections?error=CANARY#recovery=CANARY');
+    assert.equal(p.url(), origin + '/connections');
+    assert.equal(redeems, 1);
+    await p.keyboard.press('Escape');
+    await p.locator('dialog').waitFor({ state: 'hidden' });
+    await check('independent', '/connections?error=CANARY#recovery=CANARY');
+    await check('unmatched', '/connections?error=CANARY#recovery=CANARY');
+    await check('offline', '/admin/plugins');
+    await check('inline', '/admin/activity-retention', async () => {
+      await p.locator('#output-hours').fill('-1');
+      await p.getByText('Save changes').click();
+    });
+    await check('row', '/connections');
+    await check('row', '/connections', async () => {
+      await p.getByText('Compact', { exact: true }).click();
+    });
+    await check('amber', '/admin/updates');
+    await check('boundary', '/docs');
+    await check('root', '/connections');
+    await check('gateway', '/console', async () => {
+      await p.getByLabel('URL', { exact: true }).fill('/example');
+      await p.getByRole('button', { name: 'Send', exact: true }).click();
+    });
+    await check('tool', '/console', async () => {
+      await p.getByPlaceholder('Select an item').fill('exampleTool');
+      await p.getByRole('button', { name: 'Call tool' }).click();
+    });
+    await check('toast', '/peers', async () => {
+      await p.getByRole('button', { name: 'Add peer' }).click();
+      await p.getByPlaceholder('Home PC').fill('CANARY');
+      await p.getByRole('button', { name: 'Save', exact: true }).click();
+    });
+    await ctx.routeWebSocket('**/websocket/proxy', (ws) => ws.close({ code: 1011, reason: 'CANARY' }));
+    await check('socket', '/console?transport=websocket&wsMode=proxy', async () => {
+      await p.getByRole('button', { name: 'Connect', exact: true }).click();
+    });
+    await check('login', '/connections', async () => {
+      await p.getByRole('button', { name: 'Sign in', exact: true }).click();
+    });
+    mode = 'queue';
+    await p.goto(origin + '/admin/plugins');
+    const trigger = p.getByText('Check for updates', { exact: true });
+    await trigger.click();
+    await button.waitFor();
+    await trigger.click();
+    await p.getByText('1 more error').waitFor();
+    await button.click();
+    await p.getByText('Error report copied.').waitFor();
+    assert.equal(JSON.parse(await p.evaluate(() => navigator.clipboard.readText())).correlationId, fixtures.reconnect.correlationId);
+    await p.getByRole('button', { name: 'Dismiss' }).click();
+    await p.waitForFunction(() => document.activeElement?.textContent === 'Copy error report');
+    await button.click();
+    await p.getByText('Error report copied.').waitFor();
+    assert.equal(JSON.parse(await p.evaluate(() => navigator.clipboard.readText())).correlationId, fixtures.independent.correlationId);
+    mode = 'expired';
+    await trigger.click();
+    await p.getByRole('button', { name: 'Sign in', exact: true }).waitFor();
+    assert.equal(await button.count(), 0);
+    console.log(width, 'queue and session expiry OK');
+    await ctx.close();
+  }
+} finally {
+  await browser.close();
+}

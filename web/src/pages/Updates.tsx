@@ -23,16 +23,17 @@ const link = 'font-medium text-indigo-600 underline underline-offset-4 decoratio
 
 export function Updates() {
   const [status, setStatus] = useState<Status>();
-  const [error, setError] = useState('');
-  const [offline, setOffline] = useState(false);
+  const [error, setError] = useState<string | Error>('');
+  const [loadFailure, setLoadFailure] = useState<Error>();
+  const offline = !!loadFailure;
   const [pending, setPending] = useState<string>();
   const busy = !!pending;
   const [enrollment, setEnrollment] = useState<{ code: string; expiresAt: number }>();
   const [expired, setExpired] = useState(false);
   const confirm = useConfirm();
   const load = async () => {
-    try { setStatus(await api<Status>('/admin/updates')); setOffline(false); }
-    catch { setOffline(true); }
+    try { setStatus(await api<Status>('/admin/updates')); setLoadFailure(undefined); }
+    catch (e: any) { setLoadFailure(e); }
   };
   useEffect(() => { void load(); const timer = setInterval(() => { void load(); }, 3000); return () => clearInterval(timer); }, []);
   useEffect(() => { if (status?.paired) { setEnrollment(undefined); setExpired(false); } }, [status?.paired]);
@@ -44,13 +45,13 @@ export function Updates() {
   async function act(path: string, body?: unknown, method = 'POST') {
     setPending(method === 'DELETE' ? 'disconnect' : path); setError('');
     try { await api(`/admin/updates/${path}`, { method, body }); await load(); }
-    catch (e: any) { setError(e.message); }
+    catch (e: any) { setError(e); }
     finally { setPending(undefined); }
   }
   async function enroll() {
     setPending('enrollment'); setError(''); setExpired(false);
     try { setEnrollment(await api<{ code: string; expiresAt: number }>('/admin/updates/enrollment', { method: 'POST' })); }
-    catch (e: any) { setError(e.message); }
+    catch (e: any) { setError(e); }
     finally { setPending(undefined); }
   }
   const active = !!status?.job && !terminal.has(status.job.state);
@@ -64,8 +65,8 @@ export function Updates() {
     <PageHeader title="Server updates" description={<>Update Switchboard itself. <Link className={link} to="/admin/plugins">Manage plugin updates</Link></>}
       actions={<Button icon={<RefreshCw className="size-4" aria-hidden="true" />} loading={pending === 'check'} disabled={!status || active || offline} onClick={() => act('check')}>Check for updates</Button>} />
     <div className="max-w-5xl space-y-5">
-      {error && <Alert>{error}</Alert>}
-      {offline && <Alert tone="amber">Connection interrupted. This page will reconnect automatically. Requests to services are never replayed.</Alert>}
+      {error && <Alert site="Updates" failure={error} />}
+      {offline && <Alert site="Updates" tone="amber" failure={loadFailure}>Connection interrupted. This page will reconnect automatically. Requests to services are never replayed.</Alert>}
       {!status ? <p role="status" className="py-12 text-sm text-zinc-600 dark:text-zinc-400">Loading server update status…</p> : <>
         <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1fr)_19rem]">
           <div className="min-w-0 space-y-5">
@@ -94,7 +95,7 @@ export function Updates() {
                   }}><option value="stable">Stable releases</option><option value="validated-main" disabled={status.build.mode === 'runtime'}>Validated main</option></Select>
                   <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">{status.build.mode === 'runtime' ? 'The macOS app uses prepared stable releases.' : status.channel === 'stable' ? 'Recommended for everyday use.' : 'Development commits that have passed upstream CI.'}</p>
                 </div>
-                {status.error && <Alert tone="amber">{status.error}</Alert>}
+                {status.error && <Alert site="Updates" tone="amber">{status.error}</Alert>}
                 {status.build.custom && <Alert tone="amber">This build is custom or has an unknown revision. Follow the setup guide to adopt a supported installation while preserving your data.</Alert>}
                 {status.target && !status.eligible && !current && !status.error && !status.build.custom && <p className="text-sm text-zinc-600 dark:text-zinc-400">This release is not a newer compatible version of your running build.</p>}
                 {recovery ? <Link className={link} to="/docs/guides/managed-upgrades#recovery">Follow the recovery steps</Link> : status.paired ? <div className="space-y-2">
@@ -108,7 +109,11 @@ export function Updates() {
             {status.job && <section aria-labelledby="outcome-title" aria-live="polite" className="space-y-4 rounded-xl bg-white p-5 ring-1 ring-zinc-200 sm:p-6 dark:bg-zinc-900 dark:ring-zinc-800">
               <div className="flex flex-wrap items-center justify-between gap-2"><h2 id="outcome-title" className="font-semibold">{active && status.job.cancel ? 'Cancellation requested' : states[status.job.state] ?? status.job.state}</h2><Badge tone={active ? 'indigo' : status.job.state === 'succeeded' ? 'green' : ['failed', 'recovery-required', 'rolled-back'].includes(status.job.state) ? 'amber' : 'neutral'}>{active ? 'In progress' : 'Last upgrade'}</Badge></div>
               {active && <><ol aria-label="Upgrade stages" className="grid grid-cols-3 gap-2">{phases.map((p, i) => <li key={p.label} aria-current={i === phase ? 'step' : undefined} className={cx('border-t-2 pt-2 text-xs font-medium', i <= phase ? 'border-indigo-500 text-indigo-700 dark:text-indigo-300' : 'border-zinc-200 text-zinc-600 dark:border-zinc-700 dark:text-zinc-400')}>{p.label}</li>)}</ol><p className="text-sm leading-relaxed text-zinc-600 dark:text-zinc-400">{status.job.cancel ? 'Preparation may finish before cancellation is confirmed. The server will not be restarted for this upgrade.' : 'The updater keeps running if you close this page. The server reconnects here after restarting.'}</p></>}
-              {status.job.error && <Alert tone="amber">{status.job.error} <Link to="/docs/guides/managed-upgrades#recovery" className="underline">Recovery steps</Link></Alert>}
+              {(status.job.error || ['failed', 'rolled-back', 'recovery-required'].includes(status.job.state)) &&
+                <Alert site={status.job.state === 'cancelled' ? undefined : 'Updates'} tone="amber"
+                  recovery={<Link to="/docs/guides/managed-upgrades#recovery" className="underline">Recovery steps</Link>}>
+                  {status.job.error ?? 'The upgrade could not be completed.'}
+                </Alert>}
               {status.job.durations && <dl className="flex flex-wrap gap-x-6 gap-y-3 text-sm">{Object.entries(status.job.durations).map(([key, ms]) => <div key={key}><dt className="capitalize text-zinc-600 dark:text-zinc-400">{key === 'outage' ? 'Service interruption' : key}</dt><dd className="mt-0.5 font-medium tabular-nums">{(ms / 1000).toFixed(1)} s</dd></div>)}</dl>}
               {['queued', 'preparing'].includes(status.job.state) && <Button loading={pending === 'jobs/cancel'} disabled={busy || offline || status.job.cancel} onClick={() => act('jobs/cancel')}>{status.job.cancel ? 'Cancellation requested' : 'Cancel preparation'}</Button>}
             </section>}

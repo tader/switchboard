@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { ApiError, api } from '../api';
-import { Alert, Button, Dialog, FormField, Input, PageHeader, Spinner } from '../components/ui';
+import { ErrorReportAction, Alert, Button, Dialog, FormField, Input, PageHeader, Spinner } from '../components/ui';
 
 interface RetentionSettings {
   hours: number;
@@ -18,6 +18,7 @@ export function ActivityRetention() {
   const [effective, setEffective] = useState<RetentionSettings>();
   const [draft, setDraft] = useState('');
   const [error, setError] = useState('');
+  const [failure, setFailure] = useState<unknown>();
   const [invalid, setInvalid] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -34,8 +35,10 @@ export function ActivityRetention() {
   };
   useEffect(() => {
     const controller = new AbortController();
-    void load(controller.signal).then(result => setDraft(String(result.hours)), () => {
-      if (!controller.signal.aborted) setError('Couldn’t load activity retention.');
+    void load(controller.signal).then(result => setDraft(String(result.hours)), e => {
+      if (controller.signal.aborted) return;
+      setFailure(e);
+      setError('Couldn’t load activity retention.');
     }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, []);
@@ -50,6 +53,7 @@ export function ActivityRetention() {
       const result = await api<RetentionSettings>('/admin/activity-retention', { method: 'PUT', body: change });
       setEffective(result); setDraft(String(result.hours)); setMessage('Output preview retention saved.');
     } catch (e) {
+      setFailure(e);
       // Reload after conflict or a lost response; preserve the draft and require another explicit save.
       try {
         await load();
@@ -73,7 +77,7 @@ export function ActivityRetention() {
     try {
       const result = await load();
       setDraft(previous => previous || String(result.hours));
-    } catch { setEffective(undefined); setError('Couldn’t load activity retention.'); }
+    } catch (e) { setFailure(e); setEffective(undefined); setError('Couldn’t load activity retention.'); }
     finally { setLoading(false); }
   };
   return <>
@@ -81,7 +85,7 @@ export function ActivityRetention() {
     <form className="max-w-lg space-y-5" onSubmit={e => {
       e.preventDefault();
       if (loading || busy.current || saving || pending) return;
-      if (!effective) { setError('Load the current retention setting before saving.'); return; }
+      if (!effective) { setFailure(undefined); setError('Load the current retention setting before saving.'); return; }
       setMessage('');
       if (!valid) { setInvalid(true); input.current?.focus(); return; }
       setInvalid(false);
@@ -105,7 +109,8 @@ export function ActivityRetention() {
         {' '}The retention setting can be saved, but this server is not capturing previews.
       </Alert>}
       <p id="output-hours-error" role={invalid ? 'alert' : undefined} className="text-[13px] text-red-600 dark:text-red-400">{invalid ? 'Enter a whole number of hours, 0 or greater.' : ''}</p>
-      {error && <Alert>{error}</Alert>}
+      {invalid && <ErrorReportAction site="inline" description="output-hours-error" />}
+      {error && <Alert site="ActivityRetention" failure={failure}>{error}</Alert>}
       {!effective ? <Button type="button" disabled={loading || saving} onClick={() => void reload()}>{loading ? 'Loading setting…' : 'Reload setting'}</Button>
         : <Button ref={save} type="submit" variant="primary" disabled={loading || saving || !!pending}>{saving && <Spinner className="size-4" />}Save changes</Button>}
       <p role="status" className="text-[13px] text-zinc-500 dark:text-zinc-400">{message}</p>

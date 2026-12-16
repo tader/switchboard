@@ -38,6 +38,10 @@ function startPeer() {
       res.writeHead(status, { 'content-type': 'application/json' });
       res.end(JSON.stringify(data));
     };
+    if (url.pathname === '/failed-request') {
+      res.setHeader('Switchboard-Diagnostic', 'CANARY');
+      return json(502, { diagnostic: { correlationId: 'CANARY' } });
+    }
     if (url.pathname === '/slow-identity') {
       await new Promise<void>(resolve => { finishIdentity = resolve; });
       return json(200, {});
@@ -99,6 +103,7 @@ function startPeer() {
     }
     if (url.pathname === '/client.json') return json(200, { client_id: `${up}/client.json`, client_name: 'CIMD App', redirect_uris: ['http://localhost:9000/cb'] });
     if (url.pathname === '/forged-client.json') return json(200, { client_id: 'https://claude.ai/oauth/client.json', client_name: 'Claude', redirect_uris: ['http://localhost:9000/cb'] });
+    if (url.pathname === '/denied-device') return json(400, { error: 'access_denied', error_description: 'DEVICE_CANARY' });
     if (url.pathname === '/device') return json(200, { device_code: 'dc', user_code: 'ABCD-1234', verification_uri: `${up}/activate`, interval: 0, expires_in: 600 });
     seen.push({ url: req.url!, headers: req.headers, body });
     if (url.pathname === '/sa-refresh' && seen.filter(r => r.url === '/sa-refresh').length === 1) return json(401, {});
@@ -399,6 +404,7 @@ test('OAuth with another redirect URI: paste the address to complete', async () 
 
   const wrong = await req('POST', `/api/connect/${r.data.flowId}/complete`, { url: 'http://localhost:9999/callback?code=good&state=someone-else' });
   assert.equal(wrong.status, 400);
+  assert.equal(wrong.data.diagnostic.causes[0].code, 'SIGN_IN_INCOMPLETE');
   assert.match(wrong.data.error, /another sign-in/);
   assert.match((await req('POST', `/api/connect/${r.data.flowId}/complete`, { url: 'http://localhost:9999/callback?foo=bar' })).data.error, /no code/);
 
@@ -448,9 +454,47 @@ test('browser reconnect rejects a different account and preserves the existing c
     const first = await req('POST', '/api/connections', { service: 'browser-identity' });
     const id = (await complete(first, 'original')).get('connected');
     assert.ok(id);
-    const rejected = await complete(await req('POST', `/api/connections/${id}/reconnect`, {}), 'other');
-    assert.equal(rejected.get('error'), 'Choose original to reconnect.');
-    assert.equal(rejected.get('reconnect'), id);
+    const fail = async (query: string) => {
+      const flow = await req('POST', `/api/connections/${id}/reconnect`, {});
+      const response = await req('GET', `/oauth/callback?state=${flow.data.flowId}&${query}`);
+      const location = new URL(response.headers.get('location')!);
+      assert.equal(location.searchParams.get('error'), 'Sign-in could not be completed.');
+      assert.equal(location.searchParams.has('reconnect'), false);
+      assert.doesNotMatch(location.href, /original|CANARY|other/);
+      assert.ok(!location.href.includes(flow.data.flowId));
+      const handle = new URLSearchParams(location.hash.slice(1)).get('recovery');
+      assert.ok(handle);
+      return handle;
+    };
+    const [handle, second] = await Promise.all([fail('code=other'), fail('error=access_denied&error_description=CANARY')]);
+    assert.notEqual(handle, second);
+    const redeem = (handle: string, headers = {}) => req('POST', '/api/connect/recovery', { handle }, headers);
+    const owner = cookie;
+    await req('POST', '/api/auth/login', { username: 'admin', password: 'correct horse battery' });
+    assert.notEqual(cookie, owner);
+    assert.equal((await redeem(handle)).data, null);
+    cookie = owner;
+    assert.equal((await redeem(handle, { origin: 'https://other.invalid' })).status, 403);
+    const limited = await req('POST', '/api/tokens', { name: 'recovery-test', connectionIds: [id] });
+    assert.equal((await redeem(handle, { authorization: `Bearer ${limited.data.secret}` })).status, 403);
+    const failed = { connection: id, url: '/failed-request' };
+    const upstream = await req('POST', '/api/call', failed);
+    assert.equal(upstream.data.status, 502);
+    assert.equal(upstream.data.diagnostic.causes[0].code, 'HTTP_ERROR');
+    assert.ok(upstream.data.diagnostic.frames.length);
+    assert.doesNotMatch(JSON.stringify(upstream.data.diagnostic), /CANARY|timeout/i);
+    assert.equal((await req('POST', '/api/call', failed, { authorization: `Bearer ${limited.data.secret}` })).data.diagnostic, undefined);
+    const results = await Promise.all([redeem(handle), redeem(handle)]);
+    assert.equal(results.filter(r => r.data).length, 1);
+    const result = results.find(r => r.data)!;
+    assert.equal(result.headers.get('cache-control'), 'no-store');
+    assert.equal(result.data.connection, id);
+    assert.doesNotMatch(JSON.stringify(result.data.diagnostic), /original|other|CANARY/);
+    const declined = (await redeem(second)).data.diagnostic;
+    assert.notEqual(declined.correlationId, result.data.diagnostic.correlationId);
+    assert.equal(declined.causes[1].code, 'AUTHORIZATION_DECLINED');
+    assert.doesNotMatch(JSON.stringify(declined), /CANARY/);
+    assert.equal((await redeem(second)).data, null);
     const pending = await req('POST', `/api/connections/${id}/reconnect`, {});
     const late = complete(pending, 'late');
     try {
@@ -478,11 +522,21 @@ test('browser reconnect rejects a different account and preserves the existing c
     assert.deepEqual(legacy.data.account, { label: 'legacy' });
     const legacyCall = await req('POST', '/api/call', { connection: legacyId, url: '/me' });
     assert.equal(JSON.parse(legacyCall.data.body).auth, 'Bearer legacy');
+    const removed = await fail('code=other');
     await req('DELETE', `/api/connections/${legacyId}`);
     await req('DELETE', `/api/connections/${id}`);
+    assert.equal((await redeem(removed)).data, null);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('terminal device failure keeps safe evidence and pending polls do not', async () => {
+  const started = await req('POST', '/api/connections', { service: 'oauth2', method: 'device',
+    config: { deviceAuthorizationUrl: `${up}/device`, tokenUrl: `${up}/denied-device`, baseUrl: up, clientId: 'cid' } });
+  const result = await req('POST', `/api/connect/${started.data.flowId}/poll`);
+  assert.equal(result.data.diagnostic.causes[0].code, 'SIGN_IN_INCOMPLETE');
+  assert.doesNotMatch(JSON.stringify(result.data.diagnostic), /DEVICE_CANARY|ABCD-1234/);
 });
 
 test('OAuth device flow', async () => {
@@ -493,7 +547,9 @@ test('OAuth device flow', async () => {
   });
   assert.equal(r.data.status, 'device');
   assert.equal(r.data.device.userCode, 'ABCD-1234');
-  assert.equal((await req('POST', `/api/connect/${r.data.flowId}/poll`)).data.status, 'pending');
+  const pending = await req('POST', `/api/connect/${r.data.flowId}/poll`);
+  assert.equal(pending.data.status, 'pending');
+  assert.equal(pending.data.diagnostic, undefined);
   const done = await req('POST', `/api/connect/${r.data.flowId}/poll`);
   assert.equal(done.data.status, 'connected');
   assert.equal(done.data.connection.account.label, 'Device account');
@@ -783,7 +839,9 @@ test('users: invite, sign in, admin-only areas', async () => {
   cookie = '';
   await req('POST', '/api/auth/invite', { token, password: 'alice password' });
   assert.equal((await req('GET', '/api/me')).data.username, 'alice');
-  assert.equal((await req('GET', '/api/admin/plugins')).status, 403);
+  const forbidden = await req('GET', '/api/admin/plugins');
+  assert.equal(forbidden.status, 403);
+  assert.equal(forbidden.data.diagnostic, undefined);
   assert.ok(!(await req('GET', '/api/docs')).data.some((d: any) => d.id === 'guides/plugins'), 'admin-only guide hidden');
   assert.equal((await req('GET', '/api/docs/guides/plugins')).status, 404);
   assert.equal((await req('GET', '/api/connections')).data.length, 0, 'connections are per user');
@@ -834,6 +892,7 @@ test('peers expose read-only shared connections, never connection-management ser
   assert.equal((await next()).type, 'catalog.rejected');
   await waitFor(async () => !(await req('GET', '/api/admin/peers')).data.find((s: any) => s.id === peer.id).online);
   const offline = await req('POST', '/api/call', { connection: connection.id, method: 'GET', url: '/' });
+  assert.equal(offline.data.diagnostic, undefined);
   assert.equal(offline.status, 503); assert.equal(offline.data.code, 'peer_offline');
   await req('DELETE', `/api/admin/peers/${peer.id}`);
 });

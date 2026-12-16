@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
 import { ArrowLeft, ArrowRight, BookOpen } from 'lucide-react';
 import { api } from '../api';
-import { Alert, Empty, Input, Spinner } from '../components/ui';
+import { Alert, Button, Empty, Input, Spinner } from '../components/ui';
 import { copy, cx, useResource } from '../lib';
 import { renderMarkdown } from '../markdown';
 
@@ -141,8 +141,9 @@ export function Docs() {
 
       <article className="min-w-0 flex-1">
         <div className="paper">
+          {list.error && <Alert site="Docs" failure={list.error} recovery={<Button onClick={list.reload}>Retry</Button>} />}
           {doc.error ? (
-            <Alert>{doc.error.message}</Alert>
+            <Alert site="Docs" failure={doc.error} recovery={<Button onClick={doc.reload}>Retry</Button>} />
           ) : !rendered || !doc.data ? (
             <div className="flex justify-center py-24">
               <Spinner className="size-5" />

@@ -22,7 +22,7 @@ export function Users() {
       users.reload();
       toast(done);
     } catch (e: any) {
-      toast(e.message, 'error');
+      toast(e, 'error', 'Users');
     }
   };
 
@@ -32,7 +32,7 @@ export function Users() {
       setLink({ username: u.username, ...r, isNew: false });
       users.reload();
     } catch (e: any) {
-      toast(e.message, 'error');
+      toast(e, 'error', 'Users');
     }
   };
 
@@ -49,7 +49,7 @@ export function Users() {
       users.reload();
       toast(`${u.username} deleted`);
     } catch (e: any) {
-      toast(e.message, 'error');
+      toast(e, 'error', 'Users');
     }
   };
 
@@ -125,7 +125,7 @@ export function Users() {
 function AddUserDialog({ open, onClose, onAdded }: { open: boolean; onClose: () => void; onAdded: (r: any) => void }) {
   const [username, setUsername] = useState('');
   const [role, setRole] = useState('user');
-  const [error, setError] = useState('');
+  const [error, setError] = useState<string | Error>('');
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     if (open) {
@@ -145,7 +145,7 @@ function AddUserDialog({ open, onClose, onAdded }: { open: boolean; onClose: () 
           try {
             onAdded(await api('/admin/users', { body: { username, role } }));
           } catch (err: any) {
-            setError(err.message);
+            setError(err);
           } finally {
             setBusy(false);
           }
@@ -160,7 +160,7 @@ function AddUserDialog({ open, onClose, onAdded }: { open: boolean; onClose: () 
             <option value="admin">Admin — also manages plugins and users</option>
           </Select>
         </FormField>
-        {error && <Alert>{error}</Alert>}
+        {error && <Alert site="Users" failure={error} />}
         <div className="flex justify-end gap-2">
           <Button onClick={onClose}>Cancel</Button>
           <Button type="submit" variant="primary" loading={busy}>

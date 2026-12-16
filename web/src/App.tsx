@@ -1,3 +1,4 @@
+import { PageBoundary } from './components/PageBoundary';
 import { ActivityRetention } from './pages/ActivityRetention';
 import { ConnectionPolicies } from './pages/ConnectionPolicies';
 import { Certificates } from './pages/Certificates';
@@ -8,7 +9,7 @@ import { Suspense, lazy, useEffect, useState } from 'react';
 // The guides need a Markdown renderer and syntax highlighting; load them only when opened.
 const Docs = lazy(() => import('./pages/Docs').then((m) => ({ default: m.Docs })));
 import { Navigate, Route, Routes, useLocation } from 'react-router';
-import { api, type Info, type User, unauthorized } from './api';
+import { api, clearReports, type Info, type User, unauthorized } from './api';
 import { SessionCtx } from './auth';
 import { Layout } from './components/Layout';
 import { Spinner } from './components/ui';
@@ -25,12 +26,13 @@ import { Peers } from './pages/Peers';
 
 
 export function App() {
-  const [user, setUser] = useState<User | null | undefined>();
+  const [user, updateUser] = useState<User | null | undefined>();
   const [info, setInfo] = useState<Info>({ publicUrl: location.origin, callbackUrl: `${location.origin}/oauth/callback` });
   const loc = useLocation();
+  const setUser = (next: User | null) => { clearReports(); updateUser(next); };
 
   useEffect(() => {
-    api<User>('/me').then(setUser, () => setUser(null));
+    api<User>('/me').then(updateUser, () => updateUser(null));
     api<Info>('/info').then(setInfo, () => {});
     const off = () => setUser(null);
     unauthorized.addEventListener('401', off);
@@ -58,7 +60,7 @@ export function App() {
   return (
     <SessionCtx.Provider value={{ user, info, setUser }}>
       <Layout>
-        <Routes>
+        <PageBoundary key={loc.pathname}><Routes>
           <Route path="/" element={<Navigate to="/connections" replace />} />
           <Route path="/connections" element={<Connections />} />
           <Route path="/credentials" element={<Credentials />} />
@@ -82,7 +84,7 @@ export function App() {
           {admin && <Route path="/admin/activity-retention" element={<ActivityRetention />} />}
           {admin && <Route path="/admin/users" element={<Users />} />}
           <Route path="*" element={<Navigate to="/connections" replace />} />
-        </Routes>
+        </Routes></PageBoundary>
       </Layout>
     </SessionCtx.Provider>
   );

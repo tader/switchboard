@@ -1,3 +1,4 @@
+import { recover, finishReturn, hasReturn } from '../recovery';
 import { PeerConnectionName } from '../components/PeerConnectionName';
 import QRCode from 'qrcode';
 import { ListToolbar, SortHeader, useList, useViewState } from '../components/ListControls';
@@ -6,11 +7,11 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router';
 import { BookOpen, Code2, ExternalLink, FileKey, History, KeyRound, Laptop, LayoutGrid, List, LockKeyhole, MoreHorizontal, Pencil, Plug, Plus, RefreshCw, Search, Server, ShieldCheck, SquareTerminal, Trash2, Unlock } from 'lucide-react';
 import { ConnectionSharing } from '../components/ConnectionSharing';
-import { api, type BrowserProfile, type Connection, type FlowResult, type PendingFlowResult, type Service } from '../api';
+import { api, sessionScope, type BrowserProfile, type Connection, type FlowResult, type PendingFlowResult, type Service } from '../api';
 import { useSession } from '../auth';
 import { FieldsForm, initialValues } from '../components/forms';
 import {
-  Alert, Avatar, Badge, Button, Card, CopyField, Dialog, Empty, FormField, IconButton, Input, Menu, PageHeader, Select, ServiceIcon, Spinner, Table, useConfirm, useToast,
+  ErrorReportAction, Alert, Avatar, Badge, Button, Card, CopyField, Dialog, Empty, FormField, IconButton, Input, Menu, PageHeader, Select, ServiceIcon, Spinner, Table, useConfirm, useToast,
 } from '../components/ui';
 import { ago, cx, useResource } from '../lib';
 
@@ -21,7 +22,7 @@ export function Connections() {
   const [params, setParams] = useSearchParams();
   const connections = useResource(() => api<Connection[]>('/connections'));
   const services = useResource(() => api<Service[]>('/services'));
-  const [connect, setConnect] = useState<{ service?: Service; connection?: Connection; independent?: boolean; retryError?: string } | null>(null);
+  const [connect, setConnect] = useState<{ service?: Service; connection?: Connection; independent?: boolean; retryError?: object } | null>(null);
   const [sharing, setSharing] = useState<Connection | null>(null);
   const [rename, setRename] = useState<Connection | null>(null);
   const [profileConnection, setProfileConnection] = useState<Connection | null>(null);
@@ -34,20 +35,41 @@ export function Connections() {
   const announced = useRef<string | null>(null);
   const [peerSignIn, setPeerSignIn] = useState<Connection | null>(null);
 
-  // Coming back from an OAuth redirect.
+  const [resolving, setResolving] = useState(hasReturn);
+  const [landing, setLanding] = useState<Awaited<ReturnType<typeof recover>>>();
+  useEffect(() => {
+    let live = true;
+    const scope = sessionScope();
+    recover()?.then(result => { if (live && scope === sessionScope()) setLanding(result); });
+    return () => { live = false; };
+  }, []);
+  const handled = useRef(false);
+  useEffect(() => {
+    if (landing === undefined || handled.current) return;
+    if (landing?.connection && ((!connections.data && connections.loading) || (!services.data && services.loading))) return;
+    handled.current = true;
+    finishReturn();
+    setResolving(false);
+    const connection = connections.data?.find(c => c.id === landing?.connection && !c.readOnly);
+    const service = services.data?.find(s => s.id === connection?.serviceId);
+    if (landing && connection && service) {
+      if (landing.independent) toast('Sign-in failed. Open the connection’s actions and choose Make independent again.', 'error', 'independent', landing);
+      else setConnect({ service, connection, retryError: landing });
+    } else if (landing && !landing.connection) toast('Sign-in failed. Start again.', 'error', 'connect', landing);
+    else toast('Sign-in could not be completed. Start again.', 'error', 'unmatched');
+    setLanding(undefined);
+  }, [landing, toast, connections.data, services.data, connections.loading, services.loading]);
+
   useEffect(() => {
     const connected = params.get('connected');
-    const error = params.get('error');
-    if (!connected && !error) return;
-    const retryId = params.get('reconnect');
-    if (retryId && (connections.loading || services.loading) && (!connections.data || !services.data)) return;
-    const connection = connections.data?.find(c => c.id === retryId && !c.readOnly);
-    const service = services.data?.find(s => s.id === connection?.serviceId);
-    if (connection && service) setConnect({ service, connection, retryError: error ?? undefined });
-    else if (error) toast(error, 'error');
-    if (connected) { announced.current = null; setWasReconnect(params.get('reconnected') === '1'); setHighlight(connected); }
-    const next = new URLSearchParams(params); next.delete('connected'); next.delete('error'); next.delete('reconnected'); next.delete('reconnect'); setParams(next, { replace: true });
-  }, [params, setParams, toast, connections.data, services.data, connections.loading, services.loading]);
+    if (!connected) return;
+    announced.current = null;
+    setWasReconnect(params.get('reconnected') === '1');
+    setHighlight(connected);
+    const next = new URLSearchParams(params);
+    next.delete('connected'); next.delete('reconnected');
+    setParams(next, { replace: true });
+  }, [params, setParams]);
 
   useEffect(() => {
     if (!highlight || !connections.data) return;
@@ -91,7 +113,7 @@ export function Connections() {
       connections.setData((d) => d?.filter((x) => x.id !== c.id));
       toast(c.peer ? 'Local connection removed' : 'Disconnected');
     } catch (e: any) {
-      toast(e.message, 'error');
+      toast(e, 'error', 'Connections');
     }
   };
 
@@ -110,7 +132,7 @@ export function Connections() {
     { label: c.credential?.kind === 'static' ? 'Rotate shared credential' : 'Reconnect', icon: <RefreshCw />, onSelect: () => c.credential?.kind === 'static' ? navigate(`/credentials?credential=${c.credential.id}`) : setConnect({ service, connection: c }), hidden: !service || c.readOnly },
     { label: 'Reconnect on owning Switchboard', icon: <RefreshCw />, onSelect: () => setPeerSignIn(c), hidden: !c.peer },
     { label: 'Manage credentials', icon: <KeyRound />, onSelect: () => navigate(`/credentials?connection=${c.id}`), hidden: c.readOnly || !c.reusable },
-    { label: 'Make independent', icon: <KeyRound />, onSelect: async () => { if (c.credential?.kind === 'oauth') setConnect({ service, connection: c, independent: true }); else { try { await api(`/connections/${c.id}/credential/independent`, { body: {} }); connections.reload(); } catch (e: any) { toast(e.message, 'error'); } } }, hidden: !c.credential || c.readOnly },
+    { label: 'Make independent', icon: <KeyRound />, onSelect: async () => { if (c.credential?.kind === 'oauth') setConnect({ service, connection: c, independent: true }); else { try { await api(`/connections/${c.id}/credential/independent`, { body: {} }); connections.reload(); } catch (e: any) { toast(e, 'error', 'Connections'); } } }, hidden: !c.credential || c.readOnly },
     'separator',
     { label: c.peer ? 'Remove local connection' : 'Disconnect', icon: <Trash2 />, onSelect: () => remove(c), danger: true, hidden: c.readOnly && !c.canRemove },
   ]} />;
@@ -135,13 +157,14 @@ export function Connections() {
           )
         }
       />
+      {resolving && <Alert site="unmatched">Sign-in could not be completed. Checking how to retry…</Alert>}
+      {services.error && <Alert site="Connections" failure={services.error} recovery={<Button onClick={services.reload}>Retry</Button>} />}
+      {connections.error && <Alert site="Connections" failure={connections.error} recovery={<Button onClick={connections.reload}>Retry</Button>} />}
       {loading ? (
         <div className="flex justify-center py-20">
           <Spinner className="size-5" />
         </div>
-      ) : connections.error ? (
-        <Alert>{connections.error.message}</Alert>
-      ) : (connections.data?.length ?? 0) === 0 ? (
+      ) : connections.error && !connections.data ? null : (connections.data?.length ?? 0) === 0 ? (
         <div className="space-y-6">
           <Empty icon={<Plug className="size-5" />} title="Connect your first account">
             Sign in once here, then use the account from any script with a Switchboard token.
@@ -190,6 +213,7 @@ export function Connections() {
                   {c.peer && <div className="mt-1 flex min-w-0 items-center gap-1.5 text-xs text-zinc-500 lg:hidden" title={`Peer: ${location}`}><Laptop className="size-3 shrink-0" aria-hidden="true" /><span className="truncate">{location}</span></div>}
                   {c.status !== 'ok' && c.statusMessage && <div className="mt-0.5 truncate text-xs text-rose-600 dark:text-rose-400" title={c.statusMessage}>{c.statusMessage}</div>}
                   {reconnectButton(c, service, 'mt-1')}
+                  {c.status !== 'ok' && <ErrorReportAction site="row" label="Connection error" />}
                 </td>
                 {hasPeers && <td className="hidden lg:table-cell"><div className="flex min-w-0 items-center gap-2 text-xs text-zinc-500" title={c.peer ? `Peer: ${location}${c.peer.online ? '' : ' (offline)'}` : location}><LocationIcon className="size-3.5 shrink-0" aria-hidden="true" /><span className="truncate">{location}</span></div></td>}
                 <td><span className="inline-flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-400" title={[status, c.statusMessage].filter(Boolean).join(' · ')}>
@@ -208,7 +232,7 @@ export function Connections() {
                 <h2 className="flex-1 text-[13px] font-semibold">{list[0].serviceName}</h2>
                 {service && <Button size="sm" variant="ghost" icon={<Plus className="size-3.5" />} onClick={() => setConnect({ service })}>Add account</Button>}
               </div>
-              <ul className="divide-y divide-zinc-100 dark:divide-zinc-800">{list.map(c => <li key={c.id} className={cx('flex items-center gap-3 px-4 py-3 transition-colors', highlight === c.id && 'bg-indigo-50/70 dark:bg-indigo-500/10')}>
+              <ul className="divide-y divide-zinc-100 dark:divide-zinc-800">{list.map(c => <li key={c.id} className={cx('flex flex-wrap items-center gap-3 px-4 py-3 transition-colors', highlight === c.id && 'bg-indigo-50/70 dark:bg-indigo-500/10')}>
                 <Avatar src={c.account?.avatarUrl} label={c.account?.label ?? c.name} className="size-8" />
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
@@ -229,6 +253,7 @@ export function Connections() {
                 {reconnectButton(c, service)}
                 {c.status === 'unavailable' && <Badge tone="amber">Unavailable</Badge>}
                 {connectionMenu(c, service)}
+                {c.status !== 'ok' && <div className="w-full"><ErrorReportAction site="row" label="Connection error" /></div>}
               </li>)}</ul>
             </Card>;
           })}</div>}
@@ -315,7 +340,7 @@ type Step =
 
 export function ConnectDialog({
   open, onClose, services, initial, onConnected,
-}: { open: boolean; onClose: () => void; services: Service[]; initial: { service?: Service; connection?: Connection; independent?: boolean; credentialId?: string; retryError?: string }; onConnected: (c: Connection) => void }) {
+}: { open: boolean; onClose: () => void; services: Service[]; initial: { service?: Service; connection?: Connection; independent?: boolean; credentialId?: string; retryError?: object }; onConnected: (c: Connection) => void }) {
   const { info } = useSession();
   const [step, setStep] = useState<Step>({ kind: 'pick' });
   const [service, setService] = useState<Service | undefined>();
@@ -323,12 +348,13 @@ export function ConnectDialog({
   const [values, setValues] = useState<Record<string, any>>({});
   const [search, setSearch] = useState('');
   const [target, setTarget] = useState('local');
-  const [error, setError] = useState('');
+  const [error, setError] = useState<string | Error>('');
   const [busy, setBusy] = useState(false);
   const reconnecting = initial.connection;
   const attempt = useRef(0);
   const starting = useRef(false);
   const cancelledFlow = useRef<string | null>(null);
+  const [signIn, setSignIn] = useState<{ site: 'device' | 'reconnect'; failure: object }>();
   const [retry, setRetry] = useState('');
   const [credentialChoice, setCredentialChoice] = useState<CredentialCandidate | null>(null);
   const [affected, setAffected] = useState<string[]>([]);
@@ -344,7 +370,7 @@ export function ConnectDialog({
     const m = s.methods.find((x) => x.id === preferMethod) ?? s.methods.find((x) => !x.unavailable) ?? s.methods[0];
     setMethodId(m.id);
     setValues({ ...initialValues(m.fields, config), __redirectUri: m.id === initial.connection?.methodId ? initial.connection?.redirectUri ?? '' : '' });
-    setError('');
+    setError(''); setSignIn(undefined);
     setStep({ kind: 'form' });
   };
 
@@ -361,7 +387,8 @@ export function ConnectDialog({
     if (initial.service) {
       choose(initial.service, initial.connection?.methodId, initial.connection?.config);
       if (initial.retryError) {
-        setError(initial.retryError);
+        setSignIn({ site: 'reconnect', failure: initial.retryError });
+        setError('Sign-in could not be completed. Check your settings and try again.');
         setRetry('Try again');
       }
     } else {
@@ -424,7 +451,7 @@ export function ConnectDialog({
       handle(r, __redirectUri);
       navigating = r.status === 'redirect' && !r.manual;
     } catch (err: any) {
-      if (attempt.current === currentAttempt) setError(err.message);
+      if (attempt.current === currentAttempt) { setSignIn(undefined); setError(err); }
     } finally {
       if (attempt.current === currentAttempt && !navigating) {
         starting.current = false;
@@ -453,6 +480,7 @@ export function ConnectDialog({
       } catch (err: any) {
         if (!stopped && cancelledFlow.current !== step.flowId) {
           const expired = usesDeviceCode && /expired/i.test(err.message);
+          setSignIn({ site: 'device', failure: err });
           setError(expired ? 'This code expired. Start again to get a new code.' : /access was denied/i.test(err.message) ? 'Access wasn’t approved.' : err.message);
           setRetry(expired ? 'Start again' : 'Try again');
           cancelAuthorization(step.flowId);
@@ -619,7 +647,7 @@ export function ConnectDialog({
           {method?.reusable && !reconnecting?.credential && !initial.credentialId && <CredentialPicker connection={reconnecting?.id} service={service.id} method={method.id} config={values} value={credentialChoice} onChange={setCredentialChoice} />}
           {credentialChoice && <p className="text-xs text-zinc-500">Use {credentialChoice.name} to authenticate to {String(values.site ?? values.baseUrl ?? service.name)}.{credentialChoice.needsConsent ? ' The provider will ask for additional permissions.' : ''}</p>}
           {method && fields.length > 0 && <FieldsForm key={method.id} fields={credentialChoice ? fields.filter(field => field.type !== 'secret' && field.key !== 'username') : fields} values={values} onChange={setValues} idPrefix={`${service.id}-${method.id}`} />}
-          {error && <div role="alert" className="[overflow-wrap:anywhere]"><Alert>{error}</Alert></div>}
+          {error && <Alert site={signIn?.site ?? 'start'} failure={signIn?.failure ?? error}>{typeof error === 'string' ? error : undefined}</Alert>}
           <div className="flex items-center justify-between gap-2 pt-1">
             {!initial.service ? (
               <Button variant="ghost" disabled={busy} onClick={() => setStep({ kind: 'pick' })}>
@@ -733,7 +761,7 @@ function PairingInstructions({ device, showVerification }: { showVerification: b
   if (device.browser) return <p className="text-[13px] text-zinc-600 dark:text-zinc-300">{device.instructions}</p>;
   if (device.qrCode !== undefined) return <div className="space-y-4">
     <p className="text-[13px] text-zinc-600 dark:text-zinc-300">{device.instructions ?? 'Scan this QR code with your device to connect.'}</p>
-    {expired ? <div className="flex h-[280px] items-center justify-center gap-2 text-sm text-zinc-500"><Spinner />Refreshing QR code…</div> : error ? <Alert>Could not display the pairing code. Close this dialog and try again.</Alert> : image ?
+    {expired ? <div className="flex h-[280px] items-center justify-center gap-2 text-sm text-zinc-500"><Spinner />Refreshing QR code…</div> : error ? <Alert site="qr">Could not display the pairing code. Close this dialog and try again.</Alert> : image ?
       <img src={image} alt="Device pairing QR code" className="mx-auto size-[280px] max-w-full rounded-lg bg-white" /> :
       <div className="flex h-[280px] items-center justify-center"><Spinner /></div>}
   </div>;
@@ -758,7 +786,7 @@ function PairingInstructions({ device, showVerification }: { showVerification: b
 
 function PasteStep({ step, onConnected, onRestart }: { step: Extract<Step, { kind: 'paste' }>; onConnected: (c: Connection) => void; onRestart: () => void }) {
   const [pasted, setPasted] = useState('');
-  const [error, setError] = useState('');
+  const [error, setError] = useState<string | Error>('');
   const [busy, setBusy] = useState(false);
   const target = safeHost(step.redirectUri);
   const submit = async (e: React.FormEvent) => {
@@ -769,7 +797,7 @@ function PasteStep({ step, onConnected, onRestart }: { step: Extract<Step, { kin
       const r = await api<{ connection: Connection }>(`/connect/${step.flowId}/complete`, { body: { url: pasted } });
       onConnected(r.connection);
     } catch (err: any) {
-      setError(err.message);
+      setError(err);
       setBusy(false);
     }
   };
@@ -808,7 +836,7 @@ function PasteStep({ step, onConnected, onRestart }: { step: Extract<Step, { kin
           </div>
         </li>
       </ol>
-      {error && <div id="manual-return-error" role="alert"><Alert>{error}</Alert></div>}
+      {error && <Alert messageId="manual-return-error" site="manual" failure={error} />}
       <div className="flex items-center justify-between gap-2">
         <Button variant="ghost" onClick={onRestart}>
           Back
@@ -831,7 +859,7 @@ function safeHost(u: string) {
 
 function RenameDialog({ connection, onClose, onDone }: { connection: Connection | null; onClose: () => void; onDone: (c: Connection) => void }) {
   const [name, setName] = useState('');
-  const [error, setError] = useState('');
+  const [error, setError] = useState<string | Error>('');
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     if (connection) {
@@ -845,7 +873,7 @@ function RenameDialog({ connection, onClose, onDone }: { connection: Connection 
     try {
       onDone(await api<Connection>(`/connections/${connection!.id}`, { method: 'PATCH', body: { name } }));
     } catch (err: any) {
-      setError(err.message);
+      setError(err);
     } finally {
       setBusy(false);
     }
@@ -857,7 +885,7 @@ function RenameDialog({ connection, onClose, onDone }: { connection: Connection 
         <FormField label="Name" htmlFor="conn-name" description="Update scripts that use the old name. Connection IDs and saved calls stay unchanged.">
           <Input id="conn-name" value={name} onChange={(e) => setName(e.target.value)} className="font-mono" autoFocus spellCheck={false} />
         </FormField>
-        {error && <Alert>{error}</Alert>}
+        {error && <Alert site="Connections" failure={error} />}
         <div className="flex justify-end gap-2">
           <Button onClick={onClose}>Cancel</Button>
           <Button type="submit" variant="primary" loading={busy}>
@@ -908,15 +936,15 @@ function ScriptsDialog({ connection: c, onClose }: { connection: Connection | nu
 function BrowserProfileDialog({ connection, onClose, onDone }: { connection: Connection; onClose: () => void; onDone: () => void }) {
   const [profile, setProfile] = useState(connection.browserProfile!);
   const [name, setName] = useState(profile.name ?? '');
-  const [error, setError] = useState('');
+  const [error, setError] = useState<string | Error>('');
   const [busy, setBusy] = useState(false);
-  useEffect(() => { api<BrowserProfile[]>('/browser-profiles').then(list => { const current = list.find(p => p.id === profile.id); if (current) setProfile(current); }).catch(e => setError(e.message)); }, []);
+  useEffect(() => { api<BrowserProfile[]>('/browser-profiles').then(list => { const current = list.find(p => p.id === profile.id); if (current) setProfile(current); }).catch(e => setError(e)); }, []);
   return <Dialog open onClose={onClose} title="Browser profile" size="sm">
-    <form className="space-y-4" onSubmit={async e => { e.preventDefault(); setBusy(true); try { await api(`/browser-profiles/${profile.id}`, { method: 'PATCH', body: { name } }); onDone(); } catch (e: any) { setError(e.message); } finally { setBusy(false); } }}>
+    <form className="space-y-4" onSubmit={async e => { e.preventDefault(); setBusy(true); try { await api(`/browser-profiles/${profile.id}`, { method: 'PATCH', body: { name } }); onDone(); } catch (e: any) { setError(e); } finally { setBusy(false); } }}>
       <FormField label="Profile name" htmlFor="profile-name" description="Optional. A name helps you recognize saved sign-ins."><Input id="profile-name" autoFocus value={name} maxLength={100} placeholder="Work" onChange={e => setName(e.target.value)} /></FormField>
       <div><p className="mb-2 text-[13px] font-medium">Used by</p><ul className="space-y-1 text-[13px] text-zinc-600 dark:text-zinc-300">{profile.connections.map(c => <li className="break-words" key={c.id}>{c.name}</li>)}</ul></div>
       <p className="text-[13px] text-zinc-600 dark:text-zinc-300">Saved sign-ins stay on this device. Disconnecting the last connection deletes this profile.</p>
-      {error && <Alert>{error}</Alert>}
+      {error && <Alert site="Connections" failure={error} />}
       <div className="flex justify-end gap-2"><Button onClick={onClose}>Cancel</Button><Button type="submit" variant="primary" loading={busy}>Save</Button></div>
     </form>
   </Dialog>;

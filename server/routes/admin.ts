@@ -1,3 +1,4 @@
+import { updateFailure } from '../diagnostics.ts';
 import { outputRetentionSettings, setOutputRetention } from '../activity-output.ts';
 import { adminConnectionPolicies, setConnectionPolicy } from '../connection-policies.ts';
 import { acknowledgeConnectionPolicyNotice, connectionPolicyNotice } from '../connection-policy-upgrades.ts';
@@ -116,7 +117,10 @@ admin.post('/plugins/install', async (c) => {
   return c.json(ids.map((id) => view(plugins.get(id))));
 });
 
-admin.post('/plugins/check-updates', async (c) => c.json(await checkUpdates(githubContext(c))));
+admin.post('/plugins/check-updates', async (c) => {
+  const results = await checkUpdates(githubContext(c));
+  return c.json(results.map(item => item.error ? { ...item, diagnostic: updateFailure(c) } : item));
+});
 
 admin.post('/plugins/:id/update', async (c) => {
   const raw = await c.req.text();

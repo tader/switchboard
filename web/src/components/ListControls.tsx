@@ -86,7 +86,7 @@ export function SortHeader({ list, field, children, className }: { list: ListCon
 }
 
 export function ListFeedback({ loading, error, empty, filtered, label, retry, reset }: { loading?: boolean; error?: Error; empty: boolean; filtered?: boolean; label: string; retry(): void; reset(): void }) {
-  if (error) return <Alert>{error.message}<Button size="sm" variant="ghost" className="ml-2" onClick={retry}>Try again</Button></Alert>;
+  if (error) return <Alert site="list" failure={error} recovery={<Button size="sm" variant="ghost" className="ml-2" onClick={retry}>Try again</Button>} />;
   if (loading) return <div className="flex justify-center py-16"><Spinner /></div>;
   if (empty) return <Empty title={filtered ? 'No matches' : `No ${label} yet`} action={filtered ? <Button onClick={reset}>Clear filters</Button> : undefined}>{filtered ? 'Try another search or clear the filters.' : undefined}</Empty>;
   return null;

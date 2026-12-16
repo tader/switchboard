@@ -10,7 +10,7 @@ export function ConnectionPolicies() {
   const plugin = useResource(() => api<PluginInfo>(`/admin/plugins/${encodeURIComponent(pluginId)}`), [pluginId]);
   const [selection, setSelection] = useState<{ row: ConnectionPolicyRow; policy: ConnectionPolicy } | null>(null);
   const [saving, setSaving] = useState<string | null>(null);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<string | Error>('');
   const [message, setMessage] = useState('');
   const inFlight = useRef(false);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -50,8 +50,8 @@ export function ConnectionPolicies() {
     <PageHeader title={`${name} connection writes`} description={`Allow confirmed business writes for individual ${name} connections on this instance.`} />
     <h2 ref={heading} tabIndex={-1} className="sr-only">Local connections</h2>
     <p role="status" className="mb-3 text-[13px] text-zinc-600 empty:hidden dark:text-zinc-300">{message}</p>
-    {error && <div role="alert" className="mb-4"><Alert>{error}</Alert></div>}
-    {data.loading && !data.data ? <div role="status" className="flex items-center gap-2 py-12"><Spinner />Loading connection write settings…</div> : data.error ? <Alert>Couldn’t load connection write settings. Retry to see the current state. Connection write management requires compatible Switchboard and plugin versions. <Button size="sm" onClick={data.reload}>Retry</Button></Alert> : !data.data?.connections.length ? <Empty title={`No eligible local ${name} connections`} /> : data.data.policies.map(policy => <section key={policy.key} aria-label={policy.label} className="mb-6">
+    {error && <div className="mb-4"><Alert site="ConnectionPolicies" failure={error} /></div>}
+    {data.loading && !data.data ? <div role="status" className="flex items-center gap-2 py-12"><Spinner />Loading connection write settings…</div> : data.error ? <Alert site="ConnectionPolicies" failure={data.error} recovery={<Button size="sm" onClick={data.reload}>Retry</Button>}>Couldn’t load connection write settings. Retry to see the current state. Connection write management requires compatible Switchboard and plugin versions.</Alert> : !data.data?.connections.length ? <Empty title={`No eligible local ${name} connections`} /> : data.data.policies.map(policy => <section key={policy.key} aria-label={policy.label} className="mb-6">
       <h2 className="mb-2 text-sm font-semibold">{policy.label}</h2>
       {policy.description && <p className="mb-3 text-[13px] text-zinc-600 dark:text-zinc-400">{policy.description}</p>}
       <div className="hidden grid-cols-[minmax(0,1fr)_12rem_10rem] gap-4 px-4 pb-2 text-xs font-medium text-zinc-500 dark:text-zinc-400 md:grid"><span>Connection</span><span>{policy.label}</span><span className="text-right">Action</span></div>

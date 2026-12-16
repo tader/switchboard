@@ -2,7 +2,7 @@ import { createPortal } from 'react-dom';
 import { useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router';
 import { api, type Connection, type SavedCall } from '../api';
-import { Alert, Badge, Button, Card, Dialog, FormField, Input, Spinner, Tabs, Textarea, useToast } from '../components/ui';
+import { ErrorReportAction, Alert, Badge, Button, Card, Dialog, FormField, Input, Spinner, Tabs, Textarea, useToast } from '../components/ui';
 import { useResource } from '../lib';
 import { JsonView } from '../components/JsonView';
 
@@ -13,6 +13,7 @@ export function McpConsole({ connection, sidebarTarget, onPick, onSaved }: { con
   const toast = useToast();
   const [params] = useSearchParams();
   const saved = useResource(() => api<SavedCall[]>('/calls'), [connection.id]);
+  const [saveError, setSaveError] = useState<Error>();
   const [saveOpen, setSaveOpen] = useState(false);
   const [saveName, setSaveName] = useState('');
   const [saving, setSaving] = useState(false);
@@ -25,8 +26,8 @@ export function McpConsole({ connection, sidebarTarget, onPick, onSaved }: { con
   const [target, setTarget] = useState('');
   const [args, setArgs] = useState('{}');
   const [result, setResult] = useState<any>(null);
-  const [error, setError] = useState('');
-  const [listError, setListError] = useState('');
+  const [error, setError] = useState<string | Error>('');
+  const [listError, setListError] = useState<string | Error>('');
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [revision, setRevision] = useState(0);
@@ -50,7 +51,7 @@ export function McpConsole({ connection, sidebarTarget, onPick, onSaved }: { con
           }
         }
         if (!ctrl.signal.aborted) setItems(list);
-      } catch (e: any) { if (!ctrl.signal.aborted) setListError(e.message); }
+      } catch (e: any) { if (!ctrl.signal.aborted) setListError(e); }
       finally { if (!ctrl.signal.aborted) setLoading(false); }
     };
     list();
@@ -85,12 +86,12 @@ export function McpConsole({ connection, sidebarTarget, onPick, onSaved }: { con
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [saved.data, params]);
   const save = async () => {
-    setSaving(true); setError('');
+    setSaving(true); setSaveError(undefined);
     try {
       const operation = tab === 'tools' ? 'tools/call' : tab === 'resources' ? 'resources/read' : 'prompts/get';
       await api('/calls', { body: { kind: 'mcp', name: saveName, connectionId: connection.id, mcpRequest: { operation, ...(tab === 'resources' ? { uri: target } : { name: target, arguments: JSON.parse(args) }) } } });
       saved.reload(); onSaved(); setSaveOpen(false); toast('Saved');
-    } catch (e: any) { setError(e.message); }
+    } catch (e: any) { setSaveError(e); }
     finally { setSaving(false); }
   };
   const run = async () => {
@@ -102,12 +103,12 @@ export function McpConsole({ connection, sidebarTarget, onPick, onSaved }: { con
       const body = tab === 'resources' ? { uri: target } : { name: target, arguments: JSON.parse(args) };
       const value = await invoke(operation, body, ctrl.signal);
       if (!ctrl.signal.aborted) setResult(value);
-    } catch (e: any) { if (!ctrl.signal.aborted) setError(e.message); }
+    } catch (e: any) { if (!ctrl.signal.aborted) setError(e); }
     finally { if (abort.current === ctrl) setBusy(false); }
   };
   const reference = <div className="space-y-3"><Tabs value={tab} onChange={setTab} tabs={[{ value: 'tools', label: 'Tools' }, { value: 'resources', label: 'Resources' }, { value: 'prompts', label: 'Prompts' }]} /><Card className="min-w-0 space-y-3 p-3">
         <div className="flex gap-2"><Input aria-label="Search MCP items" placeholder="Search…" value={filter} onChange={e => setFilter(e.target.value)} /><Button size="sm" onClick={() => setRevision(v => v + 1)} disabled={loading}>Refresh</Button></div>
-        {loading ? <Spinner /> : listError ? <Alert>{listError}</Alert> : <ul className="max-h-96 space-y-1 overflow-y-auto">{items.filter(i => `${i.name} ${i.description ?? ''} ${i.uri ?? i.uriTemplate ?? ''}`.toLowerCase().includes(filter.toLowerCase())).map((item, n) => <li key={`${item.name}-${n}`}><button type="button" onClick={() => choose(item)} aria-current={selected === item ? 'true' : undefined} className={`w-full rounded-lg px-2 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 ${selected === item ? 'bg-indigo-50 dark:bg-indigo-500/10' : ''}`}><span className="block truncate text-[13px] font-medium">{item.name}</span><span className="block truncate text-xs text-zinc-500">{item.uriTemplate ? 'Template · ' : ''}{item.description ?? item.uri ?? item.uriTemplate}</span></button></li>)}</ul>}
+        {loading ? <Spinner /> : listError ? <Alert site="McpConsole" failure={listError} /> : <ul className="max-h-96 space-y-1 overflow-y-auto">{items.filter(i => `${i.name} ${i.description ?? ''} ${i.uri ?? i.uriTemplate ?? ''}`.toLowerCase().includes(filter.toLowerCase())).map((item, n) => <li key={`${item.name}-${n}`}><button type="button" onClick={() => choose(item)} aria-current={selected === item ? 'true' : undefined} className={`w-full rounded-lg px-2 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 ${selected === item ? 'bg-indigo-50 dark:bg-indigo-500/10' : ''}`}><span className="block truncate text-[13px] font-medium">{item.name}</span><span className="block truncate text-xs text-zinc-500">{item.uriTemplate ? 'Template · ' : ''}{item.description ?? item.uri ?? item.uriTemplate}</span></button></li>)}</ul>}
         {!loading && !listError && !items.length && <p className="text-xs text-zinc-500">No {tab} available.</p>}
 </Card></div>;
   return <div className="space-y-4 p-3 sm:p-4">
@@ -122,17 +123,18 @@ export function McpConsole({ connection, sidebarTarget, onPick, onSaved }: { con
           {selected?.outputSchema && <details className="text-xs"><summary className="cursor-pointer text-zinc-500">Output schema</summary><JsonView value={selected.outputSchema} /></details>}
           {selected?.annotations && <details className="text-xs"><summary className="cursor-pointer text-zinc-500">Annotations</summary><JsonView value={selected.annotations} /></details>}
           {selected?.arguments && <details className="text-xs"><summary className="cursor-pointer text-zinc-500">Prompt arguments</summary><JsonView value={selected.arguments} /></details>}
-          <div className="flex gap-2"><Button variant="primary" loading={busy} disabled={!target || busy} onClick={run}>{tab === 'tools' ? 'Call tool' : tab === 'resources' ? 'Read resource' : 'Get prompt'}</Button><Button disabled={!target || busy} onClick={() => { setSaveName(target); setSaveOpen(true); }}>Save</Button>{busy && <Button onClick={() => { abort.current?.abort(); setBusy(false); setError('Cancelled; the upstream outcome may be unknown'); }}>Cancel</Button>}</div>
-          {error && <Alert>{error}</Alert>}
+          <div className="flex gap-2"><Button variant="primary" loading={busy} disabled={!target || busy} onClick={run}>{tab === 'tools' ? 'Call tool' : tab === 'resources' ? 'Read resource' : 'Get prompt'}</Button><Button disabled={!target || busy} onClick={() => { setSaveName(target); setSaveError(undefined); setSaveOpen(true); }}>Save</Button>{busy && <Button onClick={() => { abort.current?.abort(); setBusy(false); setError('Cancelled; the upstream outcome may be unknown'); }}>Cancel</Button>}</div>
+          {error && <Alert site={typeof error === 'string' ? undefined : 'McpConsole'} failure={error}>{typeof error === 'string' ? error : undefined}</Alert>}
         </Card>
         {result && <Card className="min-w-0 space-y-3 p-4"><div className="flex items-center gap-2"><h2 className="text-[13px] font-semibold">Result</h2>{result.isError && <Badge tone="red">Tool error</Badge>}</div>
+          {result.isError === true && <ErrorReportAction site="tool" failure={result} label="Tool error" />}
           {result.content?.map((content: any, i: number) => <Content key={i} content={content} onRead={uri => { if (tab !== 'resources') linkedUri.current = uri; setTab('resources'); setTarget(uri); }} />)}
           {result.contents?.map((content: any, i: number) => <Content key={i} content={content} />)}
           {result.messages?.map((message: any, i: number) => <div key={i} className="space-y-1"><Badge>{message.role}</Badge><Content content={message.content} /></div>)}
           <details open={!!result.structuredContent}><summary className="cursor-pointer text-xs text-zinc-500">{result.structuredContent ? 'Structured content' : 'Full result'}</summary><JsonView value={result.structuredContent ?? result} /></details>
         </Card>}
       </div>
-    <Dialog open={saveOpen} onClose={() => setSaveOpen(false)} title="Save MCP request"><form onSubmit={e => { e.preventDefault(); save(); }} className="space-y-4"><FormField label="Name"><Input aria-label="Saved request name" value={saveName} onChange={e => setSaveName(e.target.value)} required /></FormField>{error && <Alert>{error}</Alert>}<div className="flex justify-end gap-2"><Button onClick={() => setSaveOpen(false)}>Cancel</Button><Button type="submit" variant="primary" loading={saving}>Save</Button></div></form></Dialog>
+    <Dialog open={saveOpen} onClose={() => setSaveOpen(false)} title="Save MCP request"><form onSubmit={e => { e.preventDefault(); save(); }} className="space-y-4"><FormField label="Name"><Input aria-label="Saved request name" value={saveName} onChange={e => setSaveName(e.target.value)} required /></FormField>{saveError && <Alert site="McpConsole" failure={saveError} />}<div className="flex justify-end gap-2"><Button onClick={() => setSaveOpen(false)}>Cancel</Button><Button type="submit" variant="primary" loading={saving}>Save</Button></div></form></Dialog>
   </div>;
 }
 

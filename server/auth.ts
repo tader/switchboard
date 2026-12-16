@@ -9,6 +9,9 @@ export type Env = {
     user: User;
     token?: ApiToken;
     sessionToken?: string;
+    auditId?: number;
+    diagnosticConnection?: string;
+    verifiedFlow?: boolean;
   };
 };
 

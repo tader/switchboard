@@ -5,6 +5,7 @@ import { browserProfileView, browserFlowDeadline, registerBrowserProfile, reserv
 import { isDeepStrictEqual } from 'node:util';
 import { credentialCall, credentialMethod } from './credential-providers.ts';
 import { assertBinding, assertCompatible, binding, covers, exportCredential, importCredential, getCredential, notifyCredential, privateConfig, replaceCredential, sourceConnection } from './credentials.ts';
+import { pluginFailure } from './diagnostics.ts';
 import { callbackUrl } from './config.ts';
 import { connectionChanged, credentialsChanged } from './connection-events.ts';
 import { decrypt, encrypt, randomId, randomToken } from './crypto.ts';
@@ -566,7 +567,7 @@ export async function completeRedirect(flowId: string, params: Record<string, st
   completingRedirects.add(flowId);
   try {
     // MCP validates the issuer even on denied-consent callbacks.
-    if (params.error && service.kind !== 'mcp') throw badRequest(params.error_description || params.error);
+    if (params.error && service.kind !== 'mcp') throw pluginFailure(badRequest('Sign-in could not be completed.'), params.error);
     if (!method.callback) throw badRequest('This method does not support redirects');
     const connection = existingConn(user.id, r.connection_id);
     // The token request must name the same redirect URI as the authorization request.
@@ -787,6 +788,6 @@ async function callPlugin<T>(fn: () => Promise<T> | T): Promise<T> {
     return await fn();
   } catch (e: any) {
     if (e instanceof HttpError) throw e;
-    throw new HttpError(e?.status && e.status >= 400 && e.status < 600 ? e.status : 400, e?.message ?? String(e));
+    throw pluginFailure(new HttpError(e?.status && e.status >= 400 && e.status < 600 ? e.status : 400, e?.message ?? String(e)), e?.code);
   }
 }

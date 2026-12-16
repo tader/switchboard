@@ -1,3 +1,4 @@
+import { boundAttempt, finishAttempt, outcome, redeem, remember, verifyAttempt } from '../diagnostics.ts';
 import { readOutput } from '../activity-output.ts';
 import { listBrowserProfiles, renameBrowserProfile } from '../browser-profiles.ts';
 import { contracts } from '../contracts/routes.ts';
@@ -79,11 +80,23 @@ for (const operation of ['tools/list', 'tools/call', 'resources/list', 'resource
     assertConnectionAccess(c, row.id);
     const body = await c.req.json();
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw badRequest('MCP input must be an object');
-    return c.json(await executeMcp(c.get('user'), row.id, { ...body, operation } as McpInput, c.req.raw.signal, callerFrom(c, 'call')));
+    c.set('diagnosticConnection', row.id);
+    const result = await executeMcp(c.get('user'), row.id, { ...body, operation } as McpInput, c.req.raw.signal, callerFrom(c, 'call'));
+    // Keep the provider-owned result opaque, including any field called diagnostic.
+    if (result?.isError === true) {
+      const diagnostic = outcome(c, row.id, 'TOOL_ERROR');
+      if (diagnostic) c.header('Switchboard-Diagnostic', JSON.stringify(diagnostic));
+    }
+    return c.json(result);
   });
 }
 
 // WebSocket operations use the same identity, scopes and cookie-origin protection.
+api.use('/connections/:ref/websocket/*', async (c, next) => {
+  // The execution layer checks the operation. Only a local canonical ID can add evidence.
+  c.set('diagnosticConnection', c.req.param('ref'));
+  await next();
+});
 api.get('/connections/:ref/websocket/operations', async c => c.json(await executeWebSocket(websocketAccess(c), c.req.param('ref'), {
   action: 'operations', query: c.req.query('query'), limit: c.req.query('limit') === undefined ? undefined : Number(c.req.query('limit')),
   offset: c.req.query('offset') === undefined ? undefined : Number(c.req.query('offset')),
@@ -154,13 +167,16 @@ api.post('/connections', requireFullAccess, async (c) => {
     localBrowserRequest: isLoopbackBrowserRequest(c),
     consoleSession: Boolean(c.get('sessionToken')),
   });
+  if (result.status === 'redirect' || result.status === 'device') remember(c, result.flowId);
   if ('stage' in result) return c.json(result, result.stage === 'denied' ? 403 : 503);
   return c.json(result);
 });
 
 api.post('/connections/:ref/reconnect', requireFullAccess, async (c) => {
   const body = await c.req.json().catch(() => ({}));
+  c.set('diagnosticConnection', c.req.param('ref'));
   const result = await startConnect(c.get('user'), { ...body, connection: c.req.param('ref') });
+  if (result.status === 'redirect' || result.status === 'device') remember(c, result.flowId);
   if ('stage' in result) return c.json(result, result.stage === 'denied' ? 403 : 503);
   return c.json(result);
 });
@@ -187,6 +203,16 @@ api.get('/connections/:ref/openapi', async (c) => {
   const d = await describe(service, conn, c.req.query('refresh') === '1');
   if (!d) throw notFound(`${service.name} has no API description`);
   return c.json(d);
+});
+
+api.post('/connect/recovery', requireFullAccess, async c => {
+  c.header('Cache-Control', 'no-store');
+  return c.json(redeem(c, (await c.req.json().catch(() => null))?.handle));
+});
+
+api.use('/connect/:flow/*', async (c, next) => {
+  verifyAttempt(c, c.req.param('flow')!);
+  await next();
 });
 
 api.post('/connect/:flow/complete', requireFullAccess, async (c) => {
@@ -247,7 +273,9 @@ api.post('/call', async (c) => {
   if (!b.connection) throw badRequest('connection is required');
   const row = getConnectionRow(c.get('user').id, b.connection);
   assertConnectionAccess(c, row.id);
-  return c.json(await envelope(await execute(c.get('user'), row.id, toInput(b), c.req.raw.signal, callerFrom(c, 'call'))));
+  c.set('diagnosticConnection', row.id);
+  const result = await envelope(await execute(c.get('user'), row.id, toInput(b), c.req.raw.signal, callerFrom(c, 'call')));
+  return c.json({ ...result, diagnostic: result.status >= 400 ? outcome(c, row.id, 'HTTP_ERROR') : undefined });
 });
 
 // --- audit trail ---
@@ -451,25 +479,21 @@ oauth.get('/mcp-client-metadata', (c) => c.json(mcpClientMetadata()));
 oauth.get('/callback', async (c) => {
   const params = Object.fromEntries(new URL(c.req.url).searchParams.entries());
   const back = (q: Record<string, string>) => c.redirect(`${config.publicUrl}/connections?${new URLSearchParams(q)}`);
-  let reconnectId: string | undefined;
-  let makeIndependent = false;
+  let independent = false;
+  let verified = false;
   try {
-    if (!identify(c) || !params.state) throw badRequest('This sign-in can’t be completed. Sign in to Switchboard with the account that started it, then start again.');
+    if (!identify(c) || !params.state) throw badRequest('Missing attempt');
     const user = c.get('user');
-    const flow = one('SELECT connection_id, config_enc FROM connect_flows WHERE id = ? AND user_id = ? AND kind = ? AND expires_at >= ?', params.state, user.id, 'redirect', now());
-    if (flow?.connection_id) {
-      makeIndependent = decrypt(flow.config_enc)?.__credentialRequest?.independent === true;
-      reconnectId = flow.connection_id;
-    }
+    const flow = one("SELECT connection_id, config_enc FROM connect_flows WHERE id = ? AND user_id = ? AND kind = 'redirect' AND expires_at >= ?", params.state, user.id, now());
+    verified = !!flow && verifyAttempt(c, params.state, true);
+    if (!verified && boundAttempt(params.state)) throw badRequest('Invalid sign-in session');
+    if (verified) independent = decrypt(flow.config_enc)?.__credentialRequest?.independent === true;
     const conn = await completeRedirect(params.state, params, user);
-    return back({ connected: conn.id, ...(reconnectId ? { reconnected: '1' } : {}) });
-  } catch (e: any) {
-    const message = e?.message ?? 'Connecting failed';
-    const denial = makeIndependent ? 'Access wasn’t approved.' : 'Access wasn’t approved. Start again when you’re ready.';
-    const error = /sign-in attempt has expired|started by another user/.test(message)
-      ? 'This sign-in can’t be completed. Sign in to Switchboard with the account that started it, then start again.'
-      : ['access_denied', 'authorization_declined'].includes(params.error) ? denial : message;
-    if (makeIndependent) return back({ error: `${error} To retry, open the connection’s actions and choose Make independent again.` });
-    return back({ error, ...(reconnectId ? { reconnect: reconnectId } : {}) });
+    finishAttempt(c, params.state, independent);
+    return back({ connected: conn.id, ...(flow?.connection_id ? { reconnected: '1' } : {}) });
+  } catch (error) {
+    const handle = verified && finishAttempt(c, params.state, independent, error);
+    const query = new URLSearchParams({ error: 'Sign-in could not be completed.' });
+    return c.redirect(`${config.publicUrl}/connections?${query}${handle ? '#recovery=' + handle : ''}`);
   }
 });

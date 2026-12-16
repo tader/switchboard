@@ -3,11 +3,11 @@ import { api } from '../api';
 import { Alert, Button } from '../components/ui';
 export function Certificates() {
   const [items, setItems] = useState<any[]>([]),
-    [error, setError] = useState('');
+    [error, setError] = useState<string | Error>('');
   const load = () =>
     api<any[]>('/admin/certificates')
       .then(setItems)
-      .catch((e) => setError(e.message));
+      .catch((e) => setError(e));
   useEffect(() => {
     void load();
   }, []);
@@ -18,7 +18,7 @@ export function Certificates() {
         Additional trust for OAuth client metadata only. Each exception applies
         to one host and port.
       </p>
-      {error && <Alert>{error}</Alert>}
+      {error && <Alert site="Certificates" failure={error} />}
       {!items.length && <p>No certificate exceptions.</p>}
       {items.map((r) => (
         <section
@@ -47,7 +47,7 @@ export function Certificates() {
                 await api('/admin/certificates/' + r.id, { method: 'DELETE' });
                 await load();
               } catch (e: any) {
-                setError(e.message);
+                setError(e);
               }
             }}
           >
