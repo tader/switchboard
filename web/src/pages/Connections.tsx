@@ -1,7 +1,7 @@
 import { recover, finishReturn, hasReturn } from '../recovery';
 import { PeerConnectionName } from '../components/PeerConnectionName';
 import QRCode from 'qrcode';
-import { ListToolbar, SortHeader, useList, useViewState } from '../components/ListControls';
+import { useVisibleColumns, ListToolbar, SortHeader, useList, useViewState } from '../components/ListControls';
 import { CredentialPicker, type CredentialCandidate } from '../components/CredentialPicker';
 import { Fragment, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router';
@@ -16,6 +16,7 @@ import {
 import { ago, cx, useResource } from '../lib';
 
 export function Connections() {
+  const { headerRef, columns } = useVisibleColumns();
   const toast = useToast();
   const confirm = useConfirm();
   const navigate = useNavigate();
@@ -183,11 +184,11 @@ export function Connections() {
             <Button size="sm" variant={view === 'compact' ? 'secondary' : 'ghost'} aria-pressed={view === 'compact'} icon={<List className="size-3.5" />} onClick={() => changeView('compact')}>Compact</Button>
           </div>
           {view === 'compact' ? <Table label="Connections">
-            <thead><tr>
-              <SortHeader list={list} field="service" className="w-14 sm:w-[22%]">Service</SortHeader>
+            <thead><tr ref={headerRef} key={String(hasPeers)}>
+              <SortHeader list={list} field="service" className="w-16 sm:w-[22%] max-sm:[&>button]:flex-col max-sm:[&>button]:gap-0">Service</SortHeader>
               <SortHeader list={list} field="name">Connection</SortHeader>
               {hasPeers && <th scope="col" className="hidden w-[18%] lg:table-cell">Location</th>}
-              <SortHeader list={list} field="status" className="w-24">Status</SortHeader>
+              <SortHeader list={list} field="status" className="w-16 sm:w-24 max-sm:[&>button]:flex-col max-sm:[&>button]:gap-0">Status</SortHeader>
               <SortHeader list={list} field="used" className="hidden w-28 md:table-cell">Last used</SortHeader>
               <th scope="col" className="w-11"><span className="sr-only">Actions</span></th>
             </tr></thead>
@@ -222,7 +223,7 @@ export function Connections() {
                 <td className="hidden whitespace-nowrap text-xs tabular-nums text-zinc-500 md:table-cell" title={c.lastUsedAt ? new Date(c.lastUsedAt).toLocaleString() : undefined}>{c.lastUsedAt ? ago(c.lastUsedAt) : 'Never'}</td>
                 <td>{connectionMenu(c, service)}</td>
               </tr>
-                {c.status !== 'ok' && <tr><td colSpan={hasPeers ? 6 : 5}><ErrorReportAction site="row" label="Connection error" /></td></tr>}
+                {c.status !== 'ok' && <tr><td colSpan={columns}><ErrorReportAction site="row" label="Connection error" /></td></tr>}
               </Fragment>;
             })}</tbody>
           </Table> : <div className="space-y-5">{byService.map(([serviceId, list]) => {

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useSearchParams } from 'react-router';
 import { ArrowDown, ArrowUp, ArrowUpDown, Search, X } from 'lucide-react';
 import { useSession } from '../auth';
@@ -77,6 +77,20 @@ export function ListToolbar({ list, label, sorts, children, placeholder }: { lis
     {list.changed && <Button variant="ghost" size="sm" icon={<X className="size-3.5" />} onClick={list.reset}>Reset</Button>}
     <span className="ml-auto whitespace-nowrap text-xs tabular-nums text-zinc-500" aria-live="polite">{list.visible.length} of {list.total}</span>
   </div>;
+}
+
+// A spanning row in a fixed table must not create columns for hidden headers.
+export function useVisibleColumns() {
+  const [columns, setColumns] = useState(1);
+  const headerRef = useCallback((row: HTMLTableRowElement | null) => {
+    if (!row) return;
+    const measure = () => setColumns(Array.from(row.cells).filter(cell => cell.offsetWidth > 0).length);
+    const observer = new ResizeObserver(measure);
+    for (const cell of row.cells) observer.observe(cell);
+    measure();
+    return () => observer.disconnect();
+  }, []);
+  return { headerRef, columns };
 }
 
 export function SortHeader({ list, field, children, className }: { list: ListController; field: string; children: ReactNode; className?: string }) {

@@ -7,7 +7,7 @@ const browser = await chromium.launch({ executablePath: process.env.SWITCHBOARD_
 const origin = 'http://localhost:8771';
 
 try {
-  for (const width of [320, 1024]) {
+  for (const width of [320, 390, 1024]) {
     const ctx = await browser.newContext({
       permissions: ['clipboard-read', 'clipboard-write'],
       viewport: { width, height: 760 },
@@ -37,6 +37,7 @@ try {
       config: {},
       baseUrl: 'https://example.invalid',
     };
+    const failures = (fields) => ['Alpha', 'Beta'].map(name => ({ ...fields, id: name.toLowerCase(), name, status: 'error' }));
     await p.route('**/*', async (r) => {
       const url = new URL(r.request().url()),
         path = url.pathname;
@@ -58,10 +59,13 @@ try {
       const json = {
         '/api/me': { id: 'u', username: mode === 'root' ? {} : 'Example', role: 'admin' },
         '/api/info': { publicUrl: origin, callbackUrl: origin + '/oauth/callback' },
-        '/api/credentials': mode === 'credentialRow' ? [{ id: 'key', name: 'Key', kind: 'oauth', status: 'error', connections: [], updatedAt: 1 }] : [],
-        '/api/admin/plugins': mode === 'pluginRow' ? [{ id: 'plugin', name: 'Plugin', enabled: true, status: 'error', services: [], version: '1' }] : [],
+        '/api/credentials': mode === 'credentialRow' ? failures({ kind: 'oauth', connections: [], updatedAt: 1 }) : [],
+        '/api/admin/plugins': mode === 'pluginRow' ? failures({ enabled: true, services: [], version: '1' }) : [],
         '/api/peers': mode === 'peerRow' ? [{ id: 'peer', name: 'Remote', state: 'online', sharedConnections: 0, receivedConnections: 1 }] : [],
-        '/api/connections': [
+        '/api/connections': mode === 'compact' || mode === 'compactPeers' ? failures({
+          ...conn, kind: 'http', statusMessage: 'CANARY',
+          peer: mode === 'compactPeers' ? { id: 'peer', name: 'Remote', online: true } : undefined,
+        }) : [
           {
             ...conn,
             kind: mode === 'tool' ? 'mcp' : 'http',
@@ -92,6 +96,29 @@ try {
       return r.fulfill({ json: json === undefined ? [] : json });
     });
     const button = p.getByRole('button', { name: 'Copy error report', exact: true });
+    async function checkTable(test) {
+      const table = p.getByRole('table').filter({ has: button });
+      await p.evaluate(() => document.fonts.ready);
+      const issues = await table.evaluate(table => {
+        const headers = [...table.tHead.rows[0].cells].filter(cell => cell.clientWidth);
+        const issues = [];
+        for (const cell of headers) {
+          const label = cell.querySelector('button') ?? cell;
+          if (label.getBoundingClientRect().right > cell.getBoundingClientRect().right + 1) issues.push(cell.textContent);
+        }
+        const reports = table.querySelectorAll('td[colspan]');
+        if (reports.length !== 2) issues.push('missing reports');
+        for (const cell of reports) {
+          if (cell.colSpan !== headers.length) issues.push('span ' + cell.colSpan + '/' + headers.length);
+        }
+        for (const name of ['Alpha', 'Beta']) {
+          const label = [...table.querySelectorAll('button, a')].find(el => el.textContent === name);
+          if (!label?.clientWidth || label.scrollWidth > label.clientWidth + 1) issues.push(name);
+        }
+        return issues;
+      });
+      assert.deepEqual(issues, [], test + ' at ' + p.viewportSize().width + ': ' + issues.join(', '));
+    }
     async function check(test, path, prepare) {
       mode = test;
       await p.goto(origin + path);
@@ -99,6 +126,12 @@ try {
       if (path.includes('error=')) await p.getByText('Checking how to retry', { exact: false }).waitFor({ state: 'hidden' });
       await button.first().waitFor();
       const b = button.first();
+      const grid = ['credentialRow', 'pluginRow', 'compact', 'compactPeers'].includes(test);
+      if (grid) {
+        await checkTable(test);
+        if (process.env.SWITCHBOARD_QA_ARTIFACTS)
+          await p.getByRole('table').filter({ has: button }).screenshot({ path: process.env.SWITCHBOARD_QA_ARTIFACTS + '/' + test + width + '-before.png' });
+      }
       await b.focus();
       const before = calls;
       await b.press('Enter');
@@ -131,8 +164,19 @@ try {
         assert.ok(await manual.evaluate(e => e.clientWidth >= 190 && e.selectionStart === 0 && e.scrollWidth <= e.clientWidth + 1), test);
         assert.ok(await b.evaluate(e => e.clientWidth >= 120 && e.clientHeight <= 50), test);
       }
-      if (process.env.SWITCHBOARD_QA_ARTIFACTS && ['reconnect', 'inline'].includes(test))
-        await p.screenshot({ path: process.env.SWITCHBOARD_QA_ARTIFACTS + '/' + test + width + '.png' });
+      if (grid) {
+        await checkTable(test);
+        if (width === 320) {
+          for (const size of [390, 640, 768, 1024, 320]) {
+            await p.setViewportSize({ width: size, height: 760 });
+            await p.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+            await checkTable(test);
+            assert.equal(await manual.inputValue(), text);
+          }
+        }
+      }
+      if (process.env.SWITCHBOARD_QA_ARTIFACTS && (grid || ['reconnect', 'inline'].includes(test)))
+        await (grid ? p.getByRole('table').filter({ has: button }) : p).screenshot({ path: process.env.SWITCHBOARD_QA_ARTIFACTS + '/' + test + width + '.png' });
       console.log(width, test, 'OK');
     }
     await check('reconnect', '/connections?error=CANARY#recovery=CANARY');
@@ -165,9 +209,10 @@ try {
       await p.getByText('Save changes').click();
     });
     await check('row', '/connections');
-    await check('row', '/connections', async () => {
+    await check('compact', '/connections', async () => {
       await p.getByText('Compact', { exact: true }).click();
     });
+    await check('compactPeers', '/connections', () => p.getByText('Compact', { exact: true }).click());
     await check('credentialRow', '/credentials');
     await check('pluginRow', '/admin/plugins');
     await check('pluginUpdate', '/admin/plugins', () => p.getByText('Check for updates', { exact: true }).click());
@@ -226,7 +271,7 @@ try {
     await p.getByRole('button', { name: 'Sign in', exact: true }).waitFor();
     assert.equal(await button.count(), 0);
     await check('independent', '/connections?error=CANARY#recovery=CANARY');
-    if (width === 320) await p.getByRole('button', { name: 'Open menu' }).click();
+    if (width < 768) await p.getByRole('button', { name: 'Open menu' }).click();
     await p.getByRole('button', { name: /Example Administrator/ }).press('Enter');
     await p.getByRole('menuitem', { name: 'Sign out' }).press('Enter');
     await p.getByRole('button', { name: 'Sign in', exact: true }).waitFor();

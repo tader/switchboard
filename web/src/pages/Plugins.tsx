@@ -1,4 +1,4 @@
-import { ListToolbar, ListFeedback, SortHeader, useList, useViewState } from '../components/ListControls';
+import { useVisibleColumns, ListToolbar, ListFeedback, SortHeader, useList, useViewState } from '../components/ListControls';
 import { Fragment, useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router';
 import { ArrowUpCircle, Download, GitBranch, MoreHorizontal, Puzzle, RefreshCw, ScrollText, Settings2, Trash2 } from 'lucide-react';
@@ -22,6 +22,7 @@ const STATUS: Record<PluginInfo['status'], { label: string; tone: 'green' | 'red
 };
 
 export function Plugins() {
+  const { headerRef, columns } = useVisibleColumns();
   const navigate = useNavigate();
   const toast = useToast();
   const confirm = useConfirm();
@@ -142,7 +143,7 @@ export function Plugins() {
             <Select aria-label="Plugin updates" value={list.state.updates} onChange={e => list.set({ updates: e.target.value })} className="w-40"><option value="">All updates</option><option value="available">Update available</option></Select>
           </ListToolbar>
           <ListFeedback empty={!list.visible.length} filtered={list.filtered} label="plugins" retry={plugins.reload} reset={list.reset} />
-          {!!list.visible.length && <Table label="Plugins"><thead><tr>
+          {!!list.visible.length && <Table label="Plugins"><thead><tr ref={headerRef}>
             <SortHeader list={list} field="name">Plugin</SortHeader>
             <th scope="col" className="hidden w-20 sm:table-cell">Version</th>
             <SortHeader list={list} field="status" className="w-24">Status</SortHeader>
@@ -154,7 +155,7 @@ export function Plugins() {
             const upd = updateFor(p);
             return (
               <Fragment key={p.id}><tr className={cx(!p.enabled && 'opacity-70')}>
-                <td><div className="flex min-w-0 items-center gap-2"><ServiceIcon icon={p.icon} name={p.name} size="sm" /><div className="min-w-0 flex-1">
+                <td><div className="flex min-w-0 items-center gap-2"><span className="hidden sm:block"><ServiceIcon icon={p.icon} name={p.name} size="sm" /></span><div className="min-w-0 flex-1">
                   <button type="button" onClick={() => setDetails(p)} className="block max-w-full truncate font-semibold hover:text-indigo-600 dark:hover:text-indigo-400" title={p.name}>{p.name}</button>
                   {p.description && <div className="truncate text-xs text-zinc-500" title={p.description}>{p.description}</div>}
                   {p.error && p.status !== 'disabled' && <div className="truncate text-xs text-rose-600 dark:text-rose-400" title={p.error}>{p.error}</div>}
@@ -227,7 +228,7 @@ export function Plugins() {
                     />
                 </div></td>
               </tr>
-                {(p.status === 'error' || (!!p.error && p.status !== 'disabled')) && <tr><td colSpan={5}><ErrorReportAction site="plugin" label="Plugin failed to load" /></td></tr>}
+                {(p.status === 'error' || (!!p.error && p.status !== 'disabled')) && <tr><td colSpan={columns}><ErrorReportAction site="plugin" label="Plugin failed to load" /></td></tr>}
               </Fragment>
             );
           })}
