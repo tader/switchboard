@@ -1,3 +1,4 @@
+import {OutboundAuthorities} from './OutboundAuthorities';
 import { useEffect, useState } from 'react';
 import { api } from '../api';
 import { Alert, Button } from '../components/ui';
@@ -14,6 +15,8 @@ export function Certificates() {
   return (
     <div className="space-y-6">
       <h1 className="text-xl font-semibold">Certificates</h1>
+      <OutboundAuthorities />
+      <h2 className="font-semibold">OAuth metadata exceptions</h2>
       <p className="text-sm text-zinc-500">
         Additional trust for OAuth client metadata only. Each exception applies
         to one host and port.

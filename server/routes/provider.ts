@@ -14,7 +14,7 @@ import { type Env, requireFullAccess, requireUser, requireAdmin } from '../auth.
 import { config } from '../config.ts';
 import { randomToken, sha256 } from '../crypto.ts';
 import { now, one, run, all } from '../db.ts';
-import { badRequest } from '../http.ts';
+import { badRequest, HttpError } from '../http.ts';
 import { listConnections } from '../connections.ts';
 import { deleteToken, getUser } from '../users.ts';
 import { issueOAuthToken, refreshOAuthToken } from '../oauth-tokens.ts';
@@ -77,6 +77,7 @@ async function fetchClientMetadata(clientId: string): Promise<{ client_name?: st
     res = await (devMode() && url.protocol === 'http:' ? fetch(url, { headers: { accept: 'application/json' }, redirect: 'error', signal: AbortSignal.timeout(5000) }) : publicOAuthFetch(url, { headers: { accept: 'application/json' } }, AbortSignal.timeout(5000), {ca:metadataAuthorities(url.origin),allowPrivate:devMode()}));
     if (res.status >= 300 && res.status < 400) { await res.body?.cancel(); throw badRequest('Client metadata redirects are not supported'); }
   } catch (e: any) {
+    if (e instanceof HttpError && e.status === 503) throw e;
     if(certificateFailure(e)) { const error=badRequest('Switchboard doesn’t trust this certificate.'); Object.assign(error,{code:'oauth_metadata_certificate_untrusted'}); throw error; }
     throw badRequest(`Could not fetch the client metadata document: ${e.cause?.message ?? e.message}`);
   }
