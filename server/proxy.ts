@@ -300,6 +300,7 @@ async function executeLoaded(loaded: ReturnType<typeof loadConnection>, user: Us
         signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(120_000)]) : AbortSignal.timeout(120_000),
       });
     } catch (e: any) {
+      if (e?.cause instanceof HttpError && e.cause.status === 503) throw e.cause;
       throw new HttpError(502, `Request to ${req.url.host} failed: ${e?.cause?.message ?? e?.message ?? e}`);
     }
     if (service.outputPreviews?.length) try { captureSecrets.set(response, [

@@ -13,14 +13,7 @@ export function metadataAuthorities(origin: string) {
     ).map((r) => r.pem),
   ];
 }
-export function certificateFailure(error: any): boolean {
-  return [
-    'SELF_SIGNED_CERT_IN_CHAIN',
-    'DEPTH_ZERO_SELF_SIGNED_CERT',
-    'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
-    'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
-  ].includes(error?.code ?? error?.cause?.code);
-}
+export { certificateFailure } from './outbound-transport.ts';
 const reviews = new Map<
   string,
   { session: string; origin: string; url: string; pem: string; expires: number }

@@ -1,3 +1,6 @@
+import { outbound } from './routes/outbound.ts';
+import { installTransport } from './outbound-transport.ts';
+import { refreshTrust } from './outbound-store.ts';
 import { startMcpTasks, stopMcpTasks } from './mcp-tasks.ts';
 import { initOutputStore, maintainOutputs } from './activity-output.ts';
 import { PublicIngress } from './public-ingress.ts';
@@ -50,6 +53,8 @@ ensureUpdateIdentity();
 runningBuild();
 initKey();
 initDb();
+installTransport();
+await refreshTrust();
 startMcpTasks();
 startLocalManager();
 
@@ -81,6 +86,7 @@ app.get('/readyz', c => c.json({ ready: lifecycle.state === 'open' }, lifecycle.
 app.get('/healthz', (c) => c.json({ ok: true }));
 app.get('/api/openapi.json', (c) => c.json(openapiDocument()));
 app.route('/api/oauth/authorize', authorizeApi);
+app.route('/api/admin/certificates/outbound', outbound);
 app.route('/api/admin/certificates',certificateApi);
 
 // OAuth discovery for MCP clients. Public and without credentials, so browser-based clients may read them.
