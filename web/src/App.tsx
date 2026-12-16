@@ -1,3 +1,4 @@
+import { finishReturn, hasReturn } from './recovery';
 import { PageBoundary } from './components/PageBoundary';
 import { ActivityRetention } from './pages/ActivityRetention';
 import { ConnectionPolicies } from './pages/ConnectionPolicies';
@@ -29,12 +30,28 @@ export function App() {
   const [user, updateUser] = useState<User | null | undefined>();
   const [info, setInfo] = useState<Info>({ publicUrl: location.origin, callbackUrl: `${location.origin}/oauth/callback` });
   const loc = useLocation();
-  const setUser = (next: User | null) => { clearReports(); updateUser(next); };
+  const [signedOutReturn, setSignedOutReturn] = useState(false);
+  const setUser = (next: User | null) => {
+    setSignedOutReturn(false);
+    clearReports();
+    updateUser(next);
+  };
+  useEffect(() => {
+    if (loc.pathname !== '/connections') {
+      finishReturn();
+      setSignedOutReturn(false);
+    }
+  }, [loc.pathname]);
 
   useEffect(() => {
     api<User>('/me').then(updateUser, () => updateUser(null));
     api<Info>('/info').then(setInfo, () => {});
-    const off = () => setUser(null);
+    const off = () => {
+      // Remember only that sign-in failed. Session reset drops the handle and any result.
+      if (hasReturn()) setSignedOutReturn(true);
+      clearReports();
+      updateUser(null);
+    };
     unauthorized.addEventListener('401', off);
     return () => unauthorized.removeEventListener('401', off);
   }, []);
@@ -47,7 +64,7 @@ export function App() {
       </div>
     );
   }
-  if (!user) return <Login onDone={setUser} />;
+  if (!user) return <Login onDone={setUser} recovery={loc.pathname === '/connections' && (signedOutReturn || hasReturn())} />;
 
   const admin = user.role === 'admin';
   if (loc.pathname === '/oauth/authorize') {

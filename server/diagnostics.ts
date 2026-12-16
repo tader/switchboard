@@ -131,10 +131,13 @@ export function verifyAttempt(c: Web, flow: string, callback = false) {
   c.set('diagnosticConnection', entry.connection);
   return true;
 }
-export function finishAttempt(c: Web, flow: string, independent: boolean, error?: unknown) {
+export function invalidateAttempt(flow: string) {
+  attempts.delete(sha256(flow));
+}
+export function finishAttempt(c: Web, flow: string, independent: boolean, error: unknown) {
   const key = sha256(flow);
   const entry = attempts.get(key);
-  if (!entry || !matches(c, entry, true)) return;
+  if (!entry || !verifyAttempt(c, flow, true)) return;
   attempts.delete(key);
   if (!(error instanceof Error)) return;
   const handle = randomUUID();

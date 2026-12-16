@@ -1,4 +1,3 @@
-import { hasReturn } from '../recovery';
 import { useState } from 'react';
 import { api, type User } from '../api';
 import { Logo } from '../components/Logo';
@@ -19,7 +18,7 @@ export function AuthCard({ title, subtitle, children }: { title: string; subtitl
   );
 }
 
-export function Login({ onDone }: { onDone: (u: User) => void }) {
+export function Login({ onDone, recovery }: { onDone: (u: User) => void; recovery: boolean }) {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | Error>('');
@@ -39,7 +38,7 @@ export function Login({ onDone }: { onDone: (u: User) => void }) {
   return (
     <AuthCard title="Sign in to Switchboard">
       <form onSubmit={submit} className="space-y-4">
-        {hasReturn() && <Alert site="unmatched">Sign-in could not be completed. Sign in and start again.</Alert>}
+        {recovery && <Alert site="unmatched">Sign-in could not be completed. Sign in and start again.</Alert>}
         <FormField label="Username" htmlFor="username">
           <Input id="username" value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username" autoFocus required />
         </FormField>

@@ -479,20 +479,19 @@ oauth.get('/mcp-client-metadata', (c) => c.json(mcpClientMetadata()));
 oauth.get('/callback', async (c) => {
   const params = Object.fromEntries(new URL(c.req.url).searchParams.entries());
   const back = (q: Record<string, string>) => c.redirect(`${config.publicUrl}/connections?${new URLSearchParams(q)}`);
-  let independent = false;
-  let verified = false;
+  let handle: string | undefined;
   try {
     if (!identify(c) || !params.state) throw badRequest('Missing attempt');
     const user = c.get('user');
     const flow = one("SELECT connection_id, config_enc FROM connect_flows WHERE id = ? AND user_id = ? AND kind = 'redirect' AND expires_at >= ?", params.state, user.id, now());
-    verified = !!flow && verifyAttempt(c, params.state, true);
+    const verified = !!flow && verifyAttempt(c, params.state, true);
     if (!verified && boundAttempt(params.state)) throw badRequest('Invalid sign-in session');
-    if (verified) independent = decrypt(flow.config_enc)?.__credentialRequest?.independent === true;
-    const conn = await completeRedirect(params.state, params, user);
-    finishAttempt(c, params.state, independent);
+    const independent = verified && decrypt(flow.config_enc)?.__credentialRequest?.independent === true;
+    const conn = await completeRedirect(params.state, params, user, error => {
+      if (verified) handle = finishAttempt(c, params.state, independent, error);
+    });
     return back({ connected: conn.id, ...(flow?.connection_id ? { reconnected: '1' } : {}) });
-  } catch (error) {
-    const handle = verified && finishAttempt(c, params.state, independent, error);
+  } catch {
     const query = new URLSearchParams({ error: 'Sign-in could not be completed.' });
     return c.redirect(`${config.publicUrl}/connections?${query}${handle ? '#recovery=' + handle : ''}`);
   }

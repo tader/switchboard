@@ -48,20 +48,26 @@ try {
       if (path === '/api/connect/recovery') redeems++;
       if (path === '/api/admin/peers' && r.request().method() === 'POST') return r.abort();
       if (path === '/api/admin/plugins/check-updates') {
+        if (mode === 'pluginUpdate') return r.fulfill({ json: [{ id: 'plugin', error: 'CANARY', diagnostic: fixtures.gateway }] });
+        if (mode === 'revoked') return r.fulfill({ status: 403, json: { error: 'Forbidden', diagnostic: fixtures.gateway } });
         if (mode === 'expired') return r.fulfill({ status: 401, json: { error: 'Sign in' } });
         return r.fulfill({ status: 500, json: { error: 'CANARY', diagnostic: fixtures[attempt++ ? 'independent' : 'reconnect'] } });
       }
       if (path === '/api/admin/plugins' && mode === 'offline') return r.abort();
-      if (path === '/api/me' && mode === 'login') return r.fulfill({ status: 401, json: { error: 'Sign in' } });
+      if (path === '/api/me' && ['login', 'signedOut'].includes(mode)) return r.fulfill({ status: 401, json: { error: 'Sign in' } });
       const json = {
         '/api/me': { id: 'u', username: mode === 'root' ? {} : 'Example', role: 'admin' },
         '/api/info': { publicUrl: origin, callbackUrl: origin + '/oauth/callback' },
+        '/api/credentials': mode === 'credentialRow' ? [{ id: 'key', name: 'Key', kind: 'oauth', status: 'error', connections: [], updatedAt: 1 }] : [],
+        '/api/admin/plugins': mode === 'pluginRow' ? [{ id: 'plugin', name: 'Plugin', enabled: true, status: 'error', services: [], version: '1' }] : [],
+        '/api/peers': mode === 'peerRow' ? [{ id: 'peer', name: 'Remote', state: 'online', sharedConnections: 0, receivedConnections: 1 }] : [],
         '/api/connections': [
           {
             ...conn,
             kind: mode === 'tool' ? 'mcp' : 'http',
             hasWebSocket: mode === 'socket',
-            status: mode === 'row' ? 'error' : 'ok',
+            status: ['row', 'peerRow'].includes(mode) ? 'error' : 'ok',
+            peer: mode === 'peerRow' ? { id: 'peer', name: 'Remote', online: true } : undefined,
             statusMessage: 'CANARY',
           },
         ],
@@ -98,6 +104,8 @@ try {
       await b.press('Enter');
       await p.getByText('Error report copied.', { exact: true }).first().waitFor();
       const text = await p.evaluate(() => navigator.clipboard.readText());
+      if (test === 'pluginUpdate') assert.equal(JSON.parse(text).correlationId, fixtures.gateway.correlationId);
+      if (test === 'signedOut') assert.deepEqual(JSON.parse(text), fixtures.unmatched);
       if (test === 'root') assert.deepEqual(JSON.parse(text), fixtures.boundary);
       if (test === 'socket') assert.equal(JSON.parse(text).component, 'WebSocketConsole');
       if (fixtures[test]) assert.equal(text, JSON.stringify(fixtures[test], null, 2));
@@ -119,6 +127,10 @@ try {
       assert.ok(await manual.evaluate((e) => document.activeElement === e && e.selectionEnd === e.value.length));
       assert.equal(calls, before);
       assert.ok(await manual.evaluate((e) => e.getBoundingClientRect().right <= innerWidth + 1), test + ' overflow');
+      if (await b.evaluate(e => !!e.closest('table'))) {
+        assert.ok(await manual.evaluate(e => e.clientWidth >= 190 && e.selectionStart === 0 && e.scrollWidth <= e.clientWidth + 1), test);
+        assert.ok(await b.evaluate(e => e.clientWidth >= 120 && e.clientHeight <= 50), test);
+      }
       if (process.env.SWITCHBOARD_QA_ARTIFACTS && ['reconnect', 'inline'].includes(test))
         await p.screenshot({ path: process.env.SWITCHBOARD_QA_ARTIFACTS + '/' + test + width + '.png' });
       console.log(width, test, 'OK');
@@ -128,8 +140,25 @@ try {
     assert.equal(redeems, 1);
     await p.keyboard.press('Escape');
     await p.locator('dialog').waitFor({ state: 'hidden' });
+    const headingFocused = () => p.waitForFunction(() => document.activeElement === document.querySelector('main h1'));
+    await headingFocused();
     await check('independent', '/connections?error=CANARY#recovery=CANARY');
+    const dismiss = p.getByRole('button', { name: 'Dismiss' });
+    await dismiss.click();
+    await headingFocused();
     await check('unmatched', '/connections?error=CANARY#recovery=CANARY');
+    const beforeLogin = redeems;
+    await check('signedOut', '/connections?error=CANARY#recovery=CANARY');
+    assert.equal(p.url(), origin + '/connections');
+    assert.equal(redeems, beforeLogin);
+    await p.evaluate(() => {
+      history.pushState(null, '', '/credentials');
+      dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await button.waitFor({ state: 'hidden' });
+    await p.goBack();
+    await p.waitForURL(origin + '/connections');
+    assert.equal(await button.count(), 0);
     await check('offline', '/admin/plugins');
     await check('inline', '/admin/activity-retention', async () => {
       await p.locator('#output-hours').fill('-1');
@@ -139,6 +168,10 @@ try {
     await check('row', '/connections', async () => {
       await p.getByText('Compact', { exact: true }).click();
     });
+    await check('credentialRow', '/credentials');
+    await check('pluginRow', '/admin/plugins');
+    await check('pluginUpdate', '/admin/plugins', () => p.getByText('Check for updates', { exact: true }).click());
+    await check('peerRow', '/peers?peers-navigation.peer=peer&peers-navigation.detail=received');
     await check('amber', '/admin/updates');
     await check('boundary', '/docs');
     await check('root', '/connections');
@@ -167,6 +200,11 @@ try {
     const trigger = p.getByText('Check for updates', { exact: true });
     await trigger.click();
     await button.waitFor();
+    await dismiss.click();
+    await p.waitForFunction(() => document.activeElement?.textContent.trim() === 'Check for updates');
+    attempt = 0;
+    await trigger.click();
+    await button.waitFor();
     await trigger.click();
     await p.getByText('1 more error').waitFor();
     await button.click();
@@ -177,11 +215,23 @@ try {
     await button.click();
     await p.getByText('Error report copied.').waitFor();
     assert.equal(JSON.parse(await p.evaluate(() => navigator.clipboard.readText())).correlationId, fixtures.independent.correlationId);
+    mode = 'revoked';
+    await trigger.click();
+    await p.getByText('Forbidden', { exact: true }).waitFor();
+    await button.click();
+    await p.getByText('Error report copied.').waitFor();
+    assert.equal(JSON.parse(await p.evaluate(() => navigator.clipboard.readText())).context, 'partial');
     mode = 'expired';
     await trigger.click();
     await p.getByRole('button', { name: 'Sign in', exact: true }).waitFor();
     assert.equal(await button.count(), 0);
-    console.log(width, 'queue and session expiry OK');
+    await check('independent', '/connections?error=CANARY#recovery=CANARY');
+    if (width === 320) await p.getByRole('button', { name: 'Open menu' }).click();
+    await p.getByRole('button', { name: /Example Administrator/ }).press('Enter');
+    await p.getByRole('menuitem', { name: 'Sign out' }).press('Enter');
+    await p.getByRole('button', { name: 'Sign in', exact: true }).waitFor();
+    assert.equal(await button.count(), 0);
+    console.log(width, 'queue, revocation, session expiry and logout OK');
     await ctx.close();
   }
 } finally {

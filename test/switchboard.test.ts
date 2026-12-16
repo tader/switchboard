@@ -8,6 +8,8 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import crypto from 'node:crypto';
 import { installFixturePlugins } from './plugin-fixtures.ts';
+import { api, ApiError, reportFor } from '../web/src/api.ts';
+import fixtures from './fixtures/reports-v1.json' with { type: 'json' };
 import WebSocket from 'ws';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 
@@ -40,7 +42,7 @@ function startPeer() {
     };
     if (url.pathname === '/failed-request') {
       res.setHeader('Switchboard-Diagnostic', 'CANARY');
-      return json(502, { diagnostic: { correlationId: 'CANARY' } });
+      return json(502, { error: 'Legacy failure', diagnostic: fixtures.gateway });
     }
     if (url.pathname === '/slow-identity') {
       await new Promise<void>(resolve => { finishIdentity = resolve; });
@@ -430,7 +432,7 @@ test('OAuth with another redirect URI: paste the address to complete', async () 
   assert.equal(new URL(normal.data.url).searchParams.get('redirect_uri'), `${base}/oauth/callback`);
 });
 
-test('browser reconnect rejects a different account and preserves the existing connection', async () => {
+test('browser reconnect rejects a different account and preserves the existing connection', async (t) => {
   const dir = path.join(dataDir, 'plugins', 'browser-identity');
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'plugin.json'), JSON.stringify({ id: 'browser-identity', name: 'Browser identity', version: '1' }));
@@ -446,11 +448,12 @@ test('browser reconnect rejects a different account and preserves the existing c
   }] });`);
   try {
     await waitFor(async () => (await req('GET', '/api/services')).data.some((service: any) => service.id === 'browser-identity'));
-    const complete = async (flow: any, code: string) => {
+    const callback = async (flow: any, code: string) => {
       const response = await req('GET', `/oauth/callback?state=${flow.data.flowId}&code=${code}`);
       assert.equal(response.status, 302);
-      return new URL(response.headers.get('location')!).searchParams;
+      return new URL(response.headers.get('location')!);
     };
+    const complete = async (flow: any, code: string) => (await callback(flow, code)).searchParams;
     const first = await req('POST', '/api/connections', { service: 'browser-identity' });
     const id = (await complete(first, 'original')).get('connected');
     assert.ok(id);
@@ -484,6 +487,31 @@ test('browser reconnect rejects a different account and preserves the existing c
     assert.ok(upstream.data.diagnostic.frames.length);
     assert.doesNotMatch(JSON.stringify(upstream.data.diagnostic), /CANARY|timeout/i);
     assert.equal((await req('POST', '/api/call', failed, { authorization: `Bearer ${limited.data.secret}` })).data.diagnostic, undefined);
+    const saved = await req('POST', '/api/calls', { name: 'Failure', method: 'GET', connectionId: id, url: failed.url });
+    assert.equal(saved.status, 201);
+    const send = globalThis.fetch;
+    const browser = t.mock.method(globalThis, 'fetch', (path: string, init: RequestInit) =>
+      send(base + path, { ...init, headers: { ...init.headers, cookie, 'sec-fetch-site': 'same-origin' } }));
+    try {
+      const consoleResult = await api('/call', { body: failed });
+      assert.deepEqual(JSON.parse(consoleResult.body).diagnostic, fixtures.gateway);
+      const report = JSON.parse(reportFor('gateway', consoleResult).text);
+      assert.equal(report.context, 'correlated');
+      assert.equal(report.correlationId, consoleResult.diagnostic.correlationId);
+      assert.notEqual(report.correlationId, fixtures.gateway.correlationId);
+      await assert.rejects(api(`/calls/${saved.data.id}/run`, { body: {} }), error => {
+        assert.ok(error instanceof ApiError);
+        assert.equal(error.status, 502);
+        assert.equal(error.message, 'Legacy failure');
+        assert.equal(error.diagnostic, undefined);
+        const local = JSON.parse(reportFor('Console', error).text);
+        assert.equal(local.context, 'partial');
+        assert.equal(local.correlationId, undefined);
+        return true;
+      });
+    } finally {
+      browser.mock.restore();
+    }
     const results = await Promise.all([redeem(handle), redeem(handle)]);
     assert.equal(results.filter(r => r.data).length, 1);
     const result = results.find(r => r.data)!;
@@ -496,14 +524,16 @@ test('browser reconnect rejects a different account and preserves the existing c
     assert.doesNotMatch(JSON.stringify(declined), /CANARY/);
     assert.equal((await redeem(second)).data, null);
     const pending = await req('POST', `/api/connections/${id}/reconnect`, {});
-    const late = complete(pending, 'late');
+    const late = callback(pending, 'late');
     try {
       await waitFor(() => !!finishIdentity);
       assert.equal((await req('DELETE', `/api/connect/${pending.data.flowId}`)).status, 200);
     } finally {
       finishIdentity?.();
     }
-    assert.equal((await late).get('connected'), null);
+    const cancelled = await late;
+    assert.deepEqual([...cancelled.searchParams], [['error', 'Sign-in could not be completed.']]);
+    assert.equal(cancelled.hash, '');
 
     const existing = await req('GET', `/api/connections/${id}`);
     assert.equal(existing.data.account.id, 'original');

@@ -511,7 +511,7 @@ interface Toast {
   tone: 'success' | 'error' | 'info';
 }
 
-const ToastCtx = createContext<(message: ReactNode | Error, tone?: Toast['tone'], site?: Site, failure?: unknown) => void>(() => {});
+const ToastCtx = createContext<(message: ReactNode | Error, tone?: Toast['tone'], site?: Site, failure?: unknown, origin?: Element | null) => void>(() => {});
 const ConfirmCtx = createContext<(o: ConfirmOptions) => Promise<boolean>>(async () => false);
 
 interface ConfirmOptions {
@@ -526,10 +526,10 @@ export function Providers({ children }: { children: ReactNode }) {
   const [confirmState, setConfirm] = useState<(ConfirmOptions & { resolve: (v: boolean) => void }) | null>(null);
   const scope = useSyncExternalStore(subscribeScope, sessionScope);
   useLayoutEffect(() => subscribeScope(() => setToasts([])), []);
-  const toast = useCallback((message: ReactNode | Error, tone: Toast['tone'] = 'success', site?: Site, failure?: unknown) => {
+  const toast = useCallback((message: ReactNode | Error, tone: Toast['tone'] = 'success', site?: Site, failure?: unknown, origin = document.activeElement) => {
     if (scope !== sessionScope() || (message instanceof Error && message.name === 'AbortError')) return;
     const id = Math.random();
-    const item = { id, tone, origin: document.activeElement, message: message instanceof Error ? message.message : message,
+    const item = { id, tone, origin, message: message instanceof Error ? message.message : message,
       failure: failure ?? message, site };
     setToasts(t => [...t, item]);
     if (tone !== 'error') setTimeout(() => setToasts(t => t.filter(x => x.id !== id)), 3500);
@@ -540,7 +540,10 @@ export function Providers({ children }: { children: ReactNode }) {
     if (t.tone === 'error') requestAnimationFrame(() => {
       const next = document.querySelector<HTMLElement>('[data-error-toast] button');
       if (next) next.focus();
-      else if (t.origin instanceof HTMLElement && t.origin.isConnected) t.origin.focus();
+      else {
+        if (t.origin instanceof HTMLElement && t.origin.isConnected) t.origin.focus();
+        if (document.activeElement === document.body) focusPageHeading();
+      }
     });
   };
   const confirm = useCallback((o: ConfirmOptions) => new Promise<boolean>((resolve) => setConfirm({ ...o, resolve })), []);
@@ -602,11 +605,15 @@ export const useConfirm = () => useContext(ConfirmCtx);
 
 // --- page chrome ---
 
+export function focusPageHeading() {
+  document.querySelector<HTMLElement>('main h1[tabindex="-1"]')?.focus();
+}
+
 export function PageHeader({ title, description, actions }: { title: string; description?: ReactNode; actions?: ReactNode }) {
   return (
     <div className="mb-6 flex flex-wrap items-end justify-between gap-3">
       <div className="min-w-0">
-        <h1 className="text-xl font-semibold tracking-tight">{title}</h1>
+        <h1 tabIndex={-1} className="text-xl font-semibold tracking-tight">{title}</h1>
         {description && <p className="mt-1 text-[13px] text-zinc-500 dark:text-zinc-400">{description}</p>}
       </div>
       {actions && <div className="flex items-center gap-2">{actions}</div>}

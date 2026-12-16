@@ -49,6 +49,15 @@ export class ApiError extends Error {
 
 export const unauthorized = new EventTarget();
 
+// Only these routes return core error envelopes. Saved runs and plugin
+// facades can pass through an upstream JSON body even on non-2xx responses.
+function coreErrorPath(path: string) {
+  return /^\/(call|services|connections|tokens|credentials|peers|audit(\/histogram)?)$/.test(path)
+    || /^\/admin\/(plugins|users|peers|updates|certificates|activity-retention)(\/.*)?$/.test(path)
+    || /^\/connect\/[^/]+\/(complete|poll)$/.test(path)
+    || /^\/connections\/[^/]+\/(reconnect|(?:mcp|websocket)\/.+)$/.test(path);
+}
+
 export async function api<T = any>(path: string, opts: { method?: string; body?: unknown; signal?: AbortSignal; cache?: RequestCache } = {}): Promise<T> {
   const initial = scope, started = session;
   const res = await fetch(`/api${path}`, {
@@ -67,19 +76,21 @@ export async function api<T = any>(path: string, opts: { method?: string; body?:
     data = text;
   }
   if (session !== started) throw new DOMException('Session changed', 'AbortError');
+  const pathname = new URL('/api' + path, 'http://localhost').pathname;
+  const endpoint = !res.redirected && pathname.startsWith('/api/') ? pathname.slice(4) : '';
   if (!res.ok) {
     if ([401, 403, 410].includes(res.status) || (res.status === 404 && path.startsWith('/connections/'))) clearReports(false);
     if (res.status === 401 && !path.startsWith('/auth/')) unauthorized.dispatchEvent(new Event('401'));
     throw new ApiError(res.status, typeof data?.error === 'string' ? data.error : `Request failed (${res.status})`,
-      { code: data?.code, plan: data?.plan, diagnostic: initial !== scope || [401, 403, 404, 410].includes(res.status) ? undefined : data?.diagnostic });
+      { code: data?.code, plan: data?.plan, diagnostic: !coreErrorPath(endpoint) || initial !== scope || [401, 403, 404, 410].includes(res.status) ? undefined : data?.diagnostic });
   }
-  if (initial === scope && data && typeof data === 'object') {
-    if (path === '/admin/plugins/check-updates' && Array.isArray(data)) {
+  if (endpoint && initial === scope && data && typeof data === 'object') {
+    if (endpoint === '/admin/plugins/check-updates' && Array.isArray(data)) {
       for (const item of data) if (item?.error) remember(item, item.diagnostic);
     }
-    if (path === '/call' && data.status >= 400) remember(data, data.diagnostic, data.status);
-    if (path === '/connect/recovery' && project(data.diagnostic) && typeof data.independent === 'boolean' && (data.connection === undefined || typeof data.connection === 'string')) remember(data, data.diagnostic);
-    if (path.endsWith('/mcp/tools/call') && data.isError === true) {
+    if (endpoint === '/call' && data.status >= 400) remember(data, data.diagnostic, data.status);
+    if (endpoint === '/connect/recovery' && project(data.diagnostic) && typeof data.independent === 'boolean' && (data.connection === undefined || typeof data.connection === 'string')) remember(data, data.diagnostic);
+    if (/^\/connections\/[^/]+\/mcp\/tools\/call$/.test(endpoint) && data.isError === true) {
       try { remember(data, JSON.parse(res.headers.get('Switchboard-Diagnostic') ?? 'null')); } catch { /* optional */ }
     }
   }

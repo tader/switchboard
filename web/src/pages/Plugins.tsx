@@ -1,5 +1,5 @@
 import { ListToolbar, ListFeedback, SortHeader, useList, useViewState } from '../components/ListControls';
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router';
 import { ArrowUpCircle, Download, GitBranch, MoreHorizontal, Puzzle, RefreshCw, ScrollText, Settings2, Trash2 } from 'lucide-react';
 import { api, type Field, type PluginInfo } from '../api';
@@ -54,7 +54,8 @@ export function Plugins() {
     }
   };
 
-  const checkUpdates = async () => {
+  const checkUpdates = async (event: React.MouseEvent<HTMLButtonElement>) => {
+    const origin = event.currentTarget;
     setChecking(true);
     setUpdateErrors([]);
     try {
@@ -64,7 +65,7 @@ export function Plugins() {
       const n = list.filter(u => u.updateAvailable && plugins.data?.some(p => p.id === u.id && p.source?.commit === u.current && (p.source?.ref ?? null) === u.ref)).length;
       if (n || !list.some(u => u.error)) toast(list.length ? (n ? `${n} update${n > 1 ? 's' : ''} available` : 'Everything is up to date') : 'No plugins installed from GitHub', 'info');
     } catch (e: any) {
-      toast(e, 'error', 'Plugins');
+      toast(e, 'error', 'Plugins', e, origin);
     } finally {
       setChecking(false);
     }
@@ -152,13 +153,12 @@ export function Plugins() {
             const st = STATUS[p.status];
             const upd = updateFor(p);
             return (
-              <tr key={p.id} className={cx(!p.enabled && 'opacity-70')}>
+              <Fragment key={p.id}><tr className={cx(!p.enabled && 'opacity-70')}>
                 <td><div className="flex min-w-0 items-center gap-2"><ServiceIcon icon={p.icon} name={p.name} size="sm" /><div className="min-w-0 flex-1">
                   <button type="button" onClick={() => setDetails(p)} className="block max-w-full truncate font-semibold hover:text-indigo-600 dark:hover:text-indigo-400" title={p.name}>{p.name}</button>
                   {p.description && <div className="truncate text-xs text-zinc-500" title={p.description}>{p.description}</div>}
                   {p.error && p.status !== 'disabled' && <div className="truncate text-xs text-rose-600 dark:text-rose-400" title={p.error}>{p.error}</div>}
                 </div></div>
-                  {(p.status === 'error' || (!!p.error && p.status !== 'disabled')) && <ErrorReportAction site="plugin" label="Plugin failed to load" />}
                 </td>
                 <td className="hidden font-mono text-xs text-zinc-500 sm:table-cell">{p.version}</td>
                 <td><Badge tone={st.tone}>{st.label}</Badge>{upd?.updateAvailable && <div className="mt-1"><Badge tone="indigo">Update</Badge></div>}</td>
@@ -227,6 +227,8 @@ export function Plugins() {
                     />
                 </div></td>
               </tr>
+                {(p.status === 'error' || (!!p.error && p.status !== 'disabled')) && <tr><td colSpan={5}><ErrorReportAction site="plugin" label="Plugin failed to load" /></td></tr>}
+              </Fragment>
             );
           })}
           </tbody></Table>}

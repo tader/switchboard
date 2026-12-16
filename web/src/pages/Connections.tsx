@@ -3,7 +3,7 @@ import { PeerConnectionName } from '../components/PeerConnectionName';
 import QRCode from 'qrcode';
 import { ListToolbar, SortHeader, useList, useViewState } from '../components/ListControls';
 import { CredentialPicker, type CredentialCandidate } from '../components/CredentialPicker';
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router';
 import { BookOpen, Code2, ExternalLink, FileKey, History, KeyRound, Laptop, LayoutGrid, List, LockKeyhole, MoreHorizontal, Pencil, Plug, Plus, RefreshCw, Search, Server, ShieldCheck, SquareTerminal, Trash2, Unlock } from 'lucide-react';
 import { ConnectionSharing } from '../components/ConnectionSharing';
@@ -11,7 +11,7 @@ import { api, sessionScope, type BrowserProfile, type Connection, type FlowResul
 import { useSession } from '../auth';
 import { FieldsForm, initialValues } from '../components/forms';
 import {
-  ErrorReportAction, Alert, Avatar, Badge, Button, Card, CopyField, Dialog, Empty, FormField, IconButton, Input, Menu, PageHeader, Select, ServiceIcon, Spinner, Table, useConfirm, useToast,
+  focusPageHeading, ErrorReportAction, Alert, Avatar, Badge, Button, Card, CopyField, Dialog, Empty, FormField, IconButton, Input, Menu, PageHeader, Select, ServiceIcon, Spinner, Table, useConfirm, useToast,
 } from '../components/ui';
 import { ago, cx, useResource } from '../lib';
 
@@ -196,7 +196,7 @@ export function Connections() {
               const status = c.status === 'ok' ? 'Connected' : c.status === 'error' ? 'Error' : 'Unavailable';
               const location = c.peer?.name ?? 'Local';
               const LocationIcon = c.peer ? Laptop : Server;
-              return <tr key={c.id} className={cx(highlight === c.id && 'bg-indigo-50/70 dark:bg-indigo-500/10')}>
+              return <Fragment key={c.id}><tr className={cx(highlight === c.id && 'bg-indigo-50/70 dark:bg-indigo-500/10')}>
                 <td><div className="flex min-w-0 items-center gap-2.5" title={c.serviceName}>
                   <ServiceIcon icon={c.icon ?? service?.icon} name={c.serviceName} size="sm" />
                   <span className="hidden truncate text-zinc-600 sm:block dark:text-zinc-300">{c.serviceName}</span>
@@ -213,7 +213,6 @@ export function Connections() {
                   {c.peer && <div className="mt-1 flex min-w-0 items-center gap-1.5 text-xs text-zinc-500 lg:hidden" title={`Peer: ${location}`}><Laptop className="size-3 shrink-0" aria-hidden="true" /><span className="truncate">{location}</span></div>}
                   {c.status !== 'ok' && c.statusMessage && <div className="mt-0.5 truncate text-xs text-rose-600 dark:text-rose-400" title={c.statusMessage}>{c.statusMessage}</div>}
                   {reconnectButton(c, service, 'mt-1')}
-                  {c.status !== 'ok' && <ErrorReportAction site="row" label="Connection error" />}
                 </td>
                 {hasPeers && <td className="hidden lg:table-cell"><div className="flex min-w-0 items-center gap-2 text-xs text-zinc-500" title={c.peer ? `Peer: ${location}${c.peer.online ? '' : ' (offline)'}` : location}><LocationIcon className="size-3.5 shrink-0" aria-hidden="true" /><span className="truncate">{location}</span></div></td>}
                 <td><span className="inline-flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-400" title={[status, c.statusMessage].filter(Boolean).join(' · ')}>
@@ -222,7 +221,9 @@ export function Connections() {
                 </span></td>
                 <td className="hidden whitespace-nowrap text-xs tabular-nums text-zinc-500 md:table-cell" title={c.lastUsedAt ? new Date(c.lastUsedAt).toLocaleString() : undefined}>{c.lastUsedAt ? ago(c.lastUsedAt) : 'Never'}</td>
                 <td>{connectionMenu(c, service)}</td>
-              </tr>;
+              </tr>
+                {c.status !== 'ok' && <tr><td colSpan={hasPeers ? 6 : 5}><ErrorReportAction site="row" label="Connection error" /></td></tr>}
+              </Fragment>;
             })}</tbody>
           </Table> : <div className="space-y-5">{byService.map(([serviceId, list]) => {
             const service = serviceById(serviceId);
@@ -265,7 +266,11 @@ export function Connections() {
         open={!!connect}
         services={services.data ?? []}
         initial={connect ?? {}}
-        onClose={() => setConnect(null)}
+        onClose={() => {
+          setConnect(null);
+          // A redirect has no invoking control to restore after the dialog unmounts.
+          if (connect?.retryError) requestAnimationFrame(focusPageHeading);
+        }}
         onConnected={(c) => {
           announced.current = null;
           setWasReconnect(!!connect?.connection);
