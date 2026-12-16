@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.23.0](https://github.com/tader/switchboard/compare/v0.22.1...v0.23.0) (2026-12-16)
+
+
+### Features
+
+* add copyable error reports and safe sign-in recovery ([#117](https://github.com/tader/switchboard/issues/117)) ([aac095f](https://github.com/tader/switchboard/commit/aac095f2debe16ec3800908fc1edc21a9efb2995))
+* manage outbound HTTPS certificate authorities in Admin ([#116](https://github.com/tader/switchboard/issues/116)) ([50e31a0](https://github.com/tader/switchboard/commit/50e31a03ca5cc5026a88f1a5b14bba21d4c452a8))
+
 ## [0.22.1](https://github.com/tader/switchboard/compare/v0.22.0...v0.22.1) (2026-12-11)
 
 
