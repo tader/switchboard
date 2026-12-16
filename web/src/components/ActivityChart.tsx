@@ -1,3 +1,4 @@
+import { Alert } from './ui';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ZoomOut } from 'lucide-react';
 import { api } from '../api';
@@ -111,7 +112,7 @@ export function ActivityChart({
 }) {
   const [data, setData] = useState<Histogram | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<string | Error>('');
   const box = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(800);
   const [hover, setHover] = useState<{ i: number; key?: string } | null>(null);
@@ -122,7 +123,7 @@ export function ActivityChart({
     setLoading(true);
     api<Histogram>(`/audit/histogram?${query}&by=${by}&tz=${new Date().getTimezoneOffset()}`)
       .then((d) => !stale && (setData(d), setError('')))
-      .catch((e) => !stale && setError(e.message))
+      .catch((e) => !stale && setError(e))
       .finally(() => !stale && setLoading(false));
     return () => {
       stale = true;
@@ -234,9 +235,10 @@ export function ActivityChart({
         </div>
       </div>
 
+      {error && <Alert site="chart" failure={error} />}
       <div ref={box} className={cx('relative select-none px-0 pt-2 transition-opacity', loading && data && 'opacity-60')} style={{ height: H + 8 }}>
         {!data || !g ? (
-          <div className="flex h-full items-center justify-center">{error ? <span className="text-xs text-rose-600">{error}</span> : <Spinner />}</div>
+          <div className="flex h-full items-center justify-center">{!error && <Spinner />}</div>
         ) : (
           <>
             <svg

@@ -1,3 +1,4 @@
+import { ErrorReportAction } from './ui';
 import { acceptDisplayGrant, displayGrantActive, type DisplayClock } from './output-display-grant';
 import { useEffect, useId, useRef, useState } from 'react';
 import { ApiError, api } from '../api';
@@ -97,10 +98,11 @@ export function OutputPreview({ id, metadata }: { id: number; metadata: OutputMe
         <h3 ref={heading} id={panel + '-heading'} tabIndex={-1} className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">Output preview</h3>
         {(eligible || expanded) && <Button ref={button} size="sm" className="focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 dark:focus-visible:outline-indigo-400" aria-expanded={expanded} aria-controls={panel} onClick={expanded ? hide : reveal}>{expanded ? 'Hide output' : 'View output'}</Button>}
       </div>
-      <div role="status" aria-live="polite" className={data ? 'sr-only' : 'text-xs text-zinc-500 dark:text-zinc-400'}>
+      <div id={panel + "-status"} role="status" aria-live="polite" className={data ? 'sr-only' : 'text-xs text-zinc-500 dark:text-zinc-400'}>
         {loading ? <span className="inline-flex items-center gap-2"><Spinner className="size-3" />Loading output preview…</span> : data ? 'Output preview loaded.' : explanations[state] ?? 'Previews are available for selected operations.'}
       </div>
       {state === 'failed' && <Button ref={retry} size="sm" onClick={reveal}>Retry</Button>}
+      {state === 'failed' && <ErrorReportAction site="preview" description={panel + "-status"} />}
       <div id={panel} hidden={!expanded}>
         {data && <div className="space-y-2">
           <p className="text-xs text-zinc-500 dark:text-zinc-400">Redacted JSON · Only selected fields are shown.</p>

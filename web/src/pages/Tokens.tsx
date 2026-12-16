@@ -26,7 +26,7 @@ export function Tokens() {
   });
   const revoke = async (t: ApiToken) => {
     if (!(await confirm({ title: `Revoke “${t.name}”?`, message: 'Scripts using this token will stop working immediately.', confirm: 'Revoke', danger: true }))) return;
-    try { await api(`/tokens/${t.id}`, { method: 'DELETE' }); } catch (e: any) { toast(e.message, 'error'); return; }
+    try { await api(`/tokens/${t.id}`, { method: 'DELETE' }); } catch (e: any) { toast(e, 'error', 'Tokens'); return; }
     tokens.setData((d) => d?.filter((x) => x.id !== t.id));
     toast('Token revoked');
   };
@@ -91,7 +91,7 @@ function TokenDialog({
   const [limited, setLimited] = useState(false);
   const [selected, setSelected] = useState<string[]>([]);
   const [expires, setExpires] = useState('');
-  const [error, setError] = useState('');
+  const [error, setError] = useState<string | Error>('');
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -120,7 +120,7 @@ function TokenDialog({
         : await api(`/tokens/${(token as ApiToken).id}`, { method: 'PATCH', body: { name, connectionIds } });
       onSaved(r);
     } catch (err: any) {
-      setError(err.message);
+      setError(err);
     } finally {
       setBusy(false);
     }
@@ -144,7 +144,7 @@ function TokenDialog({
             </Select>
           </FormField>
         )}
-        {error && <Alert>{error}</Alert>}
+        {error && <Alert site="Tokens" failure={error} />}
         <div className="flex justify-end gap-2">
           <Button onClick={onClose}>Cancel</Button>
           <Button type="submit" variant="primary" loading={busy} disabled={limited && !selected.length}>

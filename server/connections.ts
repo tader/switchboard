@@ -5,6 +5,7 @@ import { browserProfileView, browserFlowDeadline, registerBrowserProfile, reserv
 import { isDeepStrictEqual } from 'node:util';
 import { credentialCall, credentialMethod } from './credential-providers.ts';
 import { assertBinding, assertCompatible, binding, covers, exportCredential, importCredential, getCredential, notifyCredential, privateConfig, replaceCredential, sourceConnection } from './credentials.ts';
+import { invalidateAttempt, pluginFailure } from './diagnostics.ts';
 import { callbackUrl } from './config.ts';
 import { connectionChanged, credentialsChanged } from './connection-events.ts';
 import { decrypt, encrypt, randomId, randomToken } from './crypto.ts';
@@ -558,7 +559,9 @@ function existingConn(userId: string, connectionId: string | null) {
 const completingRedirects = new Set<string>();
 
 /** Completes a redirect flow after verifying its initiating user. */
-export async function completeRedirect(flowId: string, params: Record<string, string>, user: User): Promise<ConnectionView> {
+export async function completeRedirect(
+  flowId: string, params: Record<string, string>, user: User, onFailure?: (error: unknown) => void,
+): Promise<ConnectionView> {
   if (one('SELECT 1 FROM connect_flows WHERE id = ? AND peer_id IS NOT NULL', flowId)) throw badRequest('Legacy peer sign-in is no longer supported; sign in on the peer');
   const { r, service, method, cfg, pending } = loadFlow(flowId, 'redirect');
   if (r.user_id !== user.id) throw badRequest('This sign-in was started by another user');
@@ -566,7 +569,7 @@ export async function completeRedirect(flowId: string, params: Record<string, st
   completingRedirects.add(flowId);
   try {
     // MCP validates the issuer even on denied-consent callbacks.
-    if (params.error && service.kind !== 'mcp') throw badRequest(params.error_description || params.error);
+    if (params.error && service.kind !== 'mcp') throw pluginFailure(badRequest('Sign-in could not be completed.'), params.error);
     if (!method.callback) throw badRequest('This method does not support redirects');
     const connection = existingConn(user.id, r.connection_id);
     // The token request must name the same redirect URI as the authorization request.
@@ -576,12 +579,15 @@ export async function completeRedirect(flowId: string, params: Record<string, st
     return storeConnection(user, { flowId, service, method, cfg, name: r.name ?? undefined, connectionId: r.connection_id ?? undefined, redirectUri: r.redirect_override ?? undefined }, result);
   } catch (error) {
     if (one('SELECT 1 FROM connect_flows WHERE id = ?', flowId)) {
+      // Revalidate diagnostic ownership while the flow is still active, before cleanup.
+      onFailure?.(error);
       run('DELETE FROM connect_flows WHERE id = ?', flowId);
       await method.cancel?.(pending);
     }
     throw error;
   } finally {
     run('DELETE FROM connect_flows WHERE id = ?', flowId);
+    invalidateAttempt(flowId);
     completingRedirects.delete(flowId);
     await releaseBrowserFlow(flowId);
   }
@@ -652,6 +658,7 @@ export async function cancelFlow(flowId: string, user: User, internalCleanup = f
   if (!internalCleanup && (row.origin_key ?? 'local') !== originKey()) throw notFound();
   const method = plugins.service(row.service_id)?.authMethods.find(m => m.id === row.method_id);
   run('DELETE FROM connect_flows WHERE id = ? AND user_id = ?', flowId, user.id);
+  invalidateAttempt(flowId);
   const releasing = releaseBrowserFlow(flowId);
   try { await method?.cancel?.(decrypt(row.pending_enc)); } finally { await releasing; }
 }
@@ -787,6 +794,6 @@ async function callPlugin<T>(fn: () => Promise<T> | T): Promise<T> {
     return await fn();
   } catch (e: any) {
     if (e instanceof HttpError) throw e;
-    throw new HttpError(e?.status && e.status >= 400 && e.status < 600 ? e.status : 400, e?.message ?? String(e));
+    throw pluginFailure(new HttpError(e?.status && e.status >= 400 && e.status < 600 ? e.status : 400, e?.message ?? String(e)), e?.code);
   }
 }

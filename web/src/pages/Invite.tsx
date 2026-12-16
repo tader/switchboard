@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { api, type User } from '../api';
-import { Alert, Button, FormField, Input, SecretInput, Spinner } from '../components/ui';
+import { ErrorReportAction, Alert, Button, FormField, Input, SecretInput, Spinner } from '../components/ui';
 import { AuthCard } from './Login';
 
 export function Invite({ onDone }: { onDone: (u: User) => void }) {
@@ -11,7 +11,7 @@ export function Invite({ onDone }: { onDone: (u: User) => void }) {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
-  const [error, setError] = useState('');
+  const [error, setError] = useState<string | Error>('');
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -29,7 +29,7 @@ export function Invite({ onDone }: { onDone: (u: User) => void }) {
       onDone(user);
       navigate('/connections', { replace: true });
     } catch (err: any) {
-      setError(err.message);
+      setError(err);
     } finally {
       setBusy(false);
     }
@@ -48,6 +48,7 @@ export function Invite({ onDone }: { onDone: (u: User) => void }) {
         <Button className="w-full" onClick={() => (location.href = '/')}>
           Go to sign in
         </Button>
+        <ErrorReportAction site="Invite" label="Invite link expired" />
       </AuthCard>
     );
   }
@@ -63,7 +64,7 @@ export function Invite({ onDone }: { onDone: (u: User) => void }) {
         <FormField label="Confirm password" htmlFor="confirm">
           <SecretInput id="confirm" value={confirm} onChange={(e) => setConfirm(e.target.value)} autoComplete="new-password" required />
         </FormField>
-        {error && <Alert>{error}</Alert>}
+        {error && <Alert site="Invite" failure={error} />}
         <Button type="submit" variant="primary" className="w-full" loading={busy}>
           Continue
         </Button>

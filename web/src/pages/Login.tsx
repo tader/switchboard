@@ -18,10 +18,10 @@ export function AuthCard({ title, subtitle, children }: { title: string; subtitl
   );
 }
 
-export function Login({ onDone }: { onDone: (u: User) => void }) {
+export function Login({ onDone, recovery }: { onDone: (u: User) => void; recovery: boolean }) {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
-  const [error, setError] = useState('');
+  const [error, setError] = useState<string | Error>('');
   const [busy, setBusy] = useState(false);
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -30,7 +30,7 @@ export function Login({ onDone }: { onDone: (u: User) => void }) {
     try {
       onDone(await api<User>('/auth/login', { body: { username, password } }));
     } catch (err: any) {
-      setError(err.message);
+      setError(err);
     } finally {
       setBusy(false);
     }
@@ -38,13 +38,14 @@ export function Login({ onDone }: { onDone: (u: User) => void }) {
   return (
     <AuthCard title="Sign in to Switchboard">
       <form onSubmit={submit} className="space-y-4">
+        {recovery && <Alert site="unmatched">Sign-in could not be completed. Sign in and start again.</Alert>}
         <FormField label="Username" htmlFor="username">
           <Input id="username" value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username" autoFocus required />
         </FormField>
         <FormField label="Password" htmlFor="password">
           <SecretInput id="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" required />
         </FormField>
-        {error && <Alert>{error}</Alert>}
+        {error && <Alert site="Login" failure={error} />}
         <Button type="submit" variant="primary" className="w-full" loading={busy}>
           Sign in
         </Button>

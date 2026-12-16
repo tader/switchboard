@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, type Connection, type PeerSummary, type Service } from '../api';
 import { ago, useResource } from '../lib';
-import { Alert, Badge, Checkbox, Select, ServiceIcon, Spinner, Table, useToast } from './ui';
+import { Alert, Badge, Checkbox, Select, ServiceIcon, Spinner, Table } from './ui';
 import { ListFeedback, ListToolbar, SortHeader, useList } from './ListControls';
 
 type Grant = { connection_id: string; peer_id: string };
@@ -14,7 +14,7 @@ export function onSharingChanged(reload: () => void) {
 
 /** The same per-cell mutation and eligibility rules drive the matrix and both scoped editors. */
 export function SharingMatrix({ connections, services = [], peerId, connectionId }: { connections: Connection[]; services?: Service[]; peerId?: string; connectionId?: string }) {
-  const toast = useToast();
+  const [failure, setFailure] = useState<Error>();
   const data = useResource(async () => {
     const [peers, matrix] = await Promise.all([api<PeerSummary[]>('/peers'), api<Matrix>('/connection-shares')]);
     return { peers, matrix };
@@ -41,11 +41,12 @@ export function SharingMatrix({ connections, services = [], peerId, connectionId
     const key = `${connection.id}:${peer.id}`;
     if (pendingRef.current.has(key)) return;
     pendingRef.current.add(key); setPending(new Set(pendingRef.current));
+    setFailure(undefined);
     try {
       const result = await api<{ peerIds: string[] }>(`/connections/${connection.id}/shares/${peer.id}`, { method: 'PUT', body: { shared } });
       data.setData(d => d && ({ ...d, matrix: { ...d.matrix, shares: [...d.matrix.shares.filter(g => g.connection_id !== connection.id), ...result.peerIds.map(peer_id => ({ connection_id: connection.id, peer_id }))] } }));
       window.dispatchEvent(new Event(changedEvent));
-    } catch (e: any) { toast(e.message, 'error'); }
+    } catch (e: any) { setFailure(e); }
     finally { pendingRef.current.delete(key); setPending(new Set(pendingRef.current)); }
   };
   const cell = (connection: Connection, peer: PeerSummary) => {
@@ -60,7 +61,8 @@ export function SharingMatrix({ connections, services = [], peerId, connectionId
   };
   if (!data.data) return <ListFeedback loading={data.loading} error={data.error} empty={false} label="shares" retry={data.reload} reset={() => {}} />;
   return <div className="space-y-3">
-    {data.error && <Alert>{data.error.message}</Alert>}
+    {failure && <Alert site="SharingMatrix" failure={failure} />}
+    {data.error && <Alert site="SharingMatrix" failure={data.error} />}
     {!connectionId && <ListToolbar list={connectionList} label="connections" sorts={[{ value: 'name', label: 'Name' }, { value: 'service', label: 'Service' }, { value: 'status', label: 'Status' }]}>
       <Select aria-label="Sharing connection status" value={connectionList.state.status} onChange={e => connectionList.set({ status: e.target.value })} className="w-36"><option value="">Any status</option><option value="ok">Connected</option><option value="error">Error</option><option value="unavailable">Unavailable</option></Select>
       <Select aria-label="Connection sharing" value={connectionList.state.sharing} onChange={e => connectionList.set({ sharing: e.target.value })} className="w-36"><option value="">Any sharing</option><option value="shared">Shared</option><option value="unshared">Not shared</option></Select>

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useSearchParams } from 'react-router';
 import { ArrowDown, ArrowUp, ArrowUpDown, Search, X } from 'lucide-react';
 import { useSession } from '../auth';
@@ -79,6 +79,20 @@ export function ListToolbar({ list, label, sorts, children, placeholder }: { lis
   </div>;
 }
 
+// A spanning row in a fixed table must not create columns for hidden headers.
+export function useVisibleColumns() {
+  const [columns, setColumns] = useState(1);
+  const headerRef = useCallback((row: HTMLTableRowElement | null) => {
+    if (!row) return;
+    const measure = () => setColumns(Array.from(row.cells).filter(cell => cell.offsetWidth > 0).length);
+    const observer = new ResizeObserver(measure);
+    for (const cell of row.cells) observer.observe(cell);
+    measure();
+    return () => observer.disconnect();
+  }, []);
+  return { headerRef, columns };
+}
+
 export function SortHeader({ list, field, children, className }: { list: ListController; field: string; children: ReactNode; className?: string }) {
   const active = list.state.sort === field;
   const Icon = active ? list.state.order === 'desc' ? ArrowDown : ArrowUp : ArrowUpDown;
@@ -86,7 +100,7 @@ export function SortHeader({ list, field, children, className }: { list: ListCon
 }
 
 export function ListFeedback({ loading, error, empty, filtered, label, retry, reset }: { loading?: boolean; error?: Error; empty: boolean; filtered?: boolean; label: string; retry(): void; reset(): void }) {
-  if (error) return <Alert>{error.message}<Button size="sm" variant="ghost" className="ml-2" onClick={retry}>Try again</Button></Alert>;
+  if (error) return <Alert site="list" failure={error} recovery={<Button size="sm" variant="ghost" className="ml-2" onClick={retry}>Try again</Button>} />;
   if (loading) return <div className="flex justify-center py-16"><Spinner /></div>;
   if (empty) return <Empty title={filtered ? 'No matches' : `No ${label} yet`} action={filtered ? <Button onClick={reset}>Clear filters</Button> : undefined}>{filtered ? 'Try another search or clear the filters.' : undefined}</Empty>;
   return null;

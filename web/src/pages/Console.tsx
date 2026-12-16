@@ -4,10 +4,10 @@ import { Link, useSearchParams } from 'react-router';
 import {
   BookOpen, ChevronDown, ChevronRight, Download, FileCode2, MoreHorizontal, PanelLeft, Plug, RefreshCw, Save, Search, Send, Star, Trash2, X,
 } from 'lucide-react';
-import { api, type ApiDescription, type CallResult, type Connection, type Operation, type Pair, type SavedCall, type Service } from '../api';
+import { ApiError, api, type ApiDescription, type CallResult, type Connection, type Operation, type Pair, type SavedCall, type Service } from '../api';
 import { useSession } from '../auth';
 import { KeyValueEditor } from '../components/forms';
-import { Alert, Badge, Button, CopyButton, Dialog, FormField, IconButton, Input, Menu, ServiceIcon, Spinner, Tabs, Textarea, useConfirm, useToast } from '../components/ui';
+import { ErrorReportAction, Alert, Badge, Button, CopyButton, Dialog, FormField, IconButton, Input, Menu, ServiceIcon, Spinner, Tabs, Textarea, useConfirm, useToast } from '../components/ui';
 import { METHOD_COLORS, bytes, copy, cx, shellQuote, useResource } from '../lib';
 import { JsonView } from '../components/JsonView';
 import { McpConsole } from './McpConsole';
@@ -69,7 +69,7 @@ export function Console() {
     return () => window.removeEventListener('keydown', close);
   }, [sideOpen]);
   const [response, setResponse] = useState<CallResult | null>(null);
-  const [callError, setCallError] = useState('');
+  const [callError, setCallError] = useState<string | Error>('');
   const [sending, setSending] = useState(false);
   const [saveOpen, setSaveOpen] = useState(false);
   const abort = useRef<AbortController | null>(null);
@@ -160,7 +160,7 @@ export function Console() {
       if (!ctrl.signal.aborted) setResponse(r);
     } catch (e: any) {
       if (e.name !== 'AbortError') {
-        setCallError(e.code === 'WRITES_DISABLED' ? `${e.message} Contact your Switchboard administrator to enable writes for this connection.` : e.message);
+        setCallError(e);
         setResponse(null);
       }
     } finally {
@@ -217,6 +217,8 @@ export function Console() {
       </div>
     );
   }
+
+  if (connections.error && !connections.data) return <Alert site="Console" failure={connections.error} recovery={<Button onClick={connections.reload}>Retry</Button>} />;
 
   if (!usable.length) {
     return (
@@ -304,7 +306,7 @@ export function Console() {
               </div>
             ) : description instanceof Error ? (
               <div className="space-y-2 p-3">
-                <Alert>{description.message}</Alert>
+                <Alert site="Console" failure={description} />
                 <Button size="sm" onClick={() => loadDescription(connection, true)}>
                   Try again
                 </Button>
@@ -323,6 +325,8 @@ export function Console() {
       {sideOpen && <div className="fixed inset-0 z-40 bg-zinc-950/40 lg:hidden" onClick={() => setSideOpen(false)} />}
       <aside aria-label="Console browser" className={cx('w-80 shrink-0 border-r border-zinc-200 bg-zinc-50 lg:static lg:block dark:border-zinc-800 dark:bg-zinc-900', sideOpen ? 'fixed inset-y-0 left-0 z-50 block max-w-[90vw]' : 'hidden')}>{sidebar}</aside>
       <section className="flex min-w-0 flex-1 flex-col">
+        {saved.error && <Alert site="Console" failure={saved.error} recovery={<Button onClick={saved.reload}>Retry</Button>} />}
+        {services.error && <Alert site="Console" failure={services.error} recovery={<Button onClick={services.reload}>Retry</Button>} />}
         <div className="flex min-h-12 shrink-0 items-center gap-3 border-b border-zinc-200 px-3 py-2 sm:px-4 dark:border-zinc-800">
           <IconButton label="Browse" className="lg:hidden" onClick={() => setSideOpen(true)}><PanelLeft className="size-4" /></IconButton>
           <h1 className="text-[13px] font-semibold">Console</h1>
@@ -350,7 +354,7 @@ export function Console() {
             <Button size="sm" variant="ghost" icon={<FileCode2 className="size-3.5" />} onClick={() => copy(curl()).then(() => toast('Copied as curl'))}>
               Copy as curl
             </Button>
-            <Button size="sm" icon={<Save className="size-3.5" />} onClick={() => (current ? saveCall(current.name, false).catch((e) => toast(e.message, 'error')) : setSaveOpen(true))}>
+            <Button size="sm" icon={<Save className="size-3.5" />} onClick={() => (current ? saveCall(current.name, false).catch((e) => toast(e, 'error', 'Console')) : setSaveOpen(true))}>
               Save
             </Button>
             <Menu
@@ -758,7 +762,7 @@ function BodyEditor({ draft, setDraft }: { draft: Draft; setDraft: (d: Draft) =>
           }
         }}
       />
-      {jsonError && <p className="text-xs text-amber-600 dark:text-amber-400">Not valid JSON: {jsonError}</p>}
+      {jsonError && <Alert tone="amber" site="json">Not valid JSON: {jsonError}</Alert>}
     </div>
   );
 }
@@ -770,7 +774,7 @@ function statusTone(s: number) {
   return 'text-rose-700 bg-rose-50 ring-rose-200 dark:text-rose-300 dark:bg-rose-500/10 dark:ring-rose-500/20';
 }
 
-function ResponseView({ response: r, error, sending }: { response: CallResult | null; error: string; sending: boolean }) {
+function ResponseView({ response: r, error, sending }: { response: CallResult | null; error: string | Error; sending: boolean }) {
   const [tab, setTab] = useState<'body' | 'headers' | 'request'>('body');
   const [raw, setRaw] = useState(false);
   const type = r?.headers.find(([k]) => k === 'content-type')?.[1] ?? '';
@@ -794,7 +798,9 @@ function ResponseView({ response: r, error, sending }: { response: CallResult | 
   if (error) {
     return (
       <div className="p-4">
-        <Alert>{error}</Alert>
+        <Alert site="Console" failure={error}>
+          {error instanceof ApiError && error.code === 'WRITES_DISABLED' ? `${error.message} Contact your Switchboard administrator to enable writes for this connection.` : undefined}
+        </Alert>
       </div>
     );
   }
@@ -845,6 +851,7 @@ function ResponseView({ response: r, error, sending }: { response: CallResult | 
           { value: 'request', label: 'Request' },
         ]}
       />
+      {r.status >= 400 && <div className="px-3"><ErrorReportAction site="gateway" failure={r} label={`HTTP ${r.status}`} /></div>}
       {r.status === 403 && (parsed?.value?.code === 'WRITES_DISABLED' || parsed?.value?.error?.code === 'WRITES_DISABLED') && <div className="px-3 pt-3 sm:px-4"><Alert tone="amber">Contact your Switchboard administrator to enable writes for this connection.</Alert></div>}
       <div className="scrollbar-thin min-h-0 flex-1 overflow-auto p-3 sm:p-4">
         {tab === 'request' ? (
@@ -965,7 +972,7 @@ function SentRequest({ request: q }: { request: CallResult['request'] }) {
 
 function SaveDialog({ open, initialName, onClose, onSave }: { open: boolean; initialName: string; onClose: () => void; onSave: (name: string) => Promise<void> }) {
   const [name, setName] = useState('');
-  const [error, setError] = useState('');
+  const [error, setError] = useState<string | Error>('');
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     if (open) {
@@ -983,7 +990,7 @@ function SaveDialog({ open, initialName, onClose, onSave }: { open: boolean; ini
           try {
             await onSave(name);
           } catch (err: any) {
-            setError(err.message);
+            setError(err);
           } finally {
             setBusy(false);
           }
@@ -992,7 +999,7 @@ function SaveDialog({ open, initialName, onClose, onSave }: { open: boolean; ini
         <FormField label="Name" htmlFor="save-name" description="Scripts can run it by name or id.">
           <Input id="save-name" value={name} onChange={(e) => setName(e.target.value)} autoFocus required />
         </FormField>
-        {error && <Alert>{error}</Alert>}
+        {error && <Alert site="Console" failure={error} />}
         <div className="flex justify-end gap-2">
           <Button onClick={onClose}>Cancel</Button>
           <Button type="submit" variant="primary" loading={busy}>

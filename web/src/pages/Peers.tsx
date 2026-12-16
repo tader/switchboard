@@ -1,12 +1,12 @@
 import { PeerConnectionName } from '../components/PeerConnectionName';
 import { ListToolbar, ListFeedback, SortHeader, useList, useViewState } from '../components/ListControls';
 import { SharingMatrix, onSharingChanged } from '../components/SharingMatrix';
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useState } from 'react';
 import { KeyRound, MoreHorizontal, Pencil, Plus, Trash2 } from 'lucide-react';
 import { api, type AdminUser, type Connection, type Peer, type PeerSummary } from '../api';
 import { useSession } from '../auth';
 import { ago, useResource } from '../lib';
-import { Alert, Badge, Button, CopyField, Dialog, FormField, IconButton, Input, Menu, PageHeader, Select, Switch, Table, Tabs, Checkbox, useConfirm, useToast } from '../components/ui';
+import { ErrorReportAction, Alert, Badge, Button, CopyField, Dialog, FormField, IconButton, Input, Menu, PageHeader, Select, Switch, Table, Tabs, Checkbox, useConfirm, useToast } from '../components/ui';
 
 export function Peers() {
   const { info, user } = useSession();
@@ -27,25 +27,34 @@ export function Peers() {
   const [token, setToken] = useState<{ peer: Peer; token: string } | null>(null);
   useEffect(() => { const timer = setInterval(reload, 10_000); const off = onSharingChanged(reload); return () => { clearInterval(timer); off(); }; }, []);
   const open = (peer: Peer | 'new') => { setEditing(peer); setName(peer === 'new' ? '' : peer.name); setDirection(peer === 'new' ? 'incoming' : peer.direction); setUrl(peer === 'new' ? '' : peer.url ?? ''); setCredential(''); };
-  const close = () => { setEditing(null); setCredential(''); };
+  const [saveError, setSaveError] = useState<Error>();
+  const close = () => { setSaveError(undefined); setEditing(null); setCredential(''); };
   const save = async () => {
     if (!editing) return; setSaving(true);
     try {
       const body = { name, ...(editing === 'new' ? { direction } : {}), ...(direction === 'outgoing' ? { url, ...(credential ? { token: credential } : {}) } : {}) };
       const result = await api<any>(editing === 'new' ? '/admin/peers' : `/admin/peers/${editing.id}`, { method: editing === 'new' ? 'POST' : 'PATCH', body });
       if (result.token) setToken(result); close(); reload();
-    } catch (e: any) { toast(e.message, 'error'); } finally { setSaving(false); }
+    } catch (e: any) { setSaveError(e); } finally { setSaving(false); }
   };
+  const [accessError, setAccessError] = useState<Error>();
   const patch = async (peer: Peer, body: Partial<Peer>) => {
-    try { await api(`/admin/peers/${peer.id}`, { method: 'PATCH', body }); await Promise.all([peers.reload(), adminPeers.reload()]); } catch (e: any) { toast(e.message, 'error'); }
+    setAccessError(undefined);
+    try {
+      await api(`/admin/peers/${peer.id}`, { method: 'PATCH', body });
+      await Promise.all([peers.reload(), adminPeers.reload()]);
+    } catch (e: any) {
+      if (selected) setAccessError(e);
+      else toast(e, 'error', 'Peers');
+    }
   };
   const rotate = async (peer: Peer) => {
     if (!await confirm({ title: `Rotate credentials for ${peer.name}?`, message: 'The current session closes. Update the saved token on the other machine.', confirm: 'Rotate' })) return;
-    try { const result = await api<{ token: string }>(`/admin/peers/${peer.id}/rotate-token`, { method: 'POST' }); setToken({ peer, token: result.token }); reload(); } catch (e: any) { toast(e.message, 'error'); }
+    try { const result = await api<{ token: string }>(`/admin/peers/${peer.id}/rotate-token`, { method: 'POST' }); setToken({ peer, token: result.token }); reload(); } catch (e: any) { toast(e, 'error', 'Peers'); }
   };
   const remove = async (peer: Peer) => {
     if (!await confirm({ title: `Remove ${peer.name}?`, message: 'Stops sharing in both directions. Received connections become unavailable; saved calls and local connections remain.', confirm: 'Remove', danger: true })) return;
-    try { await api(`/admin/peers/${peer.id}`, { method: 'DELETE' }); reload(); } catch (e: any) { toast(e.message, 'error'); }
+    try { await api(`/admin/peers/${peer.id}`, { method: 'DELETE' }); reload(); } catch (e: any) { toast(e, 'error', 'Peers'); }
   };
   return <>
     <PageHeader title="Peers" actions={admin && <Button variant="primary" icon={<Plus className="size-4" />} onClick={() => open('new')}>Add peer</Button>} />
@@ -73,12 +82,13 @@ export function Peers() {
           </tr>;
         })}</tbody>
       </Table>}
-      {adminPeers.error && <Alert>{adminPeers.error.message}<Button variant="ghost" size="sm" onClick={adminPeers.reload}>Try again</Button></Alert>}
+      {adminPeers.error && <Alert site="Peers" failure={adminPeers.error} recovery={<Button variant="ghost" size="sm" onClick={adminPeers.reload}>Try again</Button>} />}
     </div>}
-    <Dialog open={!!selected} onClose={() => setView({ peer: '' })} title={selected?.name ?? 'Peer'} size="xl" footer={<Button onClick={() => setView({ peer: '' })}>Done</Button>}>
+    <Dialog open={!!selected} onClose={() => { setAccessError(undefined); setView({ peer: '' }); }} title={selected?.name ?? 'Peer'} size="xl" footer={<Button onClick={() => { setAccessError(undefined); setView({ peer: '' }); }}>Done</Button>}>
       {selected && <div className="space-y-4">
         <div className="flex flex-wrap gap-2"><Badge tone={selected.state === 'online' ? 'green' : 'neutral'}>{selected.state}</Badge><span className="text-xs text-zinc-500">{selected.direction} · Last seen {ago(selected.lastSeenAt).toLowerCase()}</span></div>
-        {selectedAdmin?.lastError && <Alert tone="amber">{selectedAdmin.lastError}</Alert>}
+        {accessError && <Alert site="Peers" failure={accessError} />}
+        {selectedAdmin?.lastError && <Alert site="Peers" tone="amber">{selectedAdmin.lastError}</Alert>}
         <Tabs value={view.detail === 'received' || (admin && view.detail === 'access') ? view.detail : 'shared'} onChange={detail => setView({ detail })} tabs={[{ value: 'shared', label: 'Shared by you' }, { value: 'received', label: 'Received' }, ...(admin ? [{ value: 'access', label: 'Access' }] : [])]} />
         {view.detail === 'received' ? <ReceivedConnections connections={(connections.data ?? []).filter(c => c.peer?.id === selected.id)} loading={connections.loading && !connections.data} error={connections.error} retry={connections.reload} /> : view.detail === 'access' && admin ? <>
           <p className="text-[13px] text-zinc-500">Local users allowed to use received connections</p>
@@ -89,6 +99,7 @@ export function Peers() {
     </Dialog>
     <Dialog open={!!editing} onClose={close} title={editing === 'new' ? 'Add peer' : 'Edit peer'}>
       <div className="space-y-4"><FormField label="Name"><Input autoFocus value={name} onChange={e => setName(e.target.value)} placeholder="Home PC" /></FormField>
+        {saveError && <Alert site="toast" failure={saveError} />}
         {editing === 'new' && <FormField label="Establish connection"><Select value={direction} onChange={e => setDirection(e.target.value as 'incoming' | 'outgoing')}><option value="incoming">Accept a connection from the other machine</option><option value="outgoing">Connect to the other machine</option></Select></FormField>}
         {direction === 'outgoing' && <><FormField label="Peer URL"><Input type="url" value={url} onChange={e => setUrl(e.target.value)} placeholder="https://switchboard.example.com" /></FormField><FormField label="Device token" description="Create an incoming peer on the other machine. Leave blank to keep the saved token when editing."><Input type="password" autoComplete="new-password" value={credential} onChange={e => setCredential(e.target.value)} /></FormField></>}
         <div className="flex justify-end gap-2"><Button onClick={close}>Cancel</Button><Button variant="primary" loading={saving} disabled={!name.trim() || (direction === 'outgoing' && (!url.trim() || (editing === 'new' && !credential.trim())))} onClick={save}>Save</Button></div>
@@ -100,5 +111,7 @@ export function Peers() {
 
 function ReceivedConnections({ connections, loading, error, retry }: { connections: Connection[]; loading: boolean; error?: Error; retry(): void }) {
   const list = useList('peer-received', connections, { search: c => [c.name, c.peer?.connectionName ?? '', c.serviceName], sorts: { name: c => c.name, service: c => c.serviceName, status: c => c.status }, filters: { status: '' }, filter: (c, f) => !f.status || c.status === f.status });
-  return <div className="space-y-3"><ListToolbar list={list} label="received connections" sorts={[{ value: 'name', label: 'Name' }, { value: 'service', label: 'Service' }, { value: 'status', label: 'Status' }]}><Select aria-label="Received connection status" value={list.state.status} onChange={e => list.set({ status: e.target.value })} className="w-36"><option value="">Any status</option><option value="ok">Connected</option><option value="error">Error</option><option value="unavailable">Unavailable</option></Select></ListToolbar><ListFeedback loading={loading} error={error} empty={!list.visible.length} filtered={list.filtered} label="received connections" retry={retry} reset={list.reset} />{!!list.visible.length && <Table label="Received connections"><thead><tr><SortHeader list={list} field="name">Connection</SortHeader><SortHeader list={list} field="service">Service</SortHeader><SortHeader list={list} field="status" className="w-28">Status</SortHeader></tr></thead><tbody>{list.visible.map(c => <tr key={c.id}><td><div className="truncate font-medium" title={c.name}>{c.name}</div><PeerConnectionName connection={c} /></td><td className="truncate text-zinc-500">{c.serviceName}</td><td><Badge tone={c.status === 'ok' ? 'green' : 'amber'}>{c.status === 'ok' ? 'Connected' : c.status === 'error' ? 'Error' : 'Unavailable'}</Badge></td></tr>)}</tbody></Table>}</div>;
+  return <div className="space-y-3"><ListToolbar list={list} label="received connections" sorts={[{ value: 'name', label: 'Name' }, { value: 'service', label: 'Service' }, { value: 'status', label: 'Status' }]}><Select aria-label="Received connection status" value={list.state.status} onChange={e => list.set({ status: e.target.value })} className="w-36"><option value="">Any status</option><option value="ok">Connected</option><option value="error">Error</option><option value="unavailable">Unavailable</option></Select></ListToolbar><ListFeedback loading={loading} error={error} empty={!list.visible.length} filtered={list.filtered} label="received connections" retry={retry} reset={list.reset} />{!!list.visible.length && <Table label="Received connections"><thead><tr><SortHeader list={list} field="name">Connection</SortHeader><SortHeader list={list} field="service">Service</SortHeader><SortHeader list={list} field="status" className="w-28">Status</SortHeader></tr></thead><tbody>{list.visible.map(c => <Fragment key={c.id}><tr><td><div className="truncate font-medium" title={c.name}>{c.name}</div><PeerConnectionName connection={c} /></td><td className="truncate text-zinc-500">{c.serviceName}</td><td><Badge tone={c.status === 'ok' ? 'green' : 'amber'}>{c.status === 'ok' ? 'Connected' : c.status === 'error' ? 'Error' : 'Unavailable'}</Badge></td></tr>
+          {c.status !== 'ok' && <tr><td colSpan={3}><ErrorReportAction site="row" label="Received connection error" /></td></tr>}
+        </Fragment>)}</tbody></Table>}</div>;
 }

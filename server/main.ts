@@ -1,3 +1,4 @@
+import { apiFailure } from './diagnostics.ts';
 import { disabledReason } from './launcher-policy.ts';
 import { outbound } from './routes/outbound.ts';
 import { installTransport } from './outbound-transport.ts';
@@ -64,10 +65,10 @@ startLocalManager();
 const app = new Hono<Env>();
 
 app.onError((err, c) => {
-  if (err instanceof HttpError) return c.json({ error: err.message, ...((err as any).code ? { code: (err as any).code } : {}), ...((err as any).transport ? { transport: (err as any).transport } : {}), ...((err as any).plan ? { plan: (err as any).plan } : {}) }, err.status as any);
+  if (err instanceof HttpError) return c.json({ error: err.message, diagnostic: apiFailure(c, err, err.status), ...((err as any).code ? { code: (err as any).code } : {}), ...((err as any).transport ? { transport: (err as any).transport } : {}), ...((err as any).plan ? { plan: (err as any).plan } : {}) }, err.status as any);
   if (err instanceof SyntaxError && /JSON/.test(err.message)) return c.json({ error: 'Invalid JSON body' }, 400);
   console.error(err);
-  return c.json({ error: 'Internal error' }, 500);
+  return c.json({ error: 'Internal error', diagnostic: apiFailure(c, err, 500) }, 500);
 });
 
 // Nothing of Switchboard may be framed by other sites (the consent page would be clickjackable).

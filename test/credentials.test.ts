@@ -15,7 +15,7 @@ const database = await import('../server/db.ts');
 const { initKey, decrypt } = await import('../server/crypto.ts');
 const { plugins } = await import('../server/plugins/manager.ts');
 const { startConnect, completeRedirect, deleteConnection, loadConnection, withLock, markError, saveCredentials, recoverHistoricalConnectionErrors } = await import('../server/connections.ts');
-const { createUser, createToken } = await import('../server/users.ts');
+const { createSession, createUser, createToken } = await import('../server/users.ts');
 const { api, oauth } = await import('../server/routes/connections.ts');
 const { credentialsApi } = await import('../server/routes/credentials.ts');
 const { HttpError } = await import('../server/http.ts');
@@ -207,7 +207,33 @@ test('OAuth independence authorizes a new private grant without changing the sha
   assert.equal(callback.status, 302);
   const recovery = new URL(callback.headers.get('location')!).searchParams;
   assert.equal(recovery.has('reconnect'), false, 'do not reopen ordinary reconnect after failed independence');
-  assert.match(recovery.get('error') ?? '', /choose Make independent again/);
+  assert.equal(recovery.get('error'), 'Sign-in could not be completed.');
+  assert.equal(new URL(callback.headers.get('location')!).hash, '', 'token-only return gets no recovery capability');
+  const headers = { cookie: 'switchboard_session=' + createSession(user.id), 'sec-fetch-site': 'same-origin', 'content-type': 'application/json' };
+  const failedReturn = async () => {
+    const start = await app.request(`/api/connections/${b.id}/reconnect`, {
+      method: 'POST', headers, body: JSON.stringify({ independent: true, config: { baseUrl: origin } }),
+    });
+    const { flowId } = await start.json();
+    const response = await app.request(`/oauth/callback?state=${flowId}&error=access_denied`, { headers });
+    const handle = new URLSearchParams(new URL(response.headers.get('location')!).hash.slice(1)).get('recovery');
+    assert.ok(handle);
+    return handle;
+  };
+  const redeem = async (handle: string, viewer = headers) => (await app.request('/api/connect/recovery', {
+    method: 'POST', headers: viewer, body: JSON.stringify({ handle }),
+  })).json();
+  const handle = await failedReturn();
+  assert.equal(await redeem(handle, { ...headers, cookie: 'switchboard_session=' + createSession(other.id) }), null);
+  const match = await redeem(handle);
+  assert.equal(match.independent, true);
+  assert.equal(match.connection, b.id);
+  const expired = await failedReturn();
+  const clock = Date.now;
+  try {
+    Date.now = () => clock() + 301000;
+    assert.equal(await redeem(expired), null);
+  } finally { Date.now = clock; }
   assert.equal(one('SELECT credential_id FROM connections WHERE id = ?', b.id).credential_id, source.id);
   const flow=await startConnect(user,{service:'reuse-b',connection:b.id,independent:true,config:{baseUrl:origin}});if(flow.status!=='redirect')throw new Error('Expected redirect');
   await completeRedirect(flow.flowId,{code:'independent',state:flow.flowId},user);

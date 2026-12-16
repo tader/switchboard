@@ -1,6 +1,8 @@
+import type { Site } from '../../../shared/reports';
+import { reportFor, reportScope, sessionScope, subscribeScope } from '../api';
 import {
   type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes, type TextareaHTMLAttributes,
-  createContext, forwardRef, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState,
+  useMemo, useSyncExternalStore, createContext, forwardRef, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState,
 } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown, Copy, Eye, EyeOff, Loader2, X } from 'lucide-react';
@@ -145,13 +147,15 @@ export function Checkbox({ checked, onChange, className, ...rest }: Omit<InputHT
 }
 
 export function FormField({ label, description, children, htmlFor, optional }: { label: ReactNode; description?: ReactNode; children: ReactNode; htmlFor?: string; optional?: boolean }) {
+  const [invalid, setInvalid] = useState(false);
   return (
-    <div className="space-y-1.5">
+    <div className="space-y-1.5" onInvalidCapture={() => setInvalid(true)} onInputCapture={() => setInvalid(false)}>
       <label htmlFor={htmlFor} className="flex items-baseline gap-2 text-[13px] font-medium text-zinc-800 dark:text-zinc-200">
         {label}
         {optional && <span className="text-xs font-normal text-zinc-400">Optional</span>}
       </label>
       {children}
+      {invalid && <Alert site="validate">Check this field and try again.</Alert>}
       {description && <p className="text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">{description}</p>}
     </div>
   );
@@ -185,13 +189,58 @@ export function Empty({ icon, title, children, action }: { icon?: ReactNode; tit
   );
 }
 
-export function Alert({ tone = 'red', children, className }: { tone?: 'red' | 'amber' | 'indigo'; children: ReactNode; className?: string }) {
+export function ErrorReportAction({ site, failure, description, label = 'Operation failed' }: {
+  site: Site; failure?: unknown; description?: string; label?: string;
+}) {
+  const scope = useSyncExternalStore(subscribeScope, reportScope);
+  const { text, id } = useMemo(() => reportFor(site, failure), [site, failure, scope]);
+  const fallback = useId();
+  return <>
+    {!description && <span className="sr-only" id={fallback}>{label}</span>}
+    <CopyReport key={`${scope}-${site}-${id ?? ''}`} text={text} description={description ?? fallback} />
+  </>;
+}
+
+function CopyReport({ text, description }: { text: string; description: string }) {
+  const [state, setState] = useState<'idle' | 'pending' | 'copied' | 'manual'>('idle');
+  const pending = useRef(false);
+  const write = async () => {
+    if (pending.current) return;
+    pending.current = true;
+    setState('pending');
+    try {
+      await navigator.clipboard.writeText(text);
+      setState('copied');
+    } catch {
+      setState('manual');
+    } finally { pending.current = false; }
+  };
+  return <div className="mt-1.5 min-w-0 space-y-1 whitespace-normal break-normal font-sans text-xs font-normal [overflow-wrap:anywhere]">
+    <Button size="sm" type="button" aria-describedby={description} aria-disabled={state === 'pending'}
+      className="h-auto! min-h-[34px] max-w-full whitespace-normal! py-1 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 pointer-coarse:min-h-11 dark:focus-visible:outline-indigo-300"
+      icon={<Copy aria-hidden="true" className="size-3.5 shrink-0" />} onClick={write}>Copy error report</Button>
+    <div role="status" className="empty:hidden">{state === 'pending' ? 'Copying…' : state === 'copied' ? 'Error report copied.' :
+      state === 'manual' ? 'Couldn’t copy. Select the report below and copy it manually.' : ''}</div>
+    {state === 'manual' && <textarea aria-label="Error report" readOnly rows={5} value={text}
+      onFocus={e => e.currentTarget.select()} className="block w-full min-w-0 rounded-lg bg-white p-2 font-mono text-xs text-zinc-900 ring-1 ring-zinc-400 dark:bg-zinc-950 dark:text-zinc-100" />}
+  </div>;
+}
+
+export function Alert({ tone = 'red', children, className, site, failure, recovery, messageId }: {
+  site?: Site; failure?: unknown; recovery?: ReactNode; messageId?: string; tone?: 'red' | 'amber' | 'indigo'; children?: ReactNode; className?: string }) {
+  const id = useId();
   const tones = {
     red: 'bg-rose-50 text-rose-800 ring-rose-200 dark:bg-rose-500/10 dark:text-rose-200 dark:ring-rose-500/20',
     amber: 'bg-amber-50 text-amber-900 ring-amber-200 dark:bg-amber-500/10 dark:text-amber-200 dark:ring-amber-500/20',
     indigo: 'bg-indigo-50 text-indigo-900 ring-indigo-200 dark:bg-indigo-500/10 dark:text-indigo-200 dark:ring-indigo-500/20',
   };
-  return <div className={cx('rounded-lg px-3 py-2 text-[13px] leading-relaxed ring-1 ring-inset', tones[tone], className)}>{children}</div>;
+  return <div className={cx('rounded-lg px-3 py-2 text-[13px] leading-relaxed ring-1 ring-inset', tones[tone], className, '[overflow-wrap:anywhere]')}>
+    {site ? <>
+      <div role="alert" id={messageId ?? id}>{children ?? (failure instanceof Error ? failure.message : String(failure ?? 'Operation failed'))}</div>
+      {recovery}
+      <ErrorReportAction site={site} failure={failure} description={messageId ?? id} />
+    </> : <>{children}{recovery}</>}
+  </div>;
 }
 
 export function ServiceIcon({ icon, name, size = 'md' }: { icon?: string; name: string; size?: 'sm' | 'md' | 'lg' }) {
@@ -289,11 +338,11 @@ export function Dialog({
 }: { open: boolean; onClose: () => void; title: ReactNode; description?: ReactNode; children?: ReactNode; footer?: ReactNode; size?: 'sm' | 'md' | 'lg' | 'xl' }) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
-  useEffect(() => {
+  useLayoutEffect(() => {
     const d = ref.current;
     if (!d) return;
     if (open && !d.open) d.showModal();
-    if (!open && d.open) d.close();
+    return () => { if (d.open) d.close(); };
   }, [open]);
   if (!open) return null;
   const width = { sm: 'max-w-sm', md: 'max-w-lg', lg: 'max-w-2xl', xl: 'max-w-4xl' }[size];
@@ -455,11 +504,14 @@ export function Menu({
 
 interface Toast {
   id: number;
+  site?: Site;
+  failure?: unknown;
+  origin: Element | null;
   message: ReactNode;
   tone: 'success' | 'error' | 'info';
 }
 
-const ToastCtx = createContext<(message: ReactNode, tone?: Toast['tone']) => void>(() => {});
+const ToastCtx = createContext<(message: ReactNode | Error, tone?: Toast['tone'], site?: Site, failure?: unknown, origin?: Element | null) => void>(() => {});
 const ConfirmCtx = createContext<(o: ConfirmOptions) => Promise<boolean>>(async () => false);
 
 interface ConfirmOptions {
@@ -472,11 +524,28 @@ interface ConfirmOptions {
 export function Providers({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [confirmState, setConfirm] = useState<(ConfirmOptions & { resolve: (v: boolean) => void }) | null>(null);
-  const toast = useCallback((message: ReactNode, tone: Toast['tone'] = 'success') => {
+  const scope = useSyncExternalStore(subscribeScope, sessionScope);
+  useLayoutEffect(() => subscribeScope(() => setToasts([])), []);
+  const toast = useCallback((message: ReactNode | Error, tone: Toast['tone'] = 'success', site?: Site, failure?: unknown, origin = document.activeElement) => {
+    if (scope !== sessionScope() || (message instanceof Error && message.name === 'AbortError')) return;
     const id = Math.random();
-    setToasts((t) => [...t, { id, message, tone }]);
-    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), tone === 'error' ? 7000 : 3500);
-  }, []);
+    const item = { id, tone, origin, message: message instanceof Error ? message.message : message,
+      failure: failure ?? message, site };
+    setToasts(t => [...t, item]);
+    if (tone !== 'error') setTimeout(() => setToasts(t => t.filter(x => x.id !== id)), 3500);
+  }, [scope]);
+  const errors = toasts.filter(t => t.tone === 'error');
+  const dismiss = (t: Toast) => {
+    setToasts(items => items.filter(item => item.id !== t.id));
+    if (t.tone === 'error') requestAnimationFrame(() => {
+      const next = document.querySelector<HTMLElement>('[data-error-toast] button');
+      if (next) next.focus();
+      else {
+        if (t.origin instanceof HTMLElement && t.origin.isConnected) t.origin.focus();
+        if (document.activeElement === document.body) focusPageHeading();
+      }
+    });
+  };
   const confirm = useCallback((o: ConfirmOptions) => new Promise<boolean>((resolve) => setConfirm({ ...o, resolve })), []);
   const settle = (v: boolean) => {
     confirmState?.resolve(v);
@@ -502,19 +571,25 @@ export function Providers({ children }: { children: ReactNode }) {
         >
           {confirmState?.message && <div className="text-[13px] leading-relaxed text-zinc-600 dark:text-zinc-300">{confirmState.message}</div>}
         </Dialog>
-        <div className="pointer-events-none fixed bottom-4 right-4 z-[60] flex w-[min(380px,calc(100%-2rem))] flex-col gap-2">
-          {toasts.map((t) => (
+        <div className="pointer-events-none fixed bottom-4 right-4 z-[60] flex max-h-[85dvh] overflow-y-auto p-1 w-[min(380px,calc(100%-2rem))] flex-col gap-2">
+          {toasts.filter(t => t.tone !== 'error' || t === errors[0]).map((t) => (
             <div
               key={t.id}
-              role="status"
+              data-error-toast={t.tone === 'error' || undefined}
               className={cx(
                 'pointer-events-auto flex animate-pop items-start gap-2.5 rounded-xl px-3.5 py-3 text-[13px] shadow-lg ring-1',
                 'bg-white text-zinc-800 ring-zinc-200 dark:bg-zinc-900 dark:text-zinc-100 dark:ring-zinc-800',
               )}
             >
               <span className={cx('mt-1 size-2 shrink-0 rounded-full', t.tone === 'success' ? 'bg-emerald-500' : t.tone === 'error' ? 'bg-rose-500' : 'bg-indigo-500')} />
-              <div className="min-w-0 flex-1 break-words">{t.message}</div>
-              <button className="text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200" onClick={() => setToasts((x) => x.filter((y) => y.id !== t.id))} aria-label="Dismiss">
+              <div className="min-w-0 flex-1 break-words">
+                <div id={`toast-${t.id}`} role={t.tone === 'error' ? 'alert' : 'status'}>{t.message}</div>
+                {t.tone === 'error' && <>
+                  {errors.length > 1 && <p className="text-xs">{errors.length - 1} more {errors.length === 2 ? 'error' : 'errors'}</p>}
+                  <ErrorReportAction site={t.site ?? 'list'} failure={t.failure} description={`toast-${t.id}`} />
+                </>}
+              </div>
+              <button className="flex size-8 items-center justify-center text-zinc-600 hover:text-zinc-700 dark:text-zinc-300" onClick={() => dismiss(t)} aria-label="Dismiss">
                 <X className="size-3.5" />
               </button>
             </div>
@@ -530,11 +605,15 @@ export const useConfirm = () => useContext(ConfirmCtx);
 
 // --- page chrome ---
 
+export function focusPageHeading() {
+  document.querySelector<HTMLElement>('main h1[tabindex="-1"]')?.focus();
+}
+
 export function PageHeader({ title, description, actions }: { title: string; description?: ReactNode; actions?: ReactNode }) {
   return (
     <div className="mb-6 flex flex-wrap items-end justify-between gap-3">
       <div className="min-w-0">
-        <h1 className="text-xl font-semibold tracking-tight">{title}</h1>
+        <h1 tabIndex={-1} className="text-xl font-semibold tracking-tight">{title}</h1>
         {description && <p className="mt-1 text-[13px] text-zinc-500 dark:text-zinc-400">{description}</p>}
       </div>
       {actions && <div className="flex items-center gap-2">{actions}</div>}

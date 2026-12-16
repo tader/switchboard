@@ -14,6 +14,7 @@ export type AuditSource = 'proxy' | 'call' | 'saved-call' | 'console' | 'token' 
 
 /** Who made the request: from the route's context. */
 export interface Caller {
+  recorded?: (id: number) => void;
   source: AuditSource;
   tokenId: string | null;
   tokenName: string | null;
@@ -30,6 +31,7 @@ export function callerFrom(c: Context<Env>, source: AuditSource, savedCall?: str
   const src = source === 'call' && !token ? 'console' : source;
   return {
     source: src,
+    ...(src === 'console' && { recorded: (id: number) => c.set('auditId', id) }),
     tokenId: token?.id ?? null,
     tokenName: token?.name ?? null,
     ip: c.req.header('x-forwarded-for')?.split(',')[0].trim() ?? c.req.header('x-real-ip') ?? remoteAddress(c),
@@ -140,6 +142,7 @@ export function record(e: AuditEntry): number {
     e.mcpOperation ?? null, e.mcpTarget ? redactUrl(e.mcpTarget) : null, e.mcpOutcome ?? null, e.caller.peerId ?? null, e.caller.peerUserId ?? null, e.wsOperation ?? null, e.wsTarget ?? null, e.wsOutcome ?? null,
   );
   run('UPDATE audit_log SET output_state = ?, output_nonce = ? WHERE id = ?', outputPolicy().hours ? 'omitted' : 'disabled', randomUUID(), Number(r.lastInsertRowid));
+  e.caller.recorded?.(Number(r.lastInsertRowid));
   return Number(r.lastInsertRowid);
 }
 

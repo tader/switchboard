@@ -1,0 +1,136 @@
+{
+  "reconnect": {
+    "version": 1,
+    "operation": "RECONNECT",
+    "step": "COMPLETE_SIGN_IN",
+    "component": "Connections",
+    "causes": [
+      {
+        "code": "SIGN_IN_INCOMPLETE",
+        "source": "server"
+      },
+      {
+        "code": "AUTHORIZATION_DECLINED",
+        "source": "plugin"
+      }
+    ],
+    "context": "correlated",
+    "partial": false,
+    "correlationId": "720c10a5-e89e-45bd-a009-49651aedc250"
+  },
+  "offline": {
+    "version": 1,
+    "operation": "LOAD_PLUGINS",
+    "step": "FETCH_LIST",
+    "component": "Plugins",
+    "causes": [
+      {
+        "code": "FETCH_FAILED",
+        "source": "client"
+      }
+    ],
+    "context": "partial",
+    "partial": true
+  },
+  "inline": {
+    "version": 1,
+    "operation": "SAVE_RETENTION",
+    "step": "VALIDATE_HOURS",
+    "component": "ActivityRetention",
+    "causes": [
+      {
+        "code": "INVALID_HOURS",
+        "source": "client"
+      }
+    ],
+    "context": "partial",
+    "partial": true
+  },
+  "toast": {
+    "version": 1,
+    "operation": "SAVE_PEER",
+    "step": "UPDATE_SETTINGS",
+    "component": "Peers",
+    "causes": [
+      {
+        "code": "UPDATE_FAILED",
+        "source": "client"
+      }
+    ],
+    "context": "partial",
+    "partial": true
+  },
+  "gateway": {
+    "version": 1,
+    "operation": "RUN_REQUEST",
+    "step": "READ_RESPONSE",
+    "component": "Console",
+    "causes": [
+      {
+        "code": "HTTP_ERROR",
+        "source": "upstream"
+      }
+    ],
+    "context": "correlated",
+    "partial": true,
+    "correlationId": "427173ac-b5aa-4ac7-a1ab-7e54cf652ae6",
+    "status": {
+      "value": 502,
+      "source": "upstream"
+    },
+    "frames": [
+      {
+        "module": "proxy",
+        "line": 42,
+        "column": 9
+      }
+    ]
+  },
+  "boundary": {
+    "version": 1,
+    "operation": "OPEN_PAGE",
+    "step": "RENDER_VIEW",
+    "component": "App",
+    "causes": [
+      {
+        "code": "RENDER_FAILED",
+        "source": "client"
+      }
+    ],
+    "context": "partial",
+    "partial": true
+  },
+  "unmatched": {
+    "version": 1,
+    "operation": "CONNECT",
+    "step": "REDIRECT_RETURN",
+    "component": "Connections",
+    "causes": [
+      {
+        "code": "SIGN_IN_INCOMPLETE",
+        "source": "client"
+      }
+    ],
+    "context": "partial",
+    "partial": true
+  },
+  "independent": {
+    "version": 1,
+    "operation": "MAKE_INDEPENDENT",
+    "step": "COMPLETE_SIGN_IN",
+    "component": "Connections",
+    "causes": [
+      {
+        "code": "SIGN_IN_INCOMPLETE",
+        "source": "server"
+      },
+      {
+        "code": "AUTHORIZATION_DECLINED",
+        "source": "plugin"
+      }
+    ],
+    "context": "correlated",
+    "partial": false,
+    "correlationId": "a5401eac-d886-4471-be3c-9b5163980d5f"
+  }
+}

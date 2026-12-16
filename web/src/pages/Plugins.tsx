@@ -1,5 +1,5 @@
-import { ListToolbar, ListFeedback, SortHeader, useList, useViewState } from '../components/ListControls';
-import { useEffect, useState } from 'react';
+import { useVisibleColumns, ListToolbar, ListFeedback, SortHeader, useList, useViewState } from '../components/ListControls';
+import { Fragment, useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router';
 import { ArrowUpCircle, Download, GitBranch, MoreHorizontal, Puzzle, RefreshCw, ScrollText, Settings2, Trash2 } from 'lucide-react';
 import { api, type Field, type PluginInfo } from '../api';
@@ -7,7 +7,7 @@ import { rememberUpdates, remembersUpdates, planWithRememberedAccess } from '../
 import { useSession } from '../auth';
 import { FieldsForm, initialValues } from '../components/forms';
 import {
-  Alert, Badge, Button, CopyField, Dialog, Empty, FormField, IconButton, Menu, PageHeader, ServiceIcon, Spinner, Switch, Select, Table, Tabs, useConfirm, useToast,
+  ErrorReportAction, Alert, Badge, Button, CopyField, Dialog, Empty, FormField, IconButton, Menu, PageHeader, ServiceIcon, Spinner, Switch, Select, Table, Tabs, useConfirm, useToast,
 } from '../components/ui';
 import { ago, cx, useResource } from '../lib';
 import { CommunityPlugins, PluginChangeDialog, pluginSourceLabel, type PluginChangeRequest } from '../components/PluginChanges';
@@ -22,6 +22,7 @@ const STATUS: Record<PluginInfo['status'], { label: string; tone: 'green' | 'red
 };
 
 export function Plugins() {
+  const { headerRef, columns } = useVisibleColumns();
   const navigate = useNavigate();
   const toast = useToast();
   const confirm = useConfirm();
@@ -38,7 +39,7 @@ export function Plugins() {
   const [checking, setChecking] = useState(false);
   const [automaticUpdate, setAutomaticUpdate] = useState(false);
   const updatingAll = changeRequest?.kind === 'update' || automaticUpdate;
-  const [updateErrors, setUpdateErrors] = useState<string[]>([]);
+  const [updateErrors, setUpdateErrors] = useState<UpdateInfo[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
 
   const run = async (id: string, fn: () => Promise<unknown>, done?: string) => {
@@ -47,24 +48,25 @@ export function Plugins() {
       await fn();
       if (done) toast(done);
     } catch (e: any) {
-      toast(e.message, 'error');
+      toast(e, 'error', 'Plugins');
     } finally {
       setBusy(null);
       plugins.reload();
     }
   };
 
-  const checkUpdates = async () => {
+  const checkUpdates = async (event: React.MouseEvent<HTMLButtonElement>) => {
+    const origin = event.currentTarget;
     setChecking(true);
     setUpdateErrors([]);
     try {
       const list = await api<UpdateInfo[]>('/admin/plugins/check-updates', { method: 'POST' });
       setUpdates(Object.fromEntries(list.map((u) => [u.id, u])));
-      setUpdateErrors(list.filter((u) => u.error).map((u) => `${plugins.data?.find((p) => p.id === u.id)?.name ?? u.id}: ${u.error}`));
+      setUpdateErrors(list.filter(u => u.error));
       const n = list.filter(u => u.updateAvailable && plugins.data?.some(p => p.id === u.id && p.source?.commit === u.current && (p.source?.ref ?? null) === u.ref)).length;
-      toast(list.length ? (n ? `${n} update${n > 1 ? 's' : ''} available` : list.some((u) => u.error) ? 'Some update checks failed' : 'Everything is up to date') : 'No plugins installed from GitHub', 'info');
+      if (n || !list.some(u => u.error)) toast(list.length ? (n ? `${n} update${n > 1 ? 's' : ''} available` : 'Everything is up to date') : 'No plugins installed from GitHub', 'info');
     } catch (e: any) {
-      toast(e.message, 'error');
+      toast(e, 'error', 'Plugins', e, origin);
     } finally {
       setChecking(false);
     }
@@ -97,7 +99,7 @@ export function Plugins() {
       setChangeRequest({ kind: 'update', plugins: selected, initialPlan: plan });
     } catch (e: any) {
       rememberUpdates(false);
-      setChangeRequest({ kind: 'update', plugins: selected, initialError: e.message });
+      setChangeRequest({ kind: 'update', plugins: selected, initialError: e });
     } finally { setAutomaticUpdate(false); }
   };
   const updateAll = () => { void startUpdate(availableUpdates); };
@@ -121,10 +123,12 @@ export function Plugins() {
           </>
         }
       />
-      {updateErrors.length > 0 && <Alert><ul className="space-y-1">{updateErrors.map((error, i) => <li key={i}>{error}</li>)}</ul></Alert>}
+      {updateErrors.length > 0 && <ul className="space-y-1">{updateErrors.map(item => (
+        <li key={item.id}><Alert site="update" failure={item}>{byId.get(item.id)?.name ?? item.id}: {item.error}</Alert></li>
+      ))}</ul>}
       {plugins.data?.filter(p => p.connectionPolicyNotice).map(p => <Alert key={p.id} tone="amber" className="mb-4"><p className="font-semibold">{p.name} writes paused after upgrade.</p><p>Review your connections and enable confirmed business writes where needed.</p><div className="mt-2 flex flex-wrap items-center gap-3"><Link className="font-medium underline underline-offset-4" to={`/admin/plugins/${encodeURIComponent(p.id)}/connections/${encodeURIComponent(p.connectionPolicyNotice!.serviceId)}/policies`}>Review {p.name} connections</Link><Button size="sm" disabled={busy === p.id} onClick={() => run(p.id, () => api(`/admin/plugins/${encodeURIComponent(p.id)}/connection-policy-notice/acknowledge`, { body: { version: p.connectionPolicyNotice!.version } }), 'Upgrade notice acknowledged')}>Acknowledge notice</Button></div></Alert>)}
       <Tabs value={tab} onChange={setTab} tabs={[{ value: 'installed', label: 'Installed' }, { value: 'community', label: 'Community' }]} className="mb-4" />
-      {plugins.error && <Alert>{plugins.error.message}<Button size="sm" variant="ghost" onClick={plugins.reload}>Try again</Button></Alert>}
+      {plugins.error && <Alert site="offline" failure={plugins.error} recovery={<Button size="sm" variant="ghost" onClick={plugins.reload}>Try again</Button>} />}
       {tab === 'community' ? <CommunityPlugins installed={plugins.data ?? []} onInstall={(listings) => setChangeRequest(listings.length === 1 ? { kind: 'install', initial: listings[0] } : { kind: 'install', listings })} /> : plugins.loading && !plugins.data ? (
         <div className="flex justify-center py-20">
           <Spinner className="size-5" />
@@ -139,7 +143,7 @@ export function Plugins() {
             <Select aria-label="Plugin updates" value={list.state.updates} onChange={e => list.set({ updates: e.target.value })} className="w-40"><option value="">All updates</option><option value="available">Update available</option></Select>
           </ListToolbar>
           <ListFeedback empty={!list.visible.length} filtered={list.filtered} label="plugins" retry={plugins.reload} reset={list.reset} />
-          {!!list.visible.length && <Table label="Plugins"><thead><tr>
+          {!!list.visible.length && <Table label="Plugins"><thead><tr ref={headerRef}>
             <SortHeader list={list} field="name">Plugin</SortHeader>
             <th scope="col" className="hidden w-20 sm:table-cell">Version</th>
             <SortHeader list={list} field="status" className="w-24">Status</SortHeader>
@@ -150,12 +154,13 @@ export function Plugins() {
             const st = STATUS[p.status];
             const upd = updateFor(p);
             return (
-              <tr key={p.id} className={cx(!p.enabled && 'opacity-70')}>
-                <td><div className="flex min-w-0 items-center gap-2"><ServiceIcon icon={p.icon} name={p.name} size="sm" /><div className="min-w-0 flex-1">
+              <Fragment key={p.id}><tr className={cx(!p.enabled && 'opacity-70')}>
+                <td><div className="flex min-w-0 items-center gap-2"><span className="hidden sm:block"><ServiceIcon icon={p.icon} name={p.name} size="sm" /></span><div className="min-w-0 flex-1">
                   <button type="button" onClick={() => setDetails(p)} className="block max-w-full truncate font-semibold hover:text-indigo-600 dark:hover:text-indigo-400" title={p.name}>{p.name}</button>
                   {p.description && <div className="truncate text-xs text-zinc-500" title={p.description}>{p.description}</div>}
                   {p.error && p.status !== 'disabled' && <div className="truncate text-xs text-rose-600 dark:text-rose-400" title={p.error}>{p.error}</div>}
-                </div></div></td>
+                </div></div>
+                </td>
                 <td className="hidden font-mono text-xs text-zinc-500 sm:table-cell">{p.version}</td>
                 <td><Badge tone={st.tone}>{st.label}</Badge>{upd?.updateAvailable && <div className="mt-1"><Badge tone="indigo">Update</Badge></div>}</td>
                 <td className="hidden lg:table-cell">{p.source ? <a href={`https://github.com/${p.source.repo}/tree/${p.source.commit}/${p.source.path}`} target="_blank" rel="noreferrer" className="block min-w-0 hover:text-indigo-600 dark:hover:text-indigo-400" title={`${p.source.repo}/${p.source.path}`}><span className="block truncate text-xs">{p.source.repo}{p.source.path && `/${p.source.path}`}</span><span className="block truncate text-xs text-zinc-500">{pluginSourceLabel(p.source)} <span className="font-mono">@{p.source.commit.slice(0, 7)}</span></span></a> : <span className="text-xs text-zinc-500">Built in</span>}</td>
@@ -223,6 +228,8 @@ export function Plugins() {
                     />
                 </div></td>
               </tr>
+                {(p.status === 'error' || (!!p.error && p.status !== 'disabled')) && <tr><td colSpan={columns}><ErrorReportAction site="plugin" label="Plugin failed to load" /></td></tr>}
+              </Fragment>
             );
           })}
           </tbody></Table>}
@@ -237,7 +244,7 @@ export function Plugins() {
             <dt className="text-zinc-500">Uses</dt><dd>{details.dependencies.length ? details.dependencies.map(d => <span key={d} className={cx('mr-2', byId.get(d)?.status !== 'active' && 'text-rose-600 dark:text-rose-400')}>{d}{details.dependencyVersions?.[d] && ` ${details.dependencyVersions[d]}`}</span>) : 'None'}</dd>
             <dt className="text-zinc-500">Provides</dt><dd>{details.services.map(s => s.name).join(', ') || 'No services'}</dd>
           </dl>
-          {details.error && <Alert>{details.error}</Alert>}
+          {details.error && <Alert site="Plugins" failure={details.error} />}
         </div>}
       </Dialog>
       <PluginChangeDialog request={changeRequest} onClose={() => setChangeRequest(null)} onApplied={(list) => applied(list, changeRequest?.kind === 'update')} />
@@ -251,7 +258,7 @@ function SettingsDialog({ plugin, onClose, onSaved }: { plugin: PluginInfo | nul
   const { info } = useSession();
   const [data, setData] = useState<{ fields: Field[]; values: Record<string, any>; secretsSet: string[] } | null>(null);
   const [values, setValues] = useState<Record<string, any>>({});
-  const [error, setError] = useState('');
+  const [error, setError] = useState<string | Error>('');
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     if (!plugin) return;
@@ -262,7 +269,7 @@ function SettingsDialog({ plugin, onClose, onSaved }: { plugin: PluginInfo | nul
         setData(d);
         setValues(initialValues(d.fields, d.values));
       },
-      (e) => setError(e.message),
+      (e) => setError(e),
     );
   }, [plugin]);
   const usesOAuth = plugin && (plugin.id === 'oauth2' || plugin.dependencies.includes('oauth2') || plugin.dependencies.includes('google'));
@@ -276,7 +283,7 @@ function SettingsDialog({ plugin, onClose, onSaved }: { plugin: PluginInfo | nul
       await api(`/admin/plugins/${plugin!.id}/settings`, { method: 'PUT', body });
       onSaved();
     } catch (err: any) {
-      setError(err.message);
+      setError(err);
     } finally {
       setBusy(false);
     }
@@ -284,7 +291,7 @@ function SettingsDialog({ plugin, onClose, onSaved }: { plugin: PluginInfo | nul
   return (
     <Dialog open={!!plugin} onClose={onClose} title={`${plugin?.name} settings`} description="Shared by everyone using this plugin.">
       {!data ? (
-        error ? <Alert>{error}</Alert> : <div className="flex justify-center py-8"><Spinner /></div>
+        error ? <Alert site="Plugins" failure={error} /> : <div className="flex justify-center py-8"><Spinner /></div>
       ) : (
         <form onSubmit={submit} className="space-y-5">
           {usesOAuth && (
@@ -293,7 +300,7 @@ function SettingsDialog({ plugin, onClose, onSaved }: { plugin: PluginInfo | nul
             </FormField>
           )}
           <FieldsForm fields={data.fields} values={values} onChange={setValues} secretsSet={data.secretsSet} idPrefix={`settings-${plugin?.id}`} />
-          {error && <Alert>{error}</Alert>}
+          {error && <Alert site="Plugins" failure={error} />}
           <div className="flex justify-end gap-2">
             <Button onClick={onClose}>Cancel</Button>
             <Button type="submit" variant="primary" loading={busy}>
@@ -310,7 +317,7 @@ function LogDialog({ plugin, onClose }: { plugin: PluginInfo | null; onClose: ()
   const detail = useResource(async () => (plugin ? api<PluginInfo>(`/admin/plugins/${plugin.id}`) : null), [plugin?.id]);
   return (
     <Dialog open={!!plugin} onClose={onClose} title={`${plugin?.name} log`} description={detail.data?.loadedAt ? `Loaded ${ago(detail.data.loadedAt).toLowerCase()}` : undefined} size="lg">
-      {!detail.data ? (
+      {detail.error ? <Alert site="Plugins" failure={detail.error} /> : !detail.data ? (
         <div className="flex justify-center py-8">
           <Spinner />
         </div>
@@ -319,9 +326,10 @@ function LogDialog({ plugin, onClose }: { plugin: PluginInfo | null; onClose: ()
       ) : (
         <div className="rounded-lg bg-zinc-950 p-3 font-mono text-[12px] leading-relaxed text-zinc-200">
           {detail.data.logs.map((l, i) => (
-            <div key={i} className="flex gap-3">
+            <div key={i} className="flex flex-wrap gap-3">
               <span className="shrink-0 text-zinc-500">{new Date(l.at).toLocaleTimeString()}</span>
               <span className={cx('break-all', l.level === 'error' && 'text-rose-400', l.level === 'warn' && 'text-amber-300')}>{l.message}</span>
+              {l.level === 'error' && <ErrorReportAction site="log" label="Plugin log error" />}
             </div>
           ))}
         </div>

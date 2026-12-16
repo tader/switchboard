@@ -159,7 +159,7 @@ function PasswordDialog({ open, onClose }: { open: boolean; onClose: () => void 
   const toast = useToast();
   const [current, setCurrent] = useState('');
   const [password, setPassword] = useState('');
-  const [error, setError] = useState('');
+  const [error, setError] = useState<string | Error>('');
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     if (open) {
@@ -176,7 +176,7 @@ function PasswordDialog({ open, onClose }: { open: boolean; onClose: () => void 
       toast('Password changed. Other sessions were signed out.');
       onClose();
     } catch (err: any) {
-      setError(err.message);
+      setError(err);
     } finally {
       setBusy(false);
     }
@@ -190,7 +190,7 @@ function PasswordDialog({ open, onClose }: { open: boolean; onClose: () => void 
         <FormField label="New password" htmlFor="pw-new" description="At least 8 characters">
           <SecretInput id="pw-new" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="new-password" required minLength={8} />
         </FormField>
-        {error && <Alert>{error}</Alert>}
+        {error && <Alert site="Layout" failure={error} />}
         <div className="flex justify-end gap-2 pt-1">
           <Button onClick={onClose}>Cancel</Button>
           <Button type="submit" variant="primary" loading={busy}>
