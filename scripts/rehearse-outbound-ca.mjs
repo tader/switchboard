@@ -72,7 +72,33 @@ try {
   };
   const focused = (text) => page.waitForFunction((t) => document.activeElement?.innerText.trim() === t, text);
   const alert = page.getByRole('alert');
+  let requests = 0;
+  page.on('request', request => { if (request.url().startsWith(base + '/api/')) requests++; });
+  async function checkReport() {
+    // Intercept writes so CI never touches the host clipboard.
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: async text => { window.copied = text; } },
+      });
+    });
+    const before = requests;
+    await press('Copy error report');
+    await page.getByText('Error report copied.', { exact: true }).waitFor();
+    const text = await page.evaluate(() => window.copied);
+    assert.equal(JSON.parse(text).component, 'Certificates');
+    assert.doesNotMatch(text, /PRIVATE KEY|List unavailable|service\.example|invalid|Managed HTTPS|BEGIN CERTIFICATE/i);
+    await page.evaluate(() => { navigator.clipboard.writeText = async () => { throw Error('denied'); }; });
+    await press('Copy error report');
+    const manual = page.getByLabel('Error report', { exact: true });
+    await manual.waitFor();
+    await page.keyboard.press('Tab');
+    assert.equal(await manual.inputValue(), text);
+    assert.ok(await manual.evaluate(e => document.activeElement === e && !e.selectionStart && e.selectionEnd === e.value.length));
+    assert.equal(requests, before);
+  }
   await alert.filter({ hasText: 'List unavailable' }).waitFor();
+  await checkReport();
   await press('Reload');
   await focused('Trust a CA');
   const check = page.getByRole('checkbox');
@@ -92,14 +118,16 @@ try {
       await page.getByRole('radio').last().check();
       await page.getByText('Yes, root').waitFor();
     } else {
-      const input = page.locator('textarea');
+      const input = page.locator('textarea:not([readonly])');
       await input.fill(root.key);
       assert.ok(await button('Review certificate').isDisabled());
       assert.equal(await input.getAttribute('aria-describedby'), await alert.getAttribute('id'));
+      await checkReport();
       await input.fill('invalid');
       await press('Review certificate');
       await page.locator('textarea[aria-invalid=true]:focus').waitFor();
       assert.equal(await input.getAttribute('aria-describedby'), await alert.getAttribute('id'));
+      await checkReport();
       await input.fill(issuer.cert);
       await press('Review certificate');
       await focused('Certificate summary');
@@ -125,10 +153,12 @@ try {
     if (narrow) {
       await focused('Retry activation');
       assert.ok(await page.evaluate(() => document.body.scrollWidth <= innerWidth));
+      await checkReport();
       await press('Retry activation');
       await alert.filter({ hasText: 'Managed HTTPS remains paused.' }).waitFor();
       await focused('Retry activation');
       database.db.exec('DROP TRIGGER fail');
+      await checkReport();
       await press('Retry activation');
       await page.getByText('Managed HTTPS is active.').waitFor();
     } else await page.getByText('Outbound CA removed.').waitFor();

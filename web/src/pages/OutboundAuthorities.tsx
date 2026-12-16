@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { api } from '../api';
-import { Alert, Button, CopyField, Dialog, Input, Tabs, Textarea } from '../components/ui';
+import { Alert, Button, CopyField, Dialog, ErrorReportAction, Input, Tabs, Textarea } from '../components/ui';
 
 const path = '/admin/certificates/outbound';
 type Entry = {
@@ -65,23 +65,24 @@ function Details({ entry: e }: { entry: Entry }) {
 export function OutboundAuthorities() {
   const [state, setState] = useState<State>();
   const [dialog, setDialog] = useState<'add' | Saved>();
-  const [error, setError] = useState(''),
-    [notice, setNotice] = useState('');
+  const [error, setError] = useState<Error>(),
+    [notice, setNotice] = useState<string | Error>('');
+  const pauseId = useId();
   const previous = useRef<HTMLElement | null>(null);
   const add = useRef<HTMLButtonElement>(null);
   const retry = useRef<HTMLButtonElement>(null);
   const reload = useRef<HTMLButtonElement>(null);
   const [pending, setPending] = useState(false);
   const [restore, setRestore] = useState(false);
-  async function load(message?: string) {
+  async function load(message?: string | Error) {
     setPending(true);
-    setError('');
+    setError(undefined);
     try {
       setState(await api<State>(path));
       if (message) setNotice(message);
     } catch (e: any) {
       setState(undefined);
-      setError(e.message);
+      setError(e);
     } finally {
       setPending(false);
       if (message) setRestore(true);
@@ -96,7 +97,7 @@ export function OutboundAuthorities() {
     if (document.activeElement !== document.body) return;
     (retry.current ?? reload.current ?? add.current)?.focus();
   }, [restore, pending, dialog]);
-  function close(message?: string) {
+  function close(message?: string | Error) {
     setDialog(undefined);
     if (message) {
       void load(message);
@@ -108,14 +109,14 @@ export function OutboundAuthorities() {
   }
   async function recover() {
     setNotice('');
-    setError('');
+    setError(undefined);
     setPending(true);
     try {
       const current = await api<State>(path + '/retry', { body: {} });
       setState(current);
       setNotice('Managed HTTPS is active.');
     } catch (e: any) {
-      setError(e.message);
+      setError(e);
     } finally {
       setPending(false);
       setRestore(true);
@@ -142,31 +143,35 @@ export function OutboundAuthorities() {
         These authorities can verify HTTPS servers across all destinations for supported Switchboard clients.
       </p>
       <div role="status">
-        {pending ? (state?.paused ? 'Checking HTTPS activation…' : 'Loading authorities…') : notice}
+        {pending ? (state?.paused ? 'Checking HTTPS activation…' : 'Loading authorities…') : notice instanceof Error ? notice.message : notice}
       </div>
-      {error && (
-        <Alert>
-          <p role="alert">{error}</p>
-          {!state && (
+      {notice instanceof Error && !state?.paused && <ErrorReportAction site="Certificates" failure={notice} label="CA change failed" />}
+      {error && !state?.paused && (
+        <Alert
+          site="Certificates"
+          failure={error}
+          recovery={!state && (
             <Button ref={reload} disabled={pending} onClick={() => load('Authorities reloaded.')}>
               Reload
             </Button>
           )}
-        </Alert>
+        />
       )}
-      {state?.disabledReason && <Alert tone="amber">{state.disabledReason}</Alert>}
+      {state?.disabledReason && <Alert site="Certificates" tone="amber">{state.disabledReason}</Alert>}
       {state?.paused && (
         <Alert tone="amber">
           <div className="space-y-2">
-            <p>Managed HTTPS is paused. The saved trust settings below are inactive.</p>
+            <p id={pauseId}>Managed HTTPS is paused. The saved trust settings below are inactive.</p>
             {state.change && (
               <p>
                 Last change ({state.change.action}) · <span className="break-all">{state.change.fingerprint}</span>
               </p>
             )}
+            {error && <p role="alert">{error.message}</p>}
             <Button ref={retry} loading={pending} onClick={recover}>
               Retry activation
             </Button>
+            <ErrorReportAction site="Certificates" description={pauseId} failure={error ?? notice} />
           </div>
         </Alert>
       )}
@@ -180,7 +185,7 @@ export function OutboundAuthorities() {
           <p className={muted}>
             Approved by {e.approver ?? 'former administrator'} · {new Date(e.created_at).toLocaleString()}
           </p>
-          {Date.parse(e.validTo) <= Date.now() && <Alert>Expired. This CA is inactive.</Alert>}
+          {Date.parse(e.validTo) <= Date.now() && <Alert site="Certificates">Expired. This CA is inactive.</Alert>}
           <Button
             disabled={pending || state.paused || !!state.disabledReason}
             onClick={(event) => {
@@ -211,7 +216,7 @@ function TrustDialog({
 }: {
   remove?: Saved;
   inspect: boolean;
-  close: (message?: string) => void;
+  close: (message?: string | Error) => void;
 }) {
   const [flow] = useState(newId);
   const [operation] = useState(newId);
@@ -221,7 +226,7 @@ function TrustDialog({
   const [ack, setAck] = useState(false);
   const [busy, setBusy] = useState(false),
     [saving, setSaving] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<Error>();
   const cancel = useRef<HTMLButtonElement>(null),
     summary = useRef<HTMLHeadingElement>(null);
   const pemInput = useRef<HTMLTextAreaElement>(null);
@@ -248,7 +253,7 @@ function TrustDialog({
     if (review)
       void api(path + '/select', { body: { flow, review: review.review, cancel: true } }).catch(() => {});
     setReview(undefined);
-    setError('');
+    setError(undefined);
     setAck(false);
     setBusy(false);
   }
@@ -260,7 +265,7 @@ function TrustDialog({
   }
   async function check(fingerprint?: string) {
     if (busy) return;
-    setError('');
+    setError(undefined);
     setAck(false);
     setBusy(true);
     const request = new AbortController();
@@ -278,7 +283,7 @@ function TrustDialog({
     } catch (e: any) {
       if (!request.signal.aborted) {
         setReview(undefined);
-        setError(e.message);
+        setError(e);
       }
     } finally {
       if (!request.signal.aborted) setBusy(false);
@@ -287,7 +292,7 @@ function TrustDialog({
   async function save() {
     if (!selected || saving) return;
     setSaving(true);
-    setError('');
+    setError(undefined);
     try {
       await api(path + (remove ? '' : '/confirm'), {
         method: remove ? 'DELETE' : 'POST',
@@ -300,11 +305,11 @@ function TrustDialog({
       close(remove ? 'Outbound CA removed.' : 'Outbound CA trusted.');
     } catch (e: any) {
       if (e.status === 503 || e.status === 409) {
-        close(e.message);
+        close(e);
         return;
       }
       setSaving(false);
-      setError(e.message);
+      setError(e);
       setAck(false);
     }
   }
@@ -386,9 +391,7 @@ function TrustDialog({
               )}
             </label>
             {privateKey ? (
-              <div id={warningId} role="alert">
-                <Alert>Remove the private key. Only paste a public certificate.</Alert>
-              </div>
+              <Alert site="Certificates" messageId={warningId}>Remove the private key. Only paste a public certificate.</Alert>
             ) : (
               <p className={muted}>
                 {source === 'pem'
@@ -408,6 +411,7 @@ function TrustDialog({
                     : 'No eligible CA supplied.'
                   : ''}
             </div>
+            {review && !selected && <ErrorReportAction site="Certificates" label="No eligible CA supplied" />}
             {review && (
               <div className="space-y-3">
                 <h3 ref={summary} tabIndex={-1} className="font-semibold">
@@ -464,8 +468,8 @@ function TrustDialog({
           </>
         )}
         {error && (
-          <div id={errorId} ref={errorTarget} tabIndex={-1} role="alert">
-            <Alert>{error}</Alert>
+          <div ref={errorTarget} tabIndex={-1}>
+            <Alert site="Certificates" messageId={errorId} failure={error} />
           </div>
         )}
       </div>

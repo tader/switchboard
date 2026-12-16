@@ -54,6 +54,8 @@ try {
         if (mode === 'expired') return r.fulfill({ status: 401, json: { error: 'Sign in' } });
         return r.fulfill({ status: 500, json: { error: 'CANARY', diagnostic: fixtures[attempt++ ? 'independent' : 'reconnect'] } });
       }
+      if (path === '/api/admin/certificates/outbound' && mode === 'ca')
+        return r.fulfill({ status: 500, json: { error: 'CANARY', diagnostic: fixtures.gateway } });
       if (path === '/api/admin/plugins' && mode === 'offline') return r.abort();
       if (path === '/api/me' && ['login', 'signedOut'].includes(mode)) return r.fulfill({ status: 401, json: { error: 'Sign in' } });
       const json = {
@@ -137,6 +139,10 @@ try {
       await b.press('Enter');
       await p.getByText('Error report copied.', { exact: true }).first().waitFor();
       const text = await p.evaluate(() => navigator.clipboard.readText());
+      if (test === 'ca') {
+        assert.equal(JSON.parse(text).component, 'Certificates');
+        assert.equal(JSON.parse(text).correlationId, fixtures.gateway.correlationId);
+      }
       if (test === 'pluginUpdate') assert.equal(JSON.parse(text).correlationId, fixtures.gateway.correlationId);
       if (test === 'signedOut') assert.deepEqual(JSON.parse(text), fixtures.unmatched);
       if (test === 'root') assert.deepEqual(JSON.parse(text), fixtures.boundary);
@@ -217,6 +223,7 @@ try {
     await check('pluginRow', '/admin/plugins');
     await check('pluginUpdate', '/admin/plugins', () => p.getByText('Check for updates', { exact: true }).click());
     await check('peerRow', '/peers?peers-navigation.peer=peer&peers-navigation.detail=received');
+    await check('ca', '/admin/certificates');
     await check('amber', '/admin/updates');
     await check('boundary', '/docs');
     await check('root', '/connections');
