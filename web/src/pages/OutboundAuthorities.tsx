@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { api } from '../api';
 import { Alert, Button, CopyField, Dialog, Input, Tabs, Textarea } from '../components/ui';
 
@@ -40,7 +40,7 @@ const muted = 'text-zinc-600 dark:text-zinc-400';
 
 function Details({ entry: e }: { entry: Entry }) {
   return (
-    <dl className="space-y-2 break-all text-sm">
+    <dl className="space-y-2 [overflow-wrap:anywhere] text-sm">
       {Object.entries({
         Subject: e.subject,
         Issuer: e.issuer,
@@ -69,29 +69,57 @@ export function OutboundAuthorities() {
     [notice, setNotice] = useState('');
   const previous = useRef<HTMLElement | null>(null);
   const add = useRef<HTMLButtonElement>(null);
-  async function load() {
+  const retry = useRef<HTMLButtonElement>(null);
+  const reload = useRef<HTMLButtonElement>(null);
+  const [pending, setPending] = useState(false);
+  const [restore, setRestore] = useState(false);
+  async function load(message?: string) {
+    setPending(true);
+    setError('');
     try {
       setState(await api<State>(path));
-      setError('');
+      if (message) setNotice(message);
     } catch (e: any) {
       setState(undefined);
       setError(e.message);
+    } finally {
+      setPending(false);
+      if (message) setRestore(true);
     }
   }
   useEffect(() => {
     void load();
   }, []);
+  useEffect(() => {
+    if (!restore || pending || dialog) return;
+    setRestore(false);
+    if (document.activeElement !== document.body) return;
+    (retry.current ?? reload.current ?? add.current)?.focus();
+  }, [restore, pending, dialog]);
   function close(message?: string) {
     setDialog(undefined);
     if (message) {
-      setNotice(message);
-      void load();
+      void load(message);
+      return;
     }
     requestAnimationFrame(() => {
-      if (document.activeElement !== document.body) return;
-      if (!message && previous.current?.isConnected) previous.current.focus();
-      else add.current?.focus();
+      if (document.activeElement === document.body) previous.current?.focus();
     });
+  }
+  async function recover() {
+    setNotice('');
+    setError('');
+    setPending(true);
+    try {
+      const current = await api<State>(path + '/retry', { body: {} });
+      setState(current);
+      setNotice('Managed HTTPS is active.');
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setPending(false);
+      setRestore(true);
+    }
   }
   return (
     <section className="space-y-4 text-sm">
@@ -100,7 +128,7 @@ export function OutboundAuthorities() {
         <Button
           ref={add}
           variant="primary"
-          disabled={!state || state.paused || !!state.disabledReason}
+          disabled={pending || !state || state.paused || !!state.disabledReason}
           onClick={(event) => {
             previous.current = event.currentTarget;
             setNotice('');
@@ -113,33 +141,30 @@ export function OutboundAuthorities() {
       <p className={muted}>
         These authorities can verify HTTPS servers across all destinations for supported Switchboard clients.
       </p>
-      <div role="status">{notice || (!state && !error ? 'Loading authorities…' : '')}</div>
+      <div role="status">
+        {pending ? (state?.paused ? 'Checking HTTPS activation…' : 'Loading authorities…') : notice}
+      </div>
       {error && (
         <Alert>
-          {error} <Button onClick={load}>Reload</Button>
+          <p role="alert">{error}</p>
+          {!state && (
+            <Button ref={reload} disabled={pending} onClick={() => load('Authorities reloaded.')}>
+              Reload
+            </Button>
+          )}
         </Alert>
       )}
       {state?.disabledReason && <Alert tone="amber">{state.disabledReason}</Alert>}
       {state?.paused && (
         <Alert tone="amber">
-          <div className="space-y-2 break-all">
+          <div className="space-y-2">
             <p>Managed HTTPS is paused. The saved trust settings below are inactive.</p>
             {state.change && (
               <p>
-                Last change ({state.change.action}) · {state.change.fingerprint}
+                Last change ({state.change.action}) · <span className="break-all">{state.change.fingerprint}</span>
               </p>
             )}
-            <Button
-              onClick={async () => {
-                try {
-                  await api(path + '/retry', { body: {} });
-                  setNotice('Managed HTTPS is active.');
-                  await load();
-                } catch (e: any) {
-                  setError(e.message);
-                }
-              }}
-            >
+            <Button ref={retry} loading={pending} onClick={recover}>
               Retry activation
             </Button>
           </div>
@@ -157,7 +182,7 @@ export function OutboundAuthorities() {
           </p>
           {Date.parse(e.validTo) <= Date.now() && <Alert>Expired. This CA is inactive.</Alert>}
           <Button
-            disabled={state.paused || !!state.disabledReason}
+            disabled={pending || state.paused || !!state.disabledReason}
             onClick={(event) => {
               previous.current = event.currentTarget;
               setNotice('');
@@ -198,7 +223,20 @@ function TrustDialog({
     [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const cancel = useRef<HTMLButtonElement>(null),
-    summary = useRef<HTMLDivElement>(null);
+    summary = useRef<HTMLHeadingElement>(null);
+  const pemInput = useRef<HTMLTextAreaElement>(null);
+  const urlInput = useRef<HTMLInputElement>(null);
+  const errorTarget = useRef<HTMLDivElement>(null);
+  const warningId = useId();
+  const errorId = useId();
+  const focusSummary = useRef(false);
+  useEffect(() => {
+    if (error) (pemInput.current ?? urlInput.current ?? errorTarget.current)?.focus();
+    else if (review && focusSummary.current) {
+      focusSummary.current = false;
+      summary.current?.focus();
+    }
+  }, [error, review]);
   const controller = useRef<AbortController | null>(null);
   const selected = remove ?? review?.entries.find((e) => e.fingerprint === review.fingerprint);
   const privateKey = /PRIVATE KEY/i.test(value);
@@ -235,8 +273,8 @@ function TrustDialog({
         body: fingerprint ? { flow, review: review?.review, fingerprint } : { flow, [source]: value },
       });
       if (request.signal.aborted) return;
+      focusSummary.current = !fingerprint;
       setReview(fingerprint ? { ...review!, ...result } : result);
-      if (!fingerprint) requestAnimationFrame(() => summary.current?.focus());
     } catch (e: any) {
       if (!request.signal.aborted) {
         setReview(undefined);
@@ -318,11 +356,13 @@ function TrustDialog({
               </span>
               {source === 'pem' ? (
                 <Textarea
+                  ref={pemInput}
                   rows={5}
                   value={value}
                   disabled={saving}
                   spellCheck={false}
-                  aria-invalid={privateKey}
+                  aria-invalid={privateKey || !!error}
+                  aria-describedby={privateKey ? warningId : error ? errorId : undefined}
                   className="font-mono text-xs"
                   onChange={(e) => {
                     reset();
@@ -331,7 +371,10 @@ function TrustDialog({
                 />
               ) : (
                 <Input
+                  ref={urlInput}
                   type="url"
+                  aria-invalid={!!error}
+                  aria-describedby={error ? errorId : undefined}
                   value={value}
                   disabled={saving}
                   placeholder="https://service.example"
@@ -343,7 +386,9 @@ function TrustDialog({
               )}
             </label>
             {privateKey ? (
-              <Alert>Remove the private key. Only paste a public certificate.</Alert>
+              <div id={warningId} role="alert">
+                <Alert>Remove the private key. Only paste a public certificate.</Alert>
+              </div>
             ) : (
               <p className={muted}>
                 {source === 'pem'
@@ -364,12 +409,15 @@ function TrustDialog({
                   : ''}
             </div>
             {review && (
-              <div ref={summary} tabIndex={-1} className="space-y-3">
+              <div className="space-y-3">
+                <h3 ref={summary} tabIndex={-1} className="font-semibold">
+                  {source === 'pem' ? 'Certificate summary' : 'Certificate inspection results'}
+                </h3>
                 {source === 'url' && (
                   <fieldset disabled={saving} className="min-w-0 space-y-2">
                     <legend className="font-medium">Unverified peer chain</legend>
                     {review.entries.map((e) => (
-                      <label key={e.fingerprint} className="flex items-start gap-2 break-all py-1">
+                      <label key={e.fingerprint} className="flex items-start gap-2 [overflow-wrap:anywhere] py-1">
                         <input
                           type="radio"
                           name="issuer"
@@ -416,7 +464,7 @@ function TrustDialog({
           </>
         )}
         {error && (
-          <div role="alert">
+          <div id={errorId} ref={errorTarget} tabIndex={-1} role="alert">
             <Alert>{error}</Alert>
           </div>
         )}

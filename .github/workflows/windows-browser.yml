@@ -16,3 +16,18 @@ jobs:
         with: {node-version: '24'}
       - run: node --test test/authentication-browser-host.test.ts test/authentication-browser.test.ts
       - run: node scripts/rehearse-windows-browser.ts
+  outbound-ca:
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with: {node-version: '24.22.3'}
+      - run: npm ci
+      - run: npm ci --prefix web
+      - run: npm run build --prefix web
+      - run: node scripts/rehearse-outbound-ca.mjs
