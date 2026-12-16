@@ -386,6 +386,14 @@ const migrations: string[] = [
      consumed INTEGER NOT NULL DEFAULT 0
    );
    CREATE INDEX oauth_refresh_token_grant ON oauth_refresh_tokens(token_id);`,
+  `CREATE TABLE outbound_authorities (
+     fingerprint TEXT PRIMARY KEY, pem TEXT NOT NULL, approved_by TEXT NOT NULL, created_at INTEGER NOT NULL
+   );
+   CREATE TABLE outbound_changes (
+     revision INTEGER PRIMARY KEY, operation TEXT UNIQUE NOT NULL, action TEXT NOT NULL,
+     actor TEXT NOT NULL, fingerprint TEXT NOT NULL, created_at INTEGER NOT NULL,
+     activation TEXT NOT NULL DEFAULT 'pending', failed_at INTEGER, activated_at INTEGER
+   );`,
 ];
 
 export function initDb() {
