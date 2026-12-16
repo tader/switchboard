@@ -76,18 +76,16 @@ npm start
 
 **Optional GitHub rate-limit fallback.** If GitHub rate-limits **Plugins → Community**, create a [fine-grained personal access token](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens). For public plugins, choose **Public repositories** and leave permissions at their read-only defaults. No extra permissions are needed.
 
-Stop the server with Ctrl+C. In the same terminal, run this instead of `npm start` (requires Bash). Paste the token at the hidden prompt and press Enter. The value stays out of shell history and command arguments.
+Stop the server with Ctrl+C. In the same terminal, replace `xxx` with your token and restart. **Your shell may save the token in its history.** Disable history before entering a real token.
 
-```bash
-bash -c '
-  read -rsp "GitHub token: " SWITCHBOARD_PLUGIN_INSTALL_GITHUB_TOKEN || exit 1
-  echo
-  export SWITCHBOARD_PLUGIN_INSTALL_GITHUB_TOKEN
-  npm start
-'
+```sh
+export SWITCHBOARD_PLUGIN_INSTALL_GITHUB_TOKEN=xxx
+npm start
 ```
 
-The server reads the token at startup. Restart to change or remove it. In automatic mode, Switchboard tries anonymous access first. It retries rate-limited GitHub API requests with this token only for catalog browsing and new installs, including previews and dependencies. Plugin and server updates never use it.
+The server reads the token at startup. To remove it, stop the server, run `unset SWITCHBOARD_PLUGIN_INSTALL_GITHUB_TOKEN` in the same terminal and restart.
+
+In automatic mode, Switchboard tries anonymous access first. It retries rate-limited GitHub API requests with this token only for catalog browsing and new installs, including previews and dependencies. Plugin and server updates never use it.
 
 For private plugins or authenticated plugin updates, select a GitHub connection with read access to the repository, or set `SWITCHBOARD_GITHUB_TOKEN` at startup for server-wide plugin access. Automatic mode tries that broader token before saved connections on access failures. An explicit connection takes precedence over both tokens. Neither creates a GitHub service connection.
 
