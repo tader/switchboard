@@ -253,20 +253,20 @@ async function executeRemote(user: User, row: any, input: CallInput, method: str
   }
 }
 
-// The view dispatcher owns the single metadata-only audit event. Never replay a command.
-export async function viewRequest(user: User, id: string, input: CallInput, signal: AbortSignal, check: () => void, readOnly: boolean) {
+// For browser actions bound to an exact connection. Callers own auditing. Never replay a command.
+export async function boundRequest(user: User, id: string, input: CallInput, signal: AbortSignal, check: () => void, readOnly: boolean) {
   check();
   const loaded = loadConnection(user.id, id);
   const method = input.method.toUpperCase();
   if (loaded.conn.id !== id || !/^[A-Z]+$/.test(method) || (readOnly && !['GET', 'HEAD'].includes(method))) {
-    throw badRequest('Invalid view request');
+    throw badRequest('Invalid bound request');
   }
   const result = await executeLoaded(loaded, user, input, method, signal, check, readOnly ? 'read' : 'command');
   check();
   return result.response;
 }
 
-async function executeLoaded(loaded: ReturnType<typeof loadConnection>, user: User, input: CallInput, method: string, signal?: AbortSignal, beforeSend?: () => void, viewMode?: 'read' | 'command'): Promise<Executed> {
+async function executeLoaded(loaded: ReturnType<typeof loadConnection>, user: User, input: CallInput, method: string, signal?: AbortSignal, beforeSend?: () => void, boundMode?: 'read' | 'command'): Promise<Executed> {
   const { conn, service, method: auth } = loaded;
   const recovered = trackConnectionHealth(conn.id);
   const url = buildUrl(service, conn, input);
@@ -283,7 +283,7 @@ async function executeLoaded(loaded: ReturnType<typeof loadConnection>, user: Us
       const fresh = loadConnection(user.id, conn.id).conn;
       try {
         const result = await auth.authorize(req, fresh, { force, signal });
-        if (viewMode) beforeSend?.();
+        if (boundMode) beforeSend?.();
         authenticationRecovered(conn.id);
         if (result && result.credentials !== undefined) saveCredentials(conn.id, result.credentials);
       } catch (e: any) {
@@ -326,7 +326,7 @@ async function executeLoaded(loaded: ReturnType<typeof loadConnection>, user: Us
   };
 
   let result: Executed = await attempt(false);
-  if (viewMode !== 'command' && result.response.status === 401) {
+  if (boundMode !== 'command' && result.response.status === 401) {
     await result.response.body?.cancel();
     result = await attempt(true);
   }

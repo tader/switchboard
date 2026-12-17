@@ -1,5 +1,7 @@
 // Fixed vocabulary. Neither exception text nor provider data is a report field.
 export const sites = {
+  feedback: ['REPORT_ISSUE', 'PREPARE_OR_SUBMIT', 'Feedback', 'REPORT_FAILED'],
+  view: ['CONNECTION_VIEW', 'RENDER_OR_SUBMIT', 'ConnectionView', 'VIEW_FAILED'],
   reconnect: ['RECONNECT', 'COMPLETE_SIGN_IN', 'Connections', 'SIGN_IN_INCOMPLETE'],
   independent: ['MAKE_INDEPENDENT', 'COMPLETE_SIGN_IN', 'Connections', 'SIGN_IN_INCOMPLETE'],
   connect: ['CONNECT', 'COMPLETE_SIGN_IN', 'Connections', 'SIGN_IN_INCOMPLETE'],

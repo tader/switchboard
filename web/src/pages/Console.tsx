@@ -1,3 +1,4 @@
+import { ReportOrigin } from '../feedback';
 import { WebSocketConsole, WebSocketOperationReference } from './WebSocketConsole';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router';
@@ -321,12 +322,13 @@ export function Console() {
   );
 
   return (
-    <div className="flex h-full min-h-0">
+    <ReportOrigin.Provider value={connection ? `service:${connection.serviceId}` : undefined}>
+    <div data-report-origin={connection ? `service:${connection.serviceId}` : undefined} className="flex h-full min-h-0">
       {sideOpen && <div className="fixed inset-0 z-40 bg-zinc-950/40 lg:hidden" onClick={() => setSideOpen(false)} />}
       <aside aria-label="Console browser" className={cx('w-80 shrink-0 border-r border-zinc-200 bg-zinc-50 lg:static lg:block dark:border-zinc-800 dark:bg-zinc-900', sideOpen ? 'fixed inset-y-0 left-0 z-50 block max-w-[90vw]' : 'hidden')}>{sidebar}</aside>
       <section className="flex min-w-0 flex-1 flex-col">
-        {saved.error && <Alert site="Console" failure={saved.error} recovery={<Button onClick={saved.reload}>Retry</Button>} />}
-        {services.error && <Alert site="Console" failure={services.error} recovery={<Button onClick={services.reload}>Retry</Button>} />}
+        {saved.error && <Alert reportOrigin="core" site="Console" failure={saved.error} recovery={<Button onClick={saved.reload}>Retry</Button>} />}
+        {services.error && <Alert reportOrigin="core" site="Console" failure={services.error} recovery={<Button onClick={services.reload}>Retry</Button>} />}
         <div className="flex min-h-12 shrink-0 items-center gap-3 border-b border-zinc-200 px-3 py-2 sm:px-4 dark:border-zinc-800">
           <IconButton label="Browse" className="lg:hidden" onClick={() => setSideOpen(true)}><PanelLeft className="size-4" /></IconButton>
           <h1 className="text-[13px] font-semibold">Console</h1>
@@ -505,6 +507,7 @@ export function Console() {
         }}
       />
     </div>
+    </ReportOrigin.Provider>
   );
 }
 

@@ -28,7 +28,7 @@ class Boundary extends Component<{ children: ReactNode }> {
   }
   render() {
     return this.state.failed ? (
-      <Alert>
+      <Alert site="view">
         Unable to display this view.{' '}
         <Link className="underline" to="/connections">
           Back to Connections
@@ -53,7 +53,7 @@ function Workspace({ id, viewId }: { id: string; viewId: string }) {
   const view = connection?.views?.find(v => v.version === 1 && v.id === viewId);
   const navigate = useNavigate();
   return (
-    <div className="space-y-5">
+    <div data-report-origin={connection ? `service:${connection.serviceId}` : undefined} className="space-y-5">
       <nav className="flex flex-wrap items-center gap-2 text-sm" aria-label="Connection">
         <Link to="/connections" className="text-indigo-600 hover:underline dark:text-indigo-400">
           Connections
@@ -86,7 +86,7 @@ function Workspace({ id, viewId }: { id: string; viewId: string }) {
       {connections.loading ? (
         <Spinner className="size-5" />
       ) : !view || !connection ? (
-        <Alert>This connection view is unavailable. Check the connection and plugin.</Alert>
+        <Alert site="view">This connection view is unavailable. Check the connection and plugin.</Alert>
       ) : (
         <>
           <PageHeader
@@ -310,7 +310,7 @@ function Session({ name, path }: { name: string; path: string }) {
         {busy ? (page ? 'Working…' : 'Loading…') : dirty ? 'Unsaved changes' : ''}
       </div>
       {problem && (
-        <Alert>
+        <Alert site="view">
           <div className="flex items-center justify-between gap-2">
             {problem}
             <Button size="sm" onClick={reload} disabled={busy}>
@@ -320,7 +320,7 @@ function Session({ name, path }: { name: string; path: string }) {
         </Alert>
       )}
       {conflict && (
-        <Alert tone="amber">
+        <Alert site="view" tone="amber">
           <h2 className="font-semibold">This record changed. Compare the latest revision with your draft.</h2>
           {fields.map(f => (
             <div key={f.key} className="my-3">

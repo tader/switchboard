@@ -1,3 +1,4 @@
+import { openReport, pageOrigin, ReportOrigin } from '../feedback';
 import type { Site } from '../../../shared/reports';
 import { reportFor, reportScope, sessionScope, subscribeScope } from '../api';
 import {
@@ -5,7 +6,7 @@ import {
   useMemo, useSyncExternalStore, createContext, forwardRef, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, ChevronDown, Copy, Eye, EyeOff, Loader2, X } from 'lucide-react';
+import { MessageSquarePlus, Check, ChevronDown, Copy, Eye, EyeOff, Loader2, X } from 'lucide-react';
 import { copy, cx } from '../lib';
 
 export function Table({ children, label, layout = 'fixed' }: { children: ReactNode; label: string; layout?: 'fixed' | 'auto' }) {
@@ -189,15 +190,20 @@ export function Empty({ icon, title, children, action }: { icon?: ReactNode; tit
   );
 }
 
-export function ErrorReportAction({ site, failure, description, label = 'Operation failed' }: {
-  site: Site; failure?: unknown; description?: string; label?: string;
+export function ErrorReportAction({ site, failure, description, reportOrigin, label = 'Operation failed' }: {
+  site: Site; failure?: unknown; description?: string; label?: string; reportOrigin?: string;
 }) {
   const scope = useSyncExternalStore(subscribeScope, reportScope);
   const { text, id } = useMemo(() => reportFor(site, failure), [site, failure, scope]);
   const fallback = useId();
+  const origin = useContext(ReportOrigin);
   return <>
     {!description && <span className="sr-only" id={fallback}>{label}</span>}
-    <CopyReport key={`${scope}-${site}-${id ?? ''}`} text={text} description={description ?? fallback} />
+    <div className="flex flex-wrap items-start gap-x-2">
+      <CopyReport key={`${scope}-${site}-${id ?? ''}`} text={text} description={description ?? fallback} />
+      <Button size="sm" className="mt-1.5 min-h-[34px] pointer-coarse:min-h-11" aria-describedby={description ?? fallback}
+        onClick={() => openReport(reportOrigin ?? origin, text)}>Report bug</Button>
+    </div>
   </>;
 }
 
@@ -226,8 +232,8 @@ function CopyReport({ text, description }: { text: string; description: string }
   </div>;
 }
 
-export function Alert({ tone = 'red', children, className, site, failure, recovery, messageId }: {
-  site?: Site; failure?: unknown; recovery?: ReactNode; messageId?: string; tone?: 'red' | 'amber' | 'indigo'; children?: ReactNode; className?: string }) {
+export function Alert({ tone = 'red', children, className, site, failure, recovery, messageId, reportOrigin }: {
+  site?: Site; reportOrigin?: string; failure?: unknown; recovery?: ReactNode; messageId?: string; tone?: 'red' | 'amber' | 'indigo'; children?: ReactNode; className?: string }) {
   const id = useId();
   const tones = {
     red: 'bg-rose-50 text-rose-800 ring-rose-200 dark:bg-rose-500/10 dark:text-rose-200 dark:ring-rose-500/20',
@@ -238,7 +244,7 @@ export function Alert({ tone = 'red', children, className, site, failure, recove
     {site ? <>
       <div role="alert" id={messageId ?? id}>{children ?? (failure instanceof Error ? failure.message : String(failure ?? 'Operation failed'))}</div>
       {recovery}
-      <ErrorReportAction site={site} failure={failure} description={messageId ?? id} />
+      <ErrorReportAction reportOrigin={reportOrigin} site={site} failure={failure} description={messageId ?? id} />
     </> : <>{children}{recovery}</>}
   </div>;
 }
@@ -334,9 +340,11 @@ export function Tabs<T extends string>({ value, onChange, tabs, className }: { v
 // --- dialog ---
 
 export function Dialog({
-  open, onClose, title, description, children, footer, size = 'md',
-}: { open: boolean; onClose: () => void; title: ReactNode; description?: ReactNode; children?: ReactNode; footer?: ReactNode; size?: 'sm' | 'md' | 'lg' | 'xl' }) {
+  open, onClose, title, description, children, footer, size = 'md', reportOrigin, reporting,
+}: { open: boolean; reporting?: boolean; reportOrigin?: string; onClose: () => void; title: ReactNode; description?: ReactNode; children?: ReactNode; footer?: ReactNode; size?: 'sm' | 'md' | 'lg' | 'xl' }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const parentOrigin = useContext(ReportOrigin);
+  const origin = reportOrigin ?? parentOrigin;
   const titleId = useId();
   useLayoutEffect(() => {
     const d = ref.current;
@@ -349,6 +357,7 @@ export function Dialog({
   return createPortal(
     <dialog
       ref={ref}
+      data-reporting={reporting || undefined}
       aria-labelledby={titleId}
       onCancel={(e) => {
         e.preventDefault();
@@ -368,11 +377,12 @@ export function Dialog({
             <h2 id={titleId} className="text-base font-semibold">{title}</h2>
             {description && <p className="mt-0.5 text-[13px] text-zinc-500 dark:text-zinc-400">{description}</p>}
           </div>
+          {!reporting && <IconButton label="Give feedback" className="-mt-0.5" onClick={() => openReport(origin)}><MessageSquarePlus className="size-4" /></IconButton>}
           <IconButton label="Close" onClick={onClose} className="-mr-1.5 -mt-0.5">
             <X className="size-4" />
           </IconButton>
         </div>
-        {children && <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto px-5 pb-5 pt-1">{children}</div>}
+        {children && <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto px-5 pb-5 pt-1"><ReportOrigin.Provider value={origin}>{children}</ReportOrigin.Provider></div>}
         {footer && <div className="flex items-center justify-end gap-2 border-t border-zinc-100 bg-zinc-50/70 px-5 py-3 dark:border-zinc-800 dark:bg-zinc-950/40">{footer}</div>}
       </div>
     </dialog>,
@@ -507,11 +517,12 @@ interface Toast {
   site?: Site;
   failure?: unknown;
   origin: Element | null;
+  reportOrigin?: string;
   message: ReactNode;
   tone: 'success' | 'error' | 'info';
 }
 
-const ToastCtx = createContext<(message: ReactNode | Error, tone?: Toast['tone'], site?: Site, failure?: unknown, origin?: Element | null) => void>(() => {});
+const ToastCtx = createContext<(message: ReactNode | Error, tone?: Toast['tone'], site?: Site, failure?: unknown, origin?: Element | null, reportOrigin?: string) => void>(() => {});
 const ConfirmCtx = createContext<(o: ConfirmOptions) => Promise<boolean>>(async () => false);
 
 interface ConfirmOptions {
@@ -526,10 +537,10 @@ export function Providers({ children }: { children: ReactNode }) {
   const [confirmState, setConfirm] = useState<(ConfirmOptions & { resolve: (v: boolean) => void }) | null>(null);
   const scope = useSyncExternalStore(subscribeScope, sessionScope);
   useLayoutEffect(() => subscribeScope(() => setToasts([])), []);
-  const toast = useCallback((message: ReactNode | Error, tone: Toast['tone'] = 'success', site?: Site, failure?: unknown, origin = document.activeElement) => {
+  const toast = useCallback((message: ReactNode | Error, tone: Toast['tone'] = 'success', site?: Site, failure?: unknown, origin = document.activeElement, reportOrigin?: string) => {
     if (scope !== sessionScope() || (message instanceof Error && message.name === 'AbortError')) return;
     const id = Math.random();
-    const item = { id, tone, origin, message: message instanceof Error ? message.message : message,
+    const item = { id, tone, origin, reportOrigin: reportOrigin ?? pageOrigin(), message: message instanceof Error ? message.message : message,
       failure: failure ?? message, site };
     setToasts(t => [...t, item]);
     if (tone !== 'error') setTimeout(() => setToasts(t => t.filter(x => x.id !== id)), 3500);
@@ -571,7 +582,7 @@ export function Providers({ children }: { children: ReactNode }) {
         >
           {confirmState?.message && <div className="text-[13px] leading-relaxed text-zinc-600 dark:text-zinc-300">{confirmState.message}</div>}
         </Dialog>
-        <div className="pointer-events-none fixed bottom-4 right-4 z-[60] flex max-h-[85dvh] overflow-y-auto p-1 w-[min(380px,calc(100%-2rem))] flex-col gap-2">
+        <div className="pointer-events-none fixed bottom-14 right-4 z-[60] flex max-h-[calc(100dvh-5rem)] overflow-y-auto p-1 w-[min(380px,calc(100%-2rem))] flex-col gap-2">
           {toasts.filter(t => t.tone !== 'error' || t === errors[0]).map((t) => (
             <div
               key={t.id}
@@ -586,7 +597,7 @@ export function Providers({ children }: { children: ReactNode }) {
                 <div id={`toast-${t.id}`} role={t.tone === 'error' ? 'alert' : 'status'}>{t.message}</div>
                 {t.tone === 'error' && <>
                   {errors.length > 1 && <p className="text-xs">{errors.length - 1} more {errors.length === 2 ? 'error' : 'errors'}</p>}
-                  <ErrorReportAction site={t.site ?? 'list'} failure={t.failure} description={`toast-${t.id}`} />
+                  <ErrorReportAction site={t.site ?? 'list'} reportOrigin={t.reportOrigin} failure={t.failure} description={`toast-${t.id}`} />
                 </>}
               </div>
               <button className="flex size-8 items-center justify-center text-zinc-600 hover:text-zinc-700 dark:text-zinc-300" onClick={() => dismiss(t)} aria-label="Dismiss">

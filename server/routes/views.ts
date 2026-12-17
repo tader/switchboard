@@ -9,7 +9,7 @@ import { decrypt, encrypt, randomToken, sha256 } from '../crypto.ts';
 import { type ConnectionView, loadConnection } from '../connections.ts';
 import { effectiveConnectionPolicies } from '../connection-policies.ts';
 import { record } from '../audit.ts';
-import { viewRequest } from '../proxy.ts';
+import { boundRequest } from '../proxy.ts';
 import { commandBody, matches, parseOutcome, parseScreen, renderBody, viewLimit } from '../view-schema.ts';
 
 const registrations = new WeakMap<object, string>();
@@ -148,7 +148,7 @@ async function dispatch(c: Context<Env>, commandId?: string) {
       binding: Object.freeze({ id, serviceId: row.service_id, methodId: row.method_id, storageKey: identity }),
       signal,
       checkAccess,
-      request: input => viewRequest(user, id, input, signal, checkAccess, !command),
+      request: input => boundRequest(user, id, input, signal, checkAccess, !command),
     };
     const interrupted = new Promise<never>((_, reject) =>
       signal.addEventListener('abort', () => reject(new ViewError(504, 'view_interrupted')), { once: true }),

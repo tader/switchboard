@@ -148,6 +148,7 @@ export interface Service {
 }
 
 export interface Credential {
+  serviceId: string;
   id: string; name: string; kind: 'static' | 'oauth'; status: string; statusMessage: string | null; version: number;
   account: { id?: string; label: string } | null;
   connections: { id: string; name: string; serviceId: string; status: string; statusMessage?: string }[];

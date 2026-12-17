@@ -60,10 +60,10 @@ export function Connections() {
     const connection = connections.data?.find(c => c.id === landing?.connection && !c.readOnly);
     const service = services.data?.find(s => s.id === connection?.serviceId);
     if (landing && connection && service) {
-      if (landing.independent) toast('Sign-in failed. Open the connection’s actions and choose Make independent again.', 'error', 'independent', landing);
+      if (landing.independent) toast('Sign-in failed. Open the connection’s actions and choose Make independent again.', 'error', 'independent', landing, undefined, `service:${service.id}`);
       else setConnect({ service, connection, retryError: landing });
-    } else if (landing && !landing.connection) toast('Sign-in failed. Start again.', 'error', 'connect', landing);
-    else toast('Sign-in could not be completed. Start again.', 'error', 'unmatched');
+    } else if (landing && !landing.connection) toast('Sign-in failed. Start again.', 'error', 'connect', landing, undefined, 'unknown');
+    else toast('Sign-in could not be completed. Start again.', 'error', 'unmatched', undefined, undefined, 'unknown');
     setLanding(undefined);
   }, [landing, toast, connections.data, services.data, connections.loading, services.loading]);
 
@@ -120,7 +120,7 @@ export function Connections() {
       connections.setData((d) => d?.filter((x) => x.id !== c.id));
       toast(c.peer ? 'Local connection removed' : 'Disconnected');
     } catch (e: any) {
-      toast(e, 'error', 'Connections');
+      toast(e, 'error', 'Connections', e, undefined, `service:${c.serviceId}`);
     }
   };
 
@@ -142,7 +142,7 @@ export function Connections() {
     { label: c.credential?.kind === 'static' ? 'Rotate shared credential' : 'Reconnect', icon: <RefreshCw />, onSelect: () => c.credential?.kind === 'static' ? navigate(`/credentials?credential=${c.credential.id}`) : setConnect({ service, connection: c }), hidden: !service || c.readOnly },
     { label: 'Reconnect on owning Switchboard', icon: <RefreshCw />, onSelect: () => setPeerSignIn(c), hidden: !c.peer },
     { label: 'Manage credentials', icon: <KeyRound />, onSelect: () => navigate(`/credentials?connection=${c.id}`), hidden: c.readOnly || !c.reusable },
-    { label: 'Make independent', icon: <KeyRound />, onSelect: async () => { if (c.credential?.kind === 'oauth') setConnect({ service, connection: c, independent: true }); else { try { await api(`/connections/${c.id}/credential/independent`, { body: {} }); connections.reload(); } catch (e: any) { toast(e, 'error', 'Connections'); } } }, hidden: !c.credential || c.readOnly },
+    { label: 'Make independent', icon: <KeyRound />, onSelect: async () => { if (c.credential?.kind === 'oauth') setConnect({ service, connection: c, independent: true }); else { try { await api(`/connections/${c.id}/credential/independent`, { body: {} }); connections.reload(); } catch (e: any) { toast(e, 'error', 'Connections', e, undefined, `service:${c.serviceId}`); } } }, hidden: !c.credential || c.readOnly },
     'separator',
     { label: c.peer ? 'Remove local connection' : 'Disconnect', icon: <Trash2 />, onSelect: () => remove(c), danger: true, hidden: c.readOnly && !c.canRemove },
   ]} />;
@@ -233,7 +233,7 @@ export function Connections() {
                 <td className="hidden whitespace-nowrap text-xs tabular-nums text-zinc-500 md:table-cell" title={c.lastUsedAt ? new Date(c.lastUsedAt).toLocaleString() : undefined}>{c.lastUsedAt ? ago(c.lastUsedAt) : 'Never'}</td>
                 <td>{connectionMenu(c, service)}</td>
               </tr>
-                {c.status !== 'ok' && <tr><td colSpan={columns}><ErrorReportAction site="row" label="Connection error" /></td></tr>}
+                {c.status !== 'ok' && <tr><td colSpan={columns}><ErrorReportAction site="row" reportOrigin={`service:${c.serviceId}`} label="Connection error" /></td></tr>}
               </Fragment>;
             })}</tbody>
           </Table> : <div className="space-y-5">{byService.map(([serviceId, list]) => {
@@ -266,7 +266,7 @@ export function Connections() {
                 {reconnectButton(c, service)}
                 {c.status === 'unavailable' && <Badge tone="amber">Unavailable</Badge>}
                 {connectionMenu(c, service)}
-                {c.status !== 'ok' && <div className="w-full"><ErrorReportAction site="row" label="Connection error" /></div>}
+                {c.status !== 'ok' && <div className="w-full"><ErrorReportAction site="row" reportOrigin={`service:${c.serviceId}`} label="Connection error" /></div>}
               </li>)}</ul>
             </Card>;
           })}</div>}
@@ -546,6 +546,7 @@ export function ConnectDialog({
 
   return (
     <Dialog
+      reportOrigin={service ? `service:${service.id}` : undefined}
       open={open}
       onClose={close}
       size="md"
@@ -628,7 +629,7 @@ export function ConnectDialog({
               ))}
             </div>
           )}
-          {service.methods.length === 1 && method?.unavailable && <Alert tone="amber">{method.unavailable}</Alert>}
+          {service.methods.length === 1 && method?.unavailable && <Alert site="start" tone="amber">{method.unavailable}</Alert>}
           {showBrowser && <section className="space-y-2 text-[13px] [overflow-wrap:anywhere]">
             <h3 className="font-medium">{usesDeviceCode ? 'Approve sign-in in a browser' : 'Sign in with this browser'}</h3>
             <p className="text-zinc-600 dark:text-zinc-300">{usesDeviceCode

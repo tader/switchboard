@@ -48,7 +48,7 @@ export function Plugins() {
       await fn();
       if (done) toast(done);
     } catch (e: any) {
-      toast(e, 'error', 'Plugins');
+      toast(e, 'error', 'Plugins', e, undefined, `plugin:${id}`);
     } finally {
       setBusy(null);
       plugins.reload();
@@ -124,7 +124,7 @@ export function Plugins() {
         }
       />
       {updateErrors.length > 0 && <ul className="space-y-1">{updateErrors.map(item => (
-        <li key={item.id}><Alert site="update" failure={item}>{byId.get(item.id)?.name ?? item.id}: {item.error}</Alert></li>
+        <li key={item.id}><Alert reportOrigin={`plugin:${item.id}`} site="update" failure={item}>{byId.get(item.id)?.name ?? item.id}: {item.error}</Alert></li>
       ))}</ul>}
       {plugins.data?.filter(p => p.connectionPolicyNotice).map(p => <Alert key={p.id} tone="amber" className="mb-4"><p className="font-semibold">{p.name} writes paused after upgrade.</p><p>Review your connections and enable confirmed business writes where needed.</p><div className="mt-2 flex flex-wrap items-center gap-3"><Link className="font-medium underline underline-offset-4" to={`/admin/plugins/${encodeURIComponent(p.id)}/connections/${encodeURIComponent(p.connectionPolicyNotice!.serviceId)}/policies`}>Review {p.name} connections</Link><Button size="sm" disabled={busy === p.id} onClick={() => run(p.id, () => api(`/admin/plugins/${encodeURIComponent(p.id)}/connection-policy-notice/acknowledge`, { body: { version: p.connectionPolicyNotice!.version } }), 'Upgrade notice acknowledged')}>Acknowledge notice</Button></div></Alert>)}
       <Tabs value={tab} onChange={setTab} tabs={[{ value: 'installed', label: 'Installed' }, { value: 'community', label: 'Community' }]} className="mb-4" />
@@ -228,14 +228,14 @@ export function Plugins() {
                     />
                 </div></td>
               </tr>
-                {(p.status === 'error' || (!!p.error && p.status !== 'disabled')) && <tr><td colSpan={columns}><ErrorReportAction site="plugin" label="Plugin failed to load" /></td></tr>}
+                {(p.status === 'error' || (!!p.error && p.status !== 'disabled')) && <tr><td colSpan={columns}><ErrorReportAction site="plugin" reportOrigin={`plugin:${p.id}`} label="Plugin failed to load" /></td></tr>}
               </Fragment>
             );
           })}
           </tbody></Table>}
         </div>
       )}
-      <Dialog open={!!details} onClose={() => setDetails(null)} title={details?.name ?? 'Plugin'}>
+      <Dialog reportOrigin={details ? `plugin:${details.id}` : undefined} open={!!details} onClose={() => setDetails(null)} title={details?.name ?? 'Plugin'}>
         {details && <div className="space-y-3 text-[13px]">
           <p className="text-zinc-500">{details.description}</p>
           <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2">
@@ -289,7 +289,7 @@ function SettingsDialog({ plugin, onClose, onSaved }: { plugin: PluginInfo | nul
     }
   };
   return (
-    <Dialog open={!!plugin} onClose={onClose} title={`${plugin?.name} settings`} description="Shared by everyone using this plugin.">
+    <Dialog reportOrigin={plugin ? `plugin:${plugin.id}` : undefined} open={!!plugin} onClose={onClose} title={`${plugin?.name} settings`} description="Shared by everyone using this plugin.">
       {!data ? (
         error ? <Alert site="Plugins" failure={error} /> : <div className="flex justify-center py-8"><Spinner /></div>
       ) : (
@@ -316,7 +316,7 @@ function SettingsDialog({ plugin, onClose, onSaved }: { plugin: PluginInfo | nul
 function LogDialog({ plugin, onClose }: { plugin: PluginInfo | null; onClose: () => void }) {
   const detail = useResource(async () => (plugin ? api<PluginInfo>(`/admin/plugins/${plugin.id}`) : null), [plugin?.id]);
   return (
-    <Dialog open={!!plugin} onClose={onClose} title={`${plugin?.name} log`} description={detail.data?.loadedAt ? `Loaded ${ago(detail.data.loadedAt).toLowerCase()}` : undefined} size="lg">
+    <Dialog reportOrigin={plugin ? `plugin:${plugin.id}` : undefined} open={!!plugin} onClose={onClose} title={`${plugin?.name} log`} description={detail.data?.loadedAt ? `Loaded ${ago(detail.data.loadedAt).toLowerCase()}` : undefined} size="lg">
       {detail.error ? <Alert site="Plugins" failure={detail.error} /> : !detail.data ? (
         <div className="flex justify-center py-8">
           <Spinner />
