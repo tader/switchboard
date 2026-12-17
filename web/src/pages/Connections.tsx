@@ -15,6 +15,12 @@ import {
 } from '../components/ui';
 import { ago, cx, useResource } from '../lib';
 
+function ViewLink({ connection }: { connection: Connection }) {
+  const view = connection.views?.find(v => v.version === 1);
+  return view && <Link className="block truncate text-[13px] font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+    to={`/connections/${connection.id}/views/${view.id}`}>{view.title}</Link>;
+}
+
 export function Connections() {
   const { headerRef, columns } = useVisibleColumns();
   const toast = useToast();
@@ -124,6 +130,9 @@ export function Connections() {
   };
 
   const connectionMenu = (c: Connection, service?: Service) => <Menu trigger={p => <IconButton label={`Actions for ${c.name}`} {...p}><MoreHorizontal className="size-4" /></IconButton>} items={[
+    ...(c.views ?? []).filter(v => v.version === 1).map(v => ({
+      label: v.title, icon: <LayoutGrid />, onSelect: () => navigate(`/connections/${c.id}/views/${v.id}`),
+    })),
     { label: 'Open in console', icon: <SquareTerminal />, onSelect: () => navigate(`/console?connection=${c.id}`), disabled: c.status === 'unavailable' },
     { label: 'Activity', icon: <History />, onSelect: () => navigate(`/activity?connection=${c.id}`) },
     { label: 'Use from scripts', icon: <Code2 />, onSelect: () => setScripts(c) },
@@ -208,6 +217,7 @@ export function Connections() {
                     <Link to={`/console?connection=${c.id}`} className="truncate font-medium hover:text-indigo-600 dark:hover:text-indigo-400" title={c.name}>{c.name}</Link>
                     <AuthIndicator connection={c} service={service} />
                   </div>
+                  <ViewLink connection={c} />
                   <PeerConnectionName connection={c} />
                   <ConnectionPolicyStatus connection={c} service={service} unavailable={!!connections.error} />
                   {c.account?.label && c.account.label !== c.name && <div className="mt-0.5 truncate text-xs text-zinc-500" title={c.account.label}>{c.account.label}</div>}
@@ -241,6 +251,7 @@ export function Connections() {
                     <Link to={`/console?connection=${c.id}`} className="truncate font-medium hover:text-indigo-600 dark:hover:text-indigo-400">{c.account?.label ?? c.name}</Link>
                     {c.account?.label && c.account.label !== c.name && <code className="max-w-full truncate rounded bg-zinc-100 px-1.5 py-px font-mono text-[11.5px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">{c.name}</code>}
                   </div>
+                  <ViewLink connection={c} />
                   <PeerConnectionName connection={c} />
                   <ConnectionPolicyStatus connection={c} service={service} unavailable={!!connections.error} />
                   <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400">
@@ -285,7 +296,7 @@ export function Connections() {
         connection={rename}
         onClose={() => setRename(null)}
         onDone={(c) => {
-          connections.setData((d) => d?.map((x) => (x.id === c.id ? c : x)));
+          connections.setData((d) => d?.map((x) => (x.id === c.id ? { ...c, views: x.views } : x)));
           setRename(null);
         }}
       />

@@ -1,3 +1,4 @@
+import { validateViews } from '../view-schema.ts';
 import { admitContract, fenceContracts, retainUploadBinding } from '../contracts/admission.ts';
 import { browserProfileOwner, pluginBrowserProfiles, registerServiceProfiles, stopBrowserProfiles } from '../browser-profiles.ts';
 import { pluginConnectionPolicies } from '../connection-policies.ts';
@@ -287,6 +288,10 @@ class PluginManager {
       const services = instance.services ?? [];
       for (const s of services) {
         validateService(s);
+        if (s.views !== undefined) {
+          validateViews(s);
+          for (const view of s.views) if (view.version !== 1) this.log(p, 'warn', 'Unsupported connection view version');
+        }
         if(s.contracts)validateDefinition(s.contracts);
         const taken = this.services.get(s.id);
         if (taken && taken.pluginId !== id) throw new Error(`Service id "${s.id}" is already provided by plugin "${taken.pluginId}"`);
@@ -348,7 +353,7 @@ class PluginManager {
       dir: p.dir,
       dataDir,
       peer: hasConfiguredPeers(),
-      capabilities: { deviceQr: true, deviceUpdates: true, deviceBrowser: true, browserProfiles: true, freshLocalBrowserProfiles: true, ownerBootstrapPreflight: true, dedicatedWebSocketCommands: true },
+      capabilities: { connectionViews: 1, deviceQr: true, deviceUpdates: true, deviceBrowser: true, browserProfiles: true, freshLocalBrowserProfiles: true, ownerBootstrapPreflight: true, dedicatedWebSocketCommands: true },
       browserProfiles: pluginBrowserProfiles(p.id),
       connectionPolicies: pluginConnectionPolicies(p.id),
       mcp: { oauth: mcpOAuth },

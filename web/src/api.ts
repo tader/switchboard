@@ -157,6 +157,7 @@ export interface Credential {
 export interface BrowserProfile { id: string; name: string | null; connections: {id:string;name:string;serviceId:string}[] }
 
 export interface Connection {
+  views?: { id: string; title: string; version: 1 }[];
   connectionPolicyLabels?: ConnectionPolicy[];
   bindingRevision?: string;
   connectionPolicies?: Record<string, boolean>;

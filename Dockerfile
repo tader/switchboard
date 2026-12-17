@@ -4,6 +4,7 @@ COPY web/package.json web/package-lock.json ./
 RUN npm ci
 COPY web ./
 COPY shared /shared
+COPY server/plugins/api.ts /server/plugins/api.ts
 COPY package.json /package.json
 RUN npm run build
 

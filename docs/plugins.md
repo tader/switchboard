@@ -260,6 +260,79 @@ Finite commands may declare `dedicatedSession: true` to use a quota-managed sess
 
 Command operations may declare `rest: { method: 'GET' | 'POST' | 'PUT', path: '/relative/path' }`. Core serves these under `/api/connections/:ref/plugin`, executing the command through its managed WebSocket adapter and returning its result directly as JSON. GET bindings require `readOnlyHint: true`. Paths must be unique per method and contain lowercase letters, digits, slashes, or hyphens. GET query arguments are validated against the input schema (boolean values are decoded); POST/PUT accept the argument object as JSON. Core generates `/plugin/openapi.json` from the operation schemas. These features currently require local connections.
 
+## Connection views
+
+A service can add pages to its local HTTP connections with `ServiceDefinition.views`. The first view appears on the connection. The actions menu lists every view. Only the owner can open one, from a signed-in session on the regular web listener. API tokens, peer shares, public sharing links and MCP clients have no access to these pages or their commands.
+
+Check `ctx.capabilities?.connectionViews === 1` before attaching the views. Keep the service usable without them on older hosts. Set `methods` on a view to offer it only for selected sign-in method IDs. Use stable lowercase IDs for views and commands, starting with a letter or digit and containing only letters, digits, dots, underscores or dashes.
+
+### An editable record
+
+This example uses a service's own store. Its `load` method reads by binding key. Its `replace` method must compare the supplied revision and write atomically, returning the current record on conflict.
+
+```ts
+import type { ConnectionViewDefinition, ViewSchema } from './types/api.d.ts';
+
+const empty: ViewSchema = { type: 'object', additionalProperties: false, properties: {} };
+const notes: ConnectionViewDefinition = {
+  id: 'notes', version: 1, title: 'Notes', querySchema: empty,
+  async render(_, ctx) {
+    const { body, revision } = await store.load(ctx.binding.storageKey);
+    return {
+      kind: 'form', key: 'note', title: 'Connection note',
+      fields: [{ key: 'body', label: 'Body', type: 'markdown', value: body }],
+      tools: [{ kind: 'preview', field: 'body' }, { kind: 'diff', field: 'body' }],
+      actions: [{
+        kind: 'submit', command: 'save', label: 'Save',
+        args: { revision }, fields: ['body'],
+      }],
+    };
+  },
+  commands: {
+    save: {
+      inputSchema: {
+        ...empty, required: ['revision', 'body'],
+        properties: { revision: { type: 'string' }, body: { type: 'string' } },
+      },
+      async run({ body, revision }, ctx) {
+        if (!String(body).trim()) return { kind: 'invalid', errors: { body: 'Enter a note' } };
+        ctx.checkAccess();
+        const result = await store.replace(ctx.binding.storageKey, revision, body, ctx.intentId);
+        if (!result.saved) return {
+          kind: 'conflict', latest: { revision: result.revision, values: { body: result.body } },
+        };
+        return { kind: 'saved', next: {} };
+      },
+    },
+  },
+};
+// On the service definition
+// views: ctx.capabilities?.connectionViews === 1 ? [notes] : undefined
+```
+
+### Screens and actions
+
+Return a `ViewScreen` from the side-effect-free `render(query, ctx)` handler. An empty query opens the root. The host renders all controls. Supply plain data only. Project only safe fields, including in validation errors and conflicts. Never return credentials, raw provider responses or private server settings.
+
+| Component | How to use it |
+| --- | --- |
+| `stack`, `tabs`, `split` | Compose `children`, named tabs with `key`, `title` and `content`, or a collection `list` with a `detail` screen. |
+| `collection` | Give each row an `id`, `title` and `query`. Set `selected` to the current ID. Search filters titles locally unless you supply `search: { key, query }`. Use `previous` and `next` queries for paging. |
+| `properties`, `text`, `notice` | Show label/value items, text or a message with an optional `info` or `warning` tone. |
+| `form` | One form per screen. Field types are `text`, `multiline`, `markdown`, `select` and `toggle`. Reference fields in `tools` for local previews and comparisons. |
+| `preview`, `diff` | Display literal `text` with headings and list items, or compare `before` and `after`. HTML, images and links stay inert. Large inputs fall back to plain text. |
+| `navigate`, `submit` | Supply a label and either a new query or a named command with `args`. Form submissions include only the listed `fields`. Static and field keys must be distinct. |
+
+Queries and command inputs use a closed object schema. Declare up to 64 scalar properties of type `string`, `boolean`, `number` or `integer`. Optional constraints include `required`, `enum` and string lengths (`minLength`, `maxLength`). No nested inputs or schema references. Limit screens to eight component levels, 200 components and 100 rows per collection. Text fields allow 256 KiB and each message allows 1 MiB. Handlers have 30 seconds.
+
+### Commands and access
+
+- Treat all arguments as untrusted, even static values. Resolve each target inside the current binding. The opaque `binding.storageKey` changes when the account or target binding changes. The plugin owns storage, cleanup and retention.
+- Set `policy` to a declared connection policy key for an administrator-controlled operation. Use `confirm: { title, accept }` for a confirmation dialog. Enforce business rules in the handler even if the screen omits a button.
+- Use `ctx.request` for requests with connection authorization and host checks. Render handlers can send GET and HEAD only. Commands receive no automatic authentication retry. Honor `ctx.signal` and call `ctx.checkAccess()` after awaits and just before each local effect.
+- Return `saved` with the next query, `invalid` with field errors, `conflict` with the latest form values and revision, or `uncertain` when completion is unknown. Use a string `revision` argument for explicit draft reconciliation. Recheck that revision atomically on every save. For irreversible effects, deduplicate by binding, command and `intentId` and reject reused IDs with different input.
+- Activity records the view, operation, status and duration. Nested requests do not create separate payload logs. Keep private data out of plugin logs and errors.
+
 ## Reusable credentials
 
 Credentials remain server-side and are injected into proxy requests, never returned to API clients. Auth methods may declare `reusable` with a versioned `format`, `kind` (`static` or `oauth`), authority/client `context(config)`, and a `validate(connection)` hook. Static methods can implement `prepare(config, previous)` for rotation. `exportCredentials`/`importCredentials` map native bundles to one canonical encrypted format; matching field names alone do not establish compatibility.
