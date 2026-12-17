@@ -5,7 +5,7 @@ import { Hono } from 'hono';
 import { requireUser, requireAdmin, type Env } from '../auth.ts';
 import { HttpError } from '../http.ts';
 import { config } from '../config.ts';
-import { bindTarget, eligible, runningBuild, selectTarget, type Channel, type Target } from './releases.ts';
+import { bindTarget, eligible, isDevelopmentVersion, runningBuild, selectTarget, type Build, type Channel, type Target } from './releases.ts';
 
 export const protocol = 1;
 export function ensureUpdateIdentity() {
@@ -18,7 +18,34 @@ const file = () => path.join(config.dataDir, 'update-control.json');
 const hash = (s: string) => createHash('sha256').update(s).digest('hex');
 export interface Job { id: string; target: Target; state: string; createdAt: number; cancel?: boolean; error?: string; durations?: Record<string, number> }
 interface State { channel?: Channel; enrollment?: { hash: string; expires: number }; tokenHash?: string; paired?: { instance: string; mode: string; protocol: number; seen: number; sourceBuild?: boolean }; checkedAt?: number; attemptedAt?: number; target?: Target; error?: string; job?: Job }
-function read(): State { try { return JSON.parse(fs.readFileSync(file(), 'utf8')); } catch (e: any) { if (e.code === 'ENOENT') return {}; throw new Error('Updater state could not be read; owner recovery is required'); } }
+function channelFor(build: Build, saved?: Channel): Channel {
+  if (build.mode === 'runtime') return 'stable';
+  return saved ?? (isDevelopmentVersion(build.version) ? 'development' : 'stable');
+}
+function read(): State {
+  try {
+    const saved = JSON.parse(fs.readFileSync(file(), 'utf8'));
+    const implicitAlpha = !saved.channel && saved.attemptedAt && channelFor(runningBuild()) === 'development';
+    if (implicitAlpha || saved.channel === 'validated-main' || saved.target?.channel === 'validated-main') {
+      // Refresh immediately. Do not disturb a queued job or its recovery journal.
+      if (implicitAlpha || saved.channel === 'validated-main') saved.channel = 'development';
+      delete saved.target;
+      delete saved.checkedAt;
+      delete saved.attemptedAt;
+      delete saved.error;
+    }
+    return saved;
+  } catch (e: any) {
+    if (e.code === 'ENOENT') return {};
+    throw new Error('Updater state could not be read; owner recovery is required');
+  }
+}
+function queue(target: Target): Job {
+  // Protocol 1 updaters only accept the original channel names. Persist the
+  // same job they receive so recovery can compare it against the snapshot.
+  const pinned: Target = target.channel === 'development' ? { ...target, channel: 'validated-main' } : target;
+  return { id: randomBytes(16).toString('hex'), target: pinned, state: 'queued', createdAt: Date.now() };
+}
 function write(s: State) {
   const tmp = `${file()}.tmp`, fd = fs.openSync(tmp, 'w', 0o600);
   try { fs.writeFileSync(fd, JSON.stringify(s)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
@@ -32,8 +59,16 @@ async function check(force = false) {
   const s = read();
   if (!force && s.attemptedAt && Date.now() - s.attemptedAt < 86400_000) return;
   checking = (async () => {
-    try { const build = runningBuild(); const target = await bindTarget(build, await selectTarget(s.channel ?? 'stable', build.mode, fetch, s.paired?.sourceBuild)); const current = read(); write({ ...current, target, checkedAt: Date.now(), attemptedAt: Date.now(), error: undefined }); }
-    catch { write({ ...read(), target: undefined, attemptedAt: Date.now(), error: 'No compatible upgrade could be verified. The release may lack gated startup, its artifacts may still be publishing, or the release service may be unavailable.' }); }
+    const build = runningBuild();
+    const channel = channelFor(build, s.channel);
+    try {
+      const selected = await selectTarget(channel, build.mode, fetch, s.paired?.sourceBuild);
+      const target = await bindTarget(build, selected);
+      const now = Date.now();
+      write({ ...read(), channel, target, checkedAt: now, attemptedAt: now, error: undefined });
+    } catch {
+      write({ ...read(), channel, target: undefined, attemptedAt: Date.now(), error: 'No compatible upgrade could be verified. The release may lack gated startup, its artifacts may still be publishing, or the release service may be unavailable.' });
+    }
   })().finally(() => { checking = undefined; });
   return checking;
 }
@@ -42,10 +77,21 @@ export const updates = new Hono<Env>();
 updates.use('*', requireUser, requireAdmin);
 updates.get('/', c => {
   const s = read(), build = runningBuild();
-  return c.json({ build, channel: s.channel ?? 'stable', checkedAt: s.checkedAt, error: s.error, target: s.target, eligible: !!s.target && eligible(build, s.target), paired: !!s.paired && s.paired.protocol === protocol && Date.now() - s.paired.seen < 30_000 && s.paired.mode === build.mode, job: s.job });
+  return c.json({ build, channel: channelFor(build, s.channel), checkedAt: s.checkedAt, error: s.error, target: s.target, eligible: !!s.target && eligible(build, s.target), paired: !!s.paired && s.paired.protocol === protocol && Date.now() - s.paired.seen < 30_000 && s.paired.mode === build.mode, job: s.job });
 });
 updates.post('/check', async c => { await check(true); return c.json({ ok: true }); });
-updates.put('/channel', async c => { if (checking) await checking; const { channel } = await c.req.json(); if (!['stable', 'validated-main'].includes(channel)) throw new HttpError(400, 'Invalid channel'); const s = read(); if (s.job && !terminal(s.job.state)) throw new HttpError(409, 'An upgrade is active'); write({ ...s, channel, target: undefined, attemptedAt: undefined }); await check(true); return c.json({ ok: true }); });
+updates.put('/channel', async c => {
+  const request = await c.req.json();
+  const channel = request.channel === 'validated-main' ? 'development' : request.channel;
+  if (channel !== 'stable' && channel !== 'development') throw new HttpError(400, 'Invalid channel');
+  if (channel === 'development' && runningBuild().mode === 'runtime') throw new HttpError(400, 'Prepared runtimes require stable releases');
+  if (checking) await checking;
+  const s = read();
+  if (s.job && !terminal(s.job.state)) throw new HttpError(409, 'An upgrade is active');
+  write({ ...s, channel, target: undefined, checkedAt: undefined, attemptedAt: undefined });
+  await check(true);
+  return c.json({ ok: true });
+});
 updates.post('/enrollment', c => {
   const s = read(); if (s.job && !terminal(s.job.state)) throw new HttpError(409, 'An upgrade is active');
   const code = randomBytes(32).toString('base64url'); write({ ...s, enrollment: { hash: hash(code), expires: Date.now() + 600_000 } }); return c.json({ code, expiresAt: Date.now() + 600_000 });
@@ -58,7 +104,7 @@ updates.post('/jobs', c => {
   if (!s.paired || s.paired.protocol !== protocol || s.paired.mode !== build.mode || Date.now() - s.paired.seen > 30_000) throw new HttpError(409, 'A compatible updater must be online');
   if (s.job?.state === 'recovery-required') throw new HttpError(409, 'Owner recovery is required before another upgrade');
   if (!s.target || !s.checkedAt || Date.now() - s.checkedAt > 86400_000 || !eligible(build, s.target)) throw new HttpError(409, 'No verified upgrade is available for this build');
-  s.job = { id: randomBytes(16).toString('hex'), target: s.target, state: 'queued', createdAt: Date.now() }; write(s); return c.json(s.job, 202);
+  s.job = queue(s.target); write(s); return c.json(s.job, 202);
 });
 updates.post('/jobs/cancel', c => { const s = read(); if (!s.job || !['queued', 'preparing'].includes(s.job.state)) throw new HttpError(409, 'Cutover has started; cancellation is unavailable'); s.job.cancel = true; if (s.job.state === 'queued') s.job.state = 'cancelled'; write(s); return c.json({ ok: true }); });
 
@@ -105,7 +151,7 @@ export async function localUpdateControl(action: string) {
   if (action === 'update') {
     const s = read(), build = runningBuild();
     if (!s.paired || Date.now() - s.paired.seen > 30_000 || s.job && !terminal(s.job.state) || s.job?.state === 'recovery-required' || !s.target || !s.checkedAt || Date.now() - s.checkedAt > 86400_000 || !eligible(build, s.target)) throw Error('No verified upgrade available');
-    s.job = { id: randomBytes(16).toString('hex'), target: s.target, state: 'queued', createdAt: Date.now() }; write(s); return { ok: true };
+    s.job = queue(s.target); write(s); return { ok: true };
   }
   throw Error('Unsupported local manager action');
 }

@@ -134,7 +134,9 @@ The original checkout and local changes are preserved. Future releases are prepa
 
 Preparation downloads or builds while the current server keeps running. During cutover, service requests pause and long-lived streams disconnect. A full backup and restart cause an interruption; its duration depends on your data size and storage. **Cancel preparation** is available until cutover begins. Requests to services are never automatically replayed.
 
-**Validated main** is an optional development channel for checkout and Compose installations. It follows newer compatible development commits after upstream CI has passed. The macOS app uses prepared stable releases.
+For Docker Compose and Git checkouts, choose **Development releases** to check for published alpha versions. Review the release notes before installing. The server checks daily and waits for you to approve each upgrade. Compose uses the exact image digest for that release unless you build from source.
+
+An existing **Validated main** selection moves to **Development releases** automatically. A new alpha installation also starts on this channel. Choose **Stable releases** to wait for a newer stable version without downgrading. The macOS app uses prepared stable releases.
 
 Custom builds, local source changes, unknown revisions and releases whose artifacts are still publishing can prevent managed upgrades. A failed check preserves the last successful check time; it does not mean the server is up to date.
 

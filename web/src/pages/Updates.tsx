@@ -7,7 +7,7 @@ import { ago, cx } from '../lib';
 
 interface Status {
   build: { version: string; revision: string | null; mode: string; custom: boolean };
-  channel: 'stable' | 'validated-main'; checkedAt?: number; error?: string; eligible: boolean; paired: boolean;
+  channel: 'stable' | 'development'; checkedAt?: number; error?: string; eligible: boolean; paired: boolean;
   target?: { version: string; revision: string; notes: string; url: string };
   job?: { id: string; state: string; cancel?: boolean; error?: string; durations?: Record<string, number> };
 }
@@ -83,17 +83,17 @@ export function Updates() {
                 </div>
                 <dl className="mt-6 grid grid-cols-1 gap-5 sm:grid-cols-2">
                   <div><dt className="text-xs font-medium text-zinc-600 dark:text-zinc-400">Installed version</dt><dd className="mt-1 text-3xl font-semibold tracking-tight tabular-nums break-words">{status.build.version}</dd><dd className="mt-2"><Badge>{modes[status.build.mode] ?? status.build.mode}</Badge></dd></div>
-                  {status.target && <div><dt className="text-xs font-medium text-zinc-600 dark:text-zinc-400">{status.eligible ? 'Available version' : 'Latest checked version'}</dt><dd className={cx('mt-1 text-3xl font-semibold tracking-tight tabular-nums break-words', status.eligible && 'text-indigo-600 dark:text-indigo-400')}>{status.target.version}</dd><dd className="mt-2 text-sm"><a href={status.target.url} target="_blank" rel="noreferrer" className={link}>{status.channel === 'validated-main' ? 'View commit' : 'View release'}</a></dd></div>}
+                  {status.target && <div><dt className="text-xs font-medium text-zinc-600 dark:text-zinc-400">{status.eligible ? 'Available version' : 'Latest checked version'}</dt><dd className={cx('mt-1 text-3xl font-semibold tracking-tight tabular-nums break-words', status.eligible && 'text-indigo-600 dark:text-indigo-400')}>{status.target.version}</dd><dd className="mt-2 text-sm"><a href={status.target.url} target="_blank" rel="noreferrer" className={link}>View release</a></dd></div>}
                 </dl>
               </div>
               <div className="space-y-4 p-5 sm:p-6">
                 <div className="max-w-xs space-y-1.5"><label htmlFor="release-channel" className="block text-sm font-medium">Release channel</label>
                   <Select id="release-channel" value={status.channel} disabled={busy || active || offline} onChange={async e => {
                     const channel = e.target.value;
-                    if (channel === 'validated-main' && !await confirm({ title: 'Use validated main?', message: 'Follow development commits after CI passes. Stable releases are recommended for everyday use.', confirm: 'Use validated main' })) return;
+                    if (channel === 'development' && !await confirm({ title: 'Use development releases?', message: 'Check for published alpha releases. They may be less reliable. You still choose when to install an update.', confirm: 'Use development releases' })) return;
                     await act('channel', { channel }, 'PUT');
-                  }}><option value="stable">Stable releases</option><option value="validated-main" disabled={status.build.mode === 'runtime'}>Validated main</option></Select>
-                  <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">{status.build.mode === 'runtime' ? 'The macOS app uses prepared stable releases.' : status.channel === 'stable' ? 'Recommended for everyday use.' : 'Development commits that have passed upstream CI.'}</p>
+                  }}><option value="stable">Stable releases</option><option value="development" disabled={status.build.mode === 'runtime'}>Development releases</option></Select>
+                  <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">{status.build.mode === 'runtime' ? 'The macOS app uses prepared stable releases.' : status.channel === 'stable' ? 'Recommended for everyday use.' : 'Published alpha releases. Switching back to stable waits for a newer stable version.'}</p>
                 </div>
                 {status.error && <Alert site="Updates" tone="amber">{status.error}</Alert>}
                 {status.build.custom && <Alert tone="amber">This build is custom or has an unknown revision. Follow the setup guide to adopt a supported installation while preserving your data.</Alert>}

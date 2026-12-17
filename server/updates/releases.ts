@@ -6,9 +6,9 @@ import { config } from '../config.ts';
 
 export const UPSTREAM = 'tader/switchboard';
 export const IMAGE = `ghcr.io/${UPSTREAM}`;
-export type Channel = 'stable' | 'validated-main';
+export type Channel = 'stable' | 'development';
 export interface Build { version: string; revision: string | null; mode: 'checkout' | 'compose' | 'runtime' | 'unmanaged'; custom: boolean }
-export interface Target { version: string; revision: string; channel: Channel; notes: string; url: string; baseRevision?: string; protocol: 1; image?: string; runtime?: { origin: string; version: string; revision: string; protocol: number; platform: string; arch: string; archive: string; sha256: string } }
+export interface Target { version: string; revision: string; channel: Channel | 'validated-main'; notes: string; url: string; baseRevision?: string; protocol: 1; image?: string; runtime?: { origin: string; version: string; revision: string; protocol: number; platform: string; arch: string; archive: string; sha256: string } }
 function detectBuild(): Build {
   const version = JSON.parse(fs.readFileSync(path.join(config.root, 'package.json'), 'utf8')).version;
   try {
@@ -54,31 +54,45 @@ export async function imageDigest(revision: string, fetcher: typeof fetch = fetc
   if (!r.ok || !digest || !/^sha256:[a-f0-9]{64}$/.test(digest)) throw Error('Published release image is not ready yet');
   return `${IMAGE}@${digest}`;
 }
+export function isDevelopmentVersion(version: string): boolean {
+  return /^\d+\.\d+\.\d+-alpha\.\d+$/.test(version) && semver.valid(version) === version;
+}
+
 export function eligible(build: Build, target: Target): boolean {
   if (build.custom || !build.revision || !semver.valid(build.version) || !semver.valid(target.version)) return false;
-  return target.protocol === 1 && target.baseRevision === build.revision && target.revision !== build.revision && (target.channel === 'stable' ? semver.gt(target.version, build.version) : semver.gte(target.version, build.version));
+  return target.protocol === 1 && target.baseRevision === build.revision && target.revision !== build.revision &&
+    semver.gt(target.version, build.version) &&
+    (target.channel === 'stable' ? !semver.prerelease(target.version) : target.channel === 'development' && isDevelopmentVersion(target.version));
 }
-export async function selectTarget(channel: Channel, mode: Build['mode'], fetcher: typeof fetch = fetch, sourceBuild = false): Promise<Target> {
-  if (mode === 'runtime' && channel !== 'stable') throw Error('Prepared runtimes require stable releases');
-  let revision: string, version: string, notes = '', url: string;
-  if (channel === 'stable') {
-    const release = await github('releases/latest', fetcher);
-    if (release.draft || release.prerelease || !/^v\d+\.\d+\.\d+$/.test(release.tag_name)) throw Error('No stable release is ready');
-    const commit = await github(`commits/${release.tag_name}`, fetcher);
-    revision = commit.sha; version = release.tag_name.slice(1); notes = String(release.body ?? '').slice(0, 40_000);
-    url = `https://github.com/${UPSTREAM}/releases/tag/v${version}`;
-  } else {
-    const commit = await github('commits/main', fetcher); revision = commit.sha;
-    // Require the complete workflow, including image publishing, for this exact revision.
-    const runs = await github(`actions/workflows/check.yml/runs?head_sha=${revision}&event=push&status=success&per_page=10`, fetcher);
-    if (!runs.workflow_runs?.some((r: any) => r.head_sha === revision && r.conclusion === 'success' && r.head_branch === 'main')) throw Error('Main has not completed validation');
-    version = ''; url = `https://github.com/${UPSTREAM}/commit/${revision}`;
+
+interface Release { tag_name: string; draft: boolean; prerelease: boolean; body?: string }
+async function developmentRelease(fetcher: typeof fetch): Promise<Release> {
+  // A slow build can publish after a newer alpha. Order by numeric version.
+  for (let page = 1; page <= 5; page++) {
+    const releases: Release[] = await github(`releases?per_page=100&page=${page}`, fetcher);
+    const latest = releases.filter(r => r.draft === false && r.prerelease === true &&
+      typeof r.tag_name === 'string' && r.tag_name.startsWith('v') && isDevelopmentVersion(r.tag_name.slice(1)))
+      .sort((a, b) => semver.rcompare(a.tag_name, b.tag_name))[0];
+    if (latest) return latest;
+    if (releases.length < 100) break;
   }
+  throw Error('No development release is ready');
+}
+
+export async function selectTarget(channel: Channel, mode: Build['mode'], fetcher: typeof fetch = fetch, sourceBuild = false): Promise<Target> {
+  if (channel !== 'development' && channel !== 'stable') throw Error('Invalid release channel');
+  if (mode === 'runtime' && channel !== 'stable') throw Error('Prepared runtimes require stable releases');
+  const release: Release = channel === 'development' ? await developmentRelease(fetcher) : await github('releases/latest', fetcher);
+  if (channel === 'stable' && (release.draft || release.prerelease || !/^v\d+\.\d+\.\d+$/.test(release.tag_name))) throw Error('No stable release is ready');
+  const { sha: revision } = await github(`commits/${release.tag_name}`, fetcher);
+  const version = release.tag_name.slice(1);
+  const notes = String(release.body ?? '').slice(0, 40_000);
+  const url = `https://github.com/${UPSTREAM}/releases/tag/${release.tag_name}`;
   if (!/^[a-f0-9]{40}$/.test(revision)) throw Error('Invalid release revision');
   const file = await github(`contents/package.json?ref=${revision}`, fetcher);
   const pkg = JSON.parse(Buffer.from(file.content, 'base64').toString());
   if (pkg.managedUpgradeProtocol !== 1) throw Error('This release does not support gated managed startup; use a compatible release');
-  if (!semver.valid(pkg.version) || (version && pkg.version !== version)) throw Error('Release version does not match its source');
+  if (!semver.valid(pkg.version) || pkg.version !== version) throw Error('Release version does not match its source');
   const target: Target = { version: pkg.version, revision, channel, notes, url, protocol: 1 };
   if (mode === 'runtime') {
     const response = await fetcher(`https://github.com/${UPSTREAM}/releases/download/v${target.version}/runtime-${process.platform}-${process.arch}.json`, { signal: AbortSignal.timeout(20_000) });
@@ -91,10 +105,38 @@ export async function selectTarget(channel: Channel, mode: Build['mode'], fetche
   return target;
 }
 
+interface ReleaseFile { filename: string; status: string; changes: number; patch?: string }
+function versionChange(file: ReleaseFile, version: string): boolean {
+  const count = file.filename === 'package.json' ? 1 : 2;
+  const lines = file.patch?.split('\n').filter(line => /^[+-]/.test(line));
+  if (file.status !== 'modified' || file.changes !== 2 * count || lines?.length !== file.changes) return false;
+  const added = lines.filter(line => line.startsWith('+'));
+  const removed = lines.filter(line => line.startsWith('-'));
+  return added.length === count && added.every(line => line.slice(1).trim() === `"version": "${version}",`) &&
+    removed.every(line => /^-\s*"version": "\d+\.\d+\.\d+",$/.test(line));
+}
+
+// Each alpha is a version-only commit off main. Only unwrap the exact upstream
+// tag of the running build, and keep the installed SHA for the cutover check.
+async function sourceRevision(build: Build, revision: string, fetcher: typeof fetch): Promise<string> {
+  if (!isDevelopmentVersion(build.version)) return revision;
+  const commit = await github(`commits/v${build.version}`, fetcher);
+  const parent = commit.parents?.[0]?.sha;
+  if (commit.sha !== revision || commit.parents?.length !== 1 || !/^[a-f0-9]{40}$/.test(parent) ||
+      commit.files?.length !== 2 || !['package.json', 'package-lock.json'].every(name =>
+        commit.files.some((file: ReleaseFile) => file.filename === name && versionChange(file, build.version)))) {
+    throw Error('Cannot verify the source of the installed development release');
+  }
+  return parent;
+}
+
 export async function bindTarget(build: Build, target: Target, fetcher: typeof fetch = fetch): Promise<Target> {
+  // Switching back to stable can legitimately find an older release.
+  if (!semver.gt(target.version, build.version)) return { ...target, baseRevision: undefined };
   if (!build.custom && build.revision && target.revision !== build.revision) {
-    const comparison = await github(`compare/${build.revision}...${target.revision}`, fetcher);
-    if (comparison.status !== 'ahead' || comparison.base_commit?.sha !== build.revision || comparison.merge_base_commit?.sha !== build.revision) throw Error('Target is not a verified descendant of the running build');
+    const base = await sourceRevision(build, build.revision, fetcher);
+    const comparison = await github(`compare/${base}...${target.revision}`, fetcher);
+    if (comparison.status !== 'ahead' || comparison.base_commit?.sha !== base || comparison.merge_base_commit?.sha !== base) throw Error('Target is not a verified descendant of the running build');
   }
   return { ...target, baseRevision: build.revision ?? undefined };
 }
