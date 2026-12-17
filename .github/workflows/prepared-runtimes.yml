@@ -61,6 +61,10 @@ jobs:
         with: {ref: '${{ inputs.ref }}'}
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with: {node-version: '24'}
+      # This exercises the checked-out browser adapter with the runner's browser.
+      # Run it on a fresh runner before the native build and lifecycle tests.
+      - name: Verify Windows browser control pipes
+        run: node scripts/rehearse-windows-browser.ts
       - run: npm ci
       - run: npm ci --prefix web
       - run: npm run build --prefix web
@@ -91,7 +95,6 @@ jobs:
           if ($LASTEXITCODE) { throw 'Packaged API retention verification failed' }
           node scripts/rehearse-local-manager.ts "$env:RUNNER_TEMP/prepared"
           if ($LASTEXITCODE) { throw 'Runtime lifecycle rehearsal failed' }
-          node scripts/rehearse-windows-browser.ts
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with: {name: 'runtime-win32-${{ matrix.arch }}', path: artifacts/}
       - if: inputs.publish
