@@ -1,4 +1,5 @@
 import { boundAttempt, finishAttempt, outcome, redeem, remember, verifyAttempt } from '../diagnostics.ts';
+import { views, withViews } from './views.ts';
 import { readOutput } from '../activity-output.ts';
 import { listBrowserProfiles, renameBrowserProfile } from '../browser-profiles.ts';
 import { contracts } from '../contracts/routes.ts';
@@ -26,7 +27,9 @@ import { executeMcp, validateMcpInput, type McpInput, type McpOperation } from '
 
 export const api = new Hono<Env>();
 api.use('/audit/:id/output*', async (c, next) => { c.header('cache-control', 'no-store'); await next(); });
+api.use('/connections/:id/views/*', async (c, next) => { c.header('cache-control', 'no-store'); await next(); });
 api.use('*', requireUser);
+api.route('/', views);
 if(config.sharedContracts)api.route('/', contracts);
 
 api.get('/services', (c) => {
@@ -54,7 +57,12 @@ api.put('/connections/:ref/shares', requireFullAccess, async (c) => c.json(setCo
 api.get('/browser-profiles', requireFullAccess, c => { listConnections(c.get('user').id); return c.json(listBrowserProfiles(c.get('user').id)); });
 api.patch('/browser-profiles/:id', requireFullAccess, async c => c.json(renameBrowserProfile(c.get('user').id, c.req.param('id'), (await c.req.json()).name)));
 
-api.get('/connections', (c) => c.json(listConnections(c.get('user').id, c.get('token')?.connectionIds).map(view => c.get('token')?.connectionIds && view.credential ? { ...view, credential: null, reusable: false } : view)));
+api.get('/connections', (c) => {
+  c.header('cache-control', 'no-store');
+  const ids = c.get('token')?.connectionIds;
+  return c.json(listConnections(c.get('user').id, ids).map(view =>
+    ids && view.credential ? { ...view, credential: null, reusable: false } : withViews(c, view)));
+});
 
 api.get('/connections/:ref', (c) => {
   const row = getConnectionRow(c.get('user').id, c.req.param('ref'));

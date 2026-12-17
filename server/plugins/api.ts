@@ -73,7 +73,7 @@ export interface PluginContext {
   /** True when this instance has a peer connection configured. */
   peer: boolean;
   /** Optional for compatibility with older Switchboard instances. */
-  capabilities?: { deviceQr?: boolean; deviceUpdates?: boolean; deviceBrowser?: boolean; browserProfiles?: boolean; freshLocalBrowserProfiles?: boolean; ownerBootstrapPreflight?: boolean; dedicatedWebSocketCommands?: boolean };
+  capabilities?: { connectionViews?: 1; deviceQr?: boolean; deviceUpdates?: boolean; deviceBrowser?: boolean; browserProfiles?: boolean; freshLocalBrowserProfiles?: boolean; ownerBootstrapPreflight?: boolean; dedicatedWebSocketCommands?: boolean };
   /** Backend-only authentication browser access, scoped to this plugin’s connections. */
   browserProfiles?: { forConnection(connection: Connection): AuthenticationProfile };
   /** Backend-only live reader scoped to this plugin's declared local services.
@@ -323,7 +323,83 @@ export interface OutputPreviewRule {
   fields: Record<string, { maxBytes: number }>;
 }
 
+/** Connection views v1. Only the screen and explicit outcome data cross the wire. */
+export type ViewValues = Record<string, string | boolean | number>;
+export interface ViewSchema {
+  type: 'object';
+  additionalProperties: false;
+  properties: Record<string, { type: 'string' | 'boolean' | 'number' | 'integer'; enum?: (string | boolean | number)[]; minLength?: number; maxLength?: number }>;
+  required?: string[];
+}
+export interface ViewContext {
+  binding: Readonly<{ id: string; serviceId: string; methodId: string; storageKey: string }>;
+  signal: AbortSignal;
+  /** Call after awaits and immediately before each local effect. */
+  checkAccess(): void;
+  /** Authorized for this binding. Render handlers may only read. */
+  request(input: ContractRequest): Promise<Response>;
+}
+export type ViewOutcome =
+  | { kind: 'saved'; next: ViewValues }
+  | { kind: 'invalid'; errors: Record<string, string> }
+  | { kind: 'conflict'; latest: { revision: string; values: ViewValues } }
+  | { kind: 'uncertain' };
+export interface ViewCommand {
+  inputSchema: ViewSchema;
+  policy?: string;
+  confirm?: { title: string; accept: string };
+  /** Validate ownership and revision atomically. Deduplicate irreversible effects by intentId. */
+  run(input: ViewValues, ctx: ViewContext & { intentId: string }): Promise<ViewOutcome>;
+}
+export interface ConnectionViewDefinition {
+  id: string;
+  title: string;
+  version: 1;
+  methods?: string[];
+  querySchema: ViewSchema;
+  /** Side-effect free. An empty query opens the root. */
+  render(query: ViewValues, ctx: ViewContext): Promise<ViewScreen>;
+  commands: Record<string, ViewCommand>;
+}
+export type ViewAction =
+  | { kind: 'navigate'; label: string; query: ViewValues }
+  | { kind: 'submit'; label: string; command: string; args: ViewValues; fields?: string[] };
+export type ViewField = { key: string; label: string; required?: boolean } & (
+  | { type: 'text' | 'multiline' | 'markdown'; value: string; maxLength?: number }
+  | { type: 'select'; value: string; options: { value: string; label: string }[] }
+  | { type: 'toggle'; value: boolean }
+);
+export interface ViewForm {
+  kind: 'form';
+  key: string;
+  title: string;
+  fields: ViewField[];
+  tools?: { kind: 'preview' | 'diff'; field: string }[];
+  actions: ViewAction[];
+}
+export interface ViewCollection {
+  kind: 'collection';
+  rows: { id: string; title: string; description?: string; status?: string; query: ViewValues }[];
+  selected?: string;
+  empty?: string;
+  /** Omit for local filtering. The submitted term replaces this key in query. */
+  search?: { key: string; query: ViewValues };
+  previous?: ViewValues;
+  next?: ViewValues;
+}
+export type ViewScreen =
+  | { kind: 'stack'; children: ViewScreen[] }
+  | { kind: 'split'; list: ViewCollection; detail: ViewScreen }
+  | { kind: 'tabs'; tabs: { key: string; title: string; content: ViewScreen }[] }
+  | { kind: 'text'; text: string }
+  | { kind: 'notice'; text: string; tone?: 'info' | 'warning' }
+  | { kind: 'properties'; items: { label: string; value: string }[] }
+  | { kind: 'preview'; text: string }
+  | { kind: 'diff'; before: string; after: string }
+  | ViewAction | ViewForm | ViewCollection;
+
 export interface ServiceDefinition {
+  views?: ConnectionViewDefinition[];
   /** Opt-in administrator-only booleans. Missing/invalid values always mean false.
    * These are independent of connect fields, plugin settings and shared credentials. */
   connectionPolicies?: { key: string; label: string; description?: string }[];
@@ -458,7 +534,9 @@ export interface ContractContext {
   callerScope?: string;
   /** Supplied by core for contract invocations. Call immediately before a native effect and after awaits.
    * Filesystem providers must also recheck current root policy, binding generation and entry restrictions. */
-  checkAccess?(): Promise<void>;
+  /** A background task supplies its own signal to revalidate access after the submitting
+   * request ends. Always check before each effect; abort tasks on provider disposal. */
+  checkAccess?(options?: { signal: AbortSignal }): Promise<void>;
   /** Core write intent key; absent for reads. Reuse when calling a nested durable write ledger. */
   idempotencyKey?:string;
   /** Bound to this connection; uses Switchboard's normal authorization/host checks. */
@@ -500,7 +578,7 @@ export interface ChangeEvent {
 /** A provider may throw this only for a known failure with no effect. Use stable filesystem codes.
  * Do not include host paths or provider messages. Unknown outcomes must omit definitive. */
 export interface FilesystemRejection { code: string; definitive: true; retryAfterMs?: number; size?: string }
-export interface FilesystemContext extends ContractContext { callerScope: string; checkAccess(): Promise<void> }
+export interface FilesystemContext extends ContractContext { callerScope: string; checkAccess(options?: { signal: AbortSignal }): Promise<void> }
 export type FilesystemPath = string[];
 export interface FilesystemEntry { path: FilesystemPath; name: string; kind: 'file' | 'directory'; modifiedAt: string | null; size?: string; version?: string; id?: string }
 export interface FilesystemRoot {

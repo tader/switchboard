@@ -5,7 +5,7 @@ order: 30
 
 # Switchboard API
 
-Scripts and agents use Switchboard over HTTP: Switchboard signs in to the service and adds the credentials, so your scripts never need their own OAuth client or secret. Everything the web app does is available through the API too. For every endpoint, see the [API reference](/docs/guides/api-reference).
+Scripts and agents use Switchboard over HTTP: Switchboard signs in to the service and adds the credentials, so your scripts never need their own OAuth client or secret. Connection views and their commands require a browser session. For every endpoint, see the [API reference](/docs/guides/api-reference).
 
 ## Tokens
 
@@ -19,7 +19,7 @@ A token has one of three kinds of access:
 
 | Access | Can use |
 |---|---|
-| **Everything** | All your connections, and everything else you can do in the web app. For admins, that includes managing plugins and users. |
+| **Everything** | All your connections and account management APIs. For admins, that includes managing plugins and users. |
 | **Selected connections** | Only those connections, to make calls and run saved calls. It cannot manage anything or read the activity log. |
 | **MCP only** | Tokens that AI assistants get when signing in through [MCP](/docs/guides/mcp). They work only at `/mcp`. |
 
