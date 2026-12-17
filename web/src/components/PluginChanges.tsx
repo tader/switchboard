@@ -155,7 +155,7 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
   };
   const updating = request?.kind === 'update';
   const title = plan ? 'Review plugin changes' : updating ? request.plugins.length > 1 ? `Update ${request.plugins.length} plugins` : `Update ${request.plugins[0]?.name ?? 'plugin'}` : batch ? `Install ${request?.kind === 'install' ? request.listings?.length : 0} plugins` : 'Install from GitHub';
-  return <Dialog open={!!request} onClose={() => { if (!busy) onClose(); }} title={title}>
+  return <Dialog reportOrigin={request?.kind === 'update' ? request.plugins.length === 1 ? `plugin:${request.plugins[0].id}` : 'unknown' : undefined} open={!!request} onClose={() => { if (!busy) onClose(); }} title={title}>
     <form onSubmit={submit} className="space-y-4">
       {plan ? <>
         <div className="space-y-3">{plan.changes.map((c) => <div key={c.id} className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
@@ -207,7 +207,7 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
             {connections.map((c) => <option key={c.id} value={c.id}>{c.name}{c.peer ? ` (${c.peer.name})` : c.account?.label ? ` (${c.account.label})` : ''}</option>)}
           </Select>
         </FormField>
-        {connectionError && <Alert site="PluginChanges" failure={connectionError}>Could not load the GitHub connection picker: {connectionError instanceof Error ? connectionError.message : connectionError}</Alert>}
+        {connectionError && <Alert reportOrigin="core" site="PluginChanges" failure={connectionError}>Could not load the GitHub connection picker: {connectionError instanceof Error ? connectionError.message : connectionError}</Alert>}
       </>}
       <Alert tone="amber">Plugins run inside Switchboard and can read every credential it stores. Only install plugins you trust.</Alert>
       {error && <Alert site="PluginChanges" failure={error} />}

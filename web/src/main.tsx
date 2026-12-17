@@ -1,3 +1,4 @@
+import { Feedback } from './components/Feedback';
 import { PageBoundary } from './components/PageBoundary';
 import { stripReturn } from './recovery';
 import { StrictMode } from 'react';
@@ -13,7 +14,7 @@ stripReturn();
 // A data router lets editors block in-app navigation, including browser Back.
 const router = createBrowserRouter([{
   path: '*',
-  element: <PageBoundary><Providers><App /></Providers></PageBoundary>,
+  element: <><PageBoundary><Providers><App /></Providers></PageBoundary><Feedback /></>,
 }]);
 
 createRoot(document.getElementById('root')!).render(

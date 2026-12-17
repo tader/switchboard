@@ -1,3 +1,4 @@
+import { feedback } from './routes/feedback.ts';
 import { apiFailure } from './diagnostics.ts';
 import { disabledReason } from './launcher-policy.ts';
 import { outbound } from './routes/outbound.ts';
@@ -105,6 +106,7 @@ app.route('/oauth/token', tokenEndpoint);
 app.route('/oauth/register', registerEndpoint);
 app.route('/mcp', mcp);
 app.route('/api/me/token', selfRevoke);
+app.route('/api/feedback', feedback);
 app.route('/api', account);
 app.route('/api/admin', admin);
 app.route('/api', credentialsApi);

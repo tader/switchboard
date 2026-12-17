@@ -31,6 +31,10 @@
   ::selection {
     @apply bg-indigo-500/25;
   }
+  dialog[data-capturing]::backdrop {
+    background: transparent;
+    backdrop-filter: none;
+  }
   dialog::backdrop {
     background: rgb(9 9 11 / 0.45);
     backdrop-filter: blur(2px);

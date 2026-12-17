@@ -123,10 +123,15 @@ try {
     }
     async function check(test, path, prepare) {
       mode = test;
+      // The reconnect dialog loads browser profiles after mount. Finish that request
+      // before measuring whether copying the diagnostic causes network activity.
+      const profiles = test === 'reconnect' ? p.waitForResponse(origin + '/api/browser-profiles') : undefined;
       await p.goto(origin + path);
+      await profiles;
       if (prepare) await prepare();
       if (path.includes('error=')) await p.getByText('Checking how to retry', { exact: false }).waitFor({ state: 'hidden' });
       await button.first().waitFor();
+      assert.equal(await p.getByRole('button', { name: 'Report bug', exact: true }).count(), await button.count());
       const b = button.first();
       const grid = ['credentialRow', 'pluginRow', 'compact', 'compactPeers'].includes(test);
       if (grid) {

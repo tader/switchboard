@@ -395,7 +395,7 @@ export function Activity() {
                       <td className="whitespace-nowrap px-3 py-2 text-right tabular-nums text-zinc-500">{e.durationMs != null ? `${e.durationMs} ms` : '—'}</td>
                       <td className="whitespace-nowrap px-3 py-2 text-right tabular-nums text-zinc-500">{e.responseSize != null ? bytes(e.responseSize) : '—'}</td>
                     </tr>
-                    {failed(e) && <tr><td colSpan={7} className="px-3 pb-2"><div className="max-w-[min(26rem,65vw)]"><ErrorReportAction site="event" label="Activity request failed" /></div></td></tr>}
+                    {failed(e) && <tr><td colSpan={7} className="px-3 pb-2"><div className="max-w-[min(26rem,65vw)]"><ErrorReportAction site="event" reportOrigin={e.connection ? `service:${e.connection.serviceId}` : undefined} label="Activity request failed" /></div></td></tr>}
                     </Fragment>
                   );
                 })}
@@ -446,7 +446,7 @@ function EntryDialog({ id, onClose, onFilter }: { id: number | null; onClose: ()
     </button>
   );
   return (
-    <Dialog open={id !== null} onClose={onClose} size="lg" title={e ? (e.method === 'TOKEN' ? 'Historical token retrieval' : `${e.method} request`) : 'Request'} description={e && new Date(e.at).toLocaleString()}>
+    <Dialog reportOrigin={e?.connection ? `service:${e.connection.serviceId}` : undefined} open={id !== null} onClose={onClose} size="lg" title={e ? (e.method === 'TOKEN' ? 'Historical token retrieval' : `${e.method} request`) : 'Request'} description={e && new Date(e.at).toLocaleString()}>
       {entry.error ? <Alert site="Activity" failure={entry.error} recovery={<Button onClick={entry.reload}>Retry</Button>} /> : !e ? (
         <div className="flex justify-center py-10">
           <Spinner />

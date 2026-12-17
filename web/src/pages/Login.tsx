@@ -5,7 +5,7 @@ import { Alert, Button, FormField, Input, SecretInput } from '../components/ui';
 
 export function AuthCard({ title, subtitle, children }: { title: string; subtitle?: string; children: React.ReactNode }) {
   return (
-    <div className="flex min-h-dvh items-center justify-center bg-zinc-50 px-4 dark:bg-zinc-950">
+    <div data-report-page="Sign-in" className="flex min-h-dvh items-center justify-center bg-zinc-50 px-4 dark:bg-zinc-950">
       <div className="w-full max-w-sm animate-pop">
         <div className="mb-8 flex flex-col items-center text-center">
           <Logo className="mb-5 size-10" />

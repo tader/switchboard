@@ -19,7 +19,7 @@ export function getCredential(userId: string, id: string) {
 export function credentialView(row: any) {
   let status = row.status; let statusMessage = row.status_message;
   try { sourceConnection(row); } catch { status = 'unavailable'; statusMessage = 'Credential provider is unavailable'; }
-  return { id: row.id, name: row.name, kind: row.kind, status, statusMessage, version: row.version,
+  return { id: row.id, name: row.name, serviceId: row.service_id, kind: row.kind, status, statusMessage, version: row.version,
     account: row.account_label ? { id: row.account_id, label: row.account_label } : null,
     createdAt: row.created_at, updatedAt: row.updated_at,
     connections: all('SELECT id, name, service_id AS serviceId, status, status_message AS statusMessage FROM connections WHERE credential_id = ? AND user_id = ? ORDER BY name', row.id, row.user_id) };

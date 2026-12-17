@@ -124,7 +124,7 @@ export function McpConsole({ connection, sidebarTarget, onPick, onSaved }: { con
           {selected?.annotations && <details className="text-xs"><summary className="cursor-pointer text-zinc-500">Annotations</summary><JsonView value={selected.annotations} /></details>}
           {selected?.arguments && <details className="text-xs"><summary className="cursor-pointer text-zinc-500">Prompt arguments</summary><JsonView value={selected.arguments} /></details>}
           <div className="flex gap-2"><Button variant="primary" loading={busy} disabled={!target || busy} onClick={run}>{tab === 'tools' ? 'Call tool' : tab === 'resources' ? 'Read resource' : 'Get prompt'}</Button><Button disabled={!target || busy} onClick={() => { setSaveName(target); setSaveError(undefined); setSaveOpen(true); }}>Save</Button>{busy && <Button onClick={() => { abort.current?.abort(); setBusy(false); setError('Cancelled; the upstream outcome may be unknown'); }}>Cancel</Button>}</div>
-          {error && <Alert site={typeof error === 'string' ? undefined : 'McpConsole'} failure={error}>{typeof error === 'string' ? error : undefined}</Alert>}
+          {error && <Alert site="McpConsole" failure={error} />}
         </Card>
         {result && <Card className="min-w-0 space-y-3 p-4"><div className="flex items-center gap-2"><h2 className="text-[13px] font-semibold">Result</h2>{result.isError && <Badge tone="red">Tool error</Badge>}</div>
           {result.isError === true && <ErrorReportAction site="tool" failure={result} label="Tool error" />}

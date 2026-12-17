@@ -121,8 +121,8 @@ export function WebSocketConsole({ connection, onSaved }: { connection: Connecti
   const required = ((operation?.inputSchema as any)?.required ?? []) as string[];
   const missing = jsonError ? [] : required.filter(key => !Object.hasOwn(argumentsValue(), key));
   return <div className="space-y-4 p-3 sm:p-4">
-    {error && <Alert site={typeof error === 'string' ? undefined : 'WebSocketConsole'} failure={error}>{typeof error === 'string' ? error : undefined}</Alert>}
-    {rawMode && (!proxyAvailable || connection.peer) && <Alert>WebSocket proxy is only available on supported local connections.</Alert>}
+    {error && <Alert site="WebSocketConsole" failure={error} />}
+    {rawMode && (!proxyAvailable || connection.peer) && <Alert site="socket">WebSocket proxy is only available on supported local connections.</Alert>}
     {proxyAvailable && !connection.peer && <div className={rawMode ? '' : 'hidden'}><RawWebSocketConsole connectionId={connection.id} /></div>}
     <div className={rawMode ? 'hidden' : ''}>
       <div className="min-w-0 space-y-4">

@@ -110,8 +110,9 @@ export function Docs() {
 
   if (list.data && !list.data.length) return <Empty icon={<BookOpen className="size-5" />} title="No guides" />;
 
+  const source = list.data?.find(d => d.id === id)?.source;
   return (
-    <div className="flex flex-col gap-6 lg:flex-row lg:gap-8">
+    <div data-report-origin={source && source !== 'core' ? `plugin:${source}` : undefined} className="flex flex-col gap-6 lg:flex-row lg:gap-8">
       <nav className="shrink-0 lg:sticky lg:top-0 lg:w-52 lg:self-start" aria-label="Guides">
         <Input aria-label="Search guides" placeholder="Search guides…" value={view.q} onChange={e => setView({ q: e.target.value })} className="mb-4" />
         {!sections.length && <p className="px-2.5 text-xs text-zinc-500">No matching guides.</p>}
