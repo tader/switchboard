@@ -19,6 +19,7 @@ export interface PeerConnection {
   id: string; name: string; serviceId: string; serviceName: string; kind: 'http' | 'mcp';
   hasContracts?: boolean;
   contractAuthRevision?: string;
+  httpBinding?: string;
   credentialProvider?: { format: string };
   icon?: string; hasOpenapi: boolean; hasWebSocket?: boolean; status: 'ok' | 'error' | 'unavailable'; route: string[];
 }
@@ -103,6 +104,15 @@ export function peerConnection(userId: string, peerId: string, connectionId: str
   const c = row && catalog(row).connections.find(c => c.id === connectionId);
   if (!c) throw new HttpError(403, 'This connection is no longer shared by the peer');
   return c;
+}
+
+// Each hop commits to its own handle and the next hop's binding. Older peers
+// omit this field and must never receive a reviewed write as an ordinary call.
+export function httpBinding(row: any, remote?: PeerConnection): string | undefined {
+  if (row.kind !== 'http' || !row.binding_revision || row.status !== 'ok') return;
+  if (row.peer_id && (!remote?.httpBinding || remote.id !== row.remote_connection_id ||
+      remoteServiceId(row.peer_id, remote.serviceId) !== row.service_id || remote.status !== 'ok')) return;
+  return sha256(JSON.stringify([row.user_id, row.id, row.service_id, row.binding_revision, row.peer_id, remote?.httpBinding]));
 }
 
 /** Evidence belongs to the socket that supplied the validated catalogue. */
@@ -235,6 +245,7 @@ export function validatePeerCatalog(value: any): { instanceId: string; connectio
       connectionPolicyLabels: Array.isArray(c.connectionPolicyLabels) ? c.connectionPolicyLabels.slice(0, 16).filter((p: any) => p && typeof p.key === 'string' && /^[a-zA-Z][a-zA-Z0-9._-]{0,99}$/.test(p.key) && typeof p.label === 'string' && p.label.length <= 200).map((p: any) => ({ key: p.key, label: p.label })) : undefined,
       credentialProvider: c.credentialProvider && c.route.length === 1 && typeof c.credentialProvider.format === 'string' && /^[a-zA-Z0-9/._-]{1,100}$/.test(c.credentialProvider.format) ? { format: c.credentialProvider.format } : undefined,
       hasContracts: c.hasContracts === true && features.includes(CONTRACT_PEER_FEATURE),
+      httpBinding: c.kind === 'http' && typeof c.httpBinding === 'string' && /^[a-f0-9]{64}$/.test(c.httpBinding) ? c.httpBinding : undefined,
       contractAuthRevision: typeof c.contractAuthRevision === 'string' && /^[a-zA-Z0-9_-]{1,100}$/.test(c.contractAuthRevision) ? c.contractAuthRevision : undefined,
       hasOpenapi: !!c.hasOpenapi, hasWebSocket: c.hasWebSocket === true, icon: typeof c.icon === 'string' && c.icon.length <= 100_000 ? c.icon : undefined, route: [...c.route] };
   });
@@ -440,7 +451,9 @@ export async function requestPeer<T>(peerId: string, userId: string, operation: 
   }
   if (operation === 'contracts' && (!config.sharedContracts || !session.features.includes(CONTRACT_PEER_FEATURE))) throw new HttpError(501, 'contract_peer_upgrade_required');
   if (operation === 'contracts') contractPeerOperation(payload, session.features);
-  if (operation === 'call' && (payload as any)?.transport?.sse === false && !session.features.includes(HTTP_TRANSPORT_FEATURE)) throw Object.assign(new HttpError(501, 'Update the peer to use Instant Link; use Stable Link or local access'), { code: 'peer_transport_upgrade_required' });
+  if (operation === 'bound-call' && (!descriptor.httpBinding || session.contractCatalog?.get(remote)?.httpBinding !== descriptor.httpBinding ||
+      (payload as any).binding !== descriptor.httpBinding)) throw new HttpError(409, 'Shared connection changed');
+  if ((operation === 'call' || operation === 'bound-call') && (payload as any)?.transport?.sse === false && !session.features.includes(HTTP_TRANSPORT_FEATURE)) throw Object.assign(new HttpError(501, 'Update the peer to use Instant Link; use Stable Link or local access'), { code: 'peer_transport_upgrade_required' });
   if (session.pending.size >= 100) throw new HttpError(429, 'Too many pending peer requests');
   const requestId = randomId('pr');
   const handles = new Set(all<{ id: string }>('SELECT id FROM connections WHERE peer_id = ? AND remote_connection_id = ?', peerId, remote).map(c => c.id));

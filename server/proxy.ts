@@ -9,7 +9,7 @@ import { loadConnection, markError, resolveBaseUrl, saveCredentials, touch, trac
 import type { User } from './users.ts';
 import { type Caller, countingStream, record, redactBody, setResponseSize } from './audit.ts';
 import { getConnectionRow } from './connections.ts';
-import { requestPeer } from './peers.ts';
+import { httpBinding, peerConnection, requestPeer } from './peers.ts';
 
 export interface CallInput {
   method: string;
@@ -139,13 +139,27 @@ function describeSent(method: string, before: { url: URL; headers: Headers }, af
   return { method, url: url.toString(), headers, authQuery, body: body ?? undefined, retried };
 }
 
-export async function execute(user: User, connectionRef: string, input: CallInput, signal?: AbortSignal, caller?: Caller, beforeSend?: () => void): Promise<Executed> {
+export async function execute(user: User, connectionRef: string, input: CallInput, signal?: AbortSignal, caller?: Caller, beforeSend?: () => void, binding?: string): Promise<Executed> {
   const method = (input.method || 'GET').toUpperCase();
   if (!/^[A-Z]+$/.test(method)) throw badRequest('Invalid HTTP method');
   const remoteRow = getConnectionRow(user.id, connectionRef);
   if (remoteRow.kind === 'mcp') throw badRequest('This connection is an MCP server; use an MCP operation');
+  // Only trusted callers opt into bound calls. Recheck the exact share and
+  // account even after waiting for the authorization lock. Audit metadata only.
+  const bound = binding !== undefined;
+  if (bound) {
+    const guard = beforeSend;
+    beforeSend = () => {
+      guard?.();
+      const row = one('SELECT * FROM connections WHERE id = ? AND user_id = ?', connectionRef, user.id);
+      const remote = row?.peer_id ? peerConnection(user.id, row.peer_id, row.remote_connection_id) : undefined;
+      if (!row || httpBinding(row, remote) !== binding) throw new HttpError(409, 'Shared connection changed');
+    };
+    beforeSend();
+  }
   if (remoteRow.peer_id) {
-    const result = await executeRemote(user, remoteRow, input, method, signal, caller, beforeSend);
+    const result = await executeRemote(user, remoteRow, input, method, signal, caller, beforeSend, bound);
+    if (bound) beforeSend?.();
     await checkResponseTransport(result.response);
     return result;
   }
@@ -153,7 +167,9 @@ export async function execute(user: User, connectionRef: string, input: CallInpu
   const { conn } = loaded;
   const started = Date.now();
   try {
-    const ex = await executeLoaded(loaded, user, input, method, signal, beforeSend);
+    const mode = bound ? (['GET', 'HEAD'].includes(method) ? 'read' : 'command') : undefined;
+    const ex = await executeLoaded(loaded, user, input, method, signal, beforeSend, mode);
+    if (bound) beforeSend?.();
     await checkResponseTransport(ex.response);
     if (caller) {
       const type = ex.sent.headers.find(([k]) => k === 'content-type')?.[1] ?? '';
@@ -171,7 +187,7 @@ export async function execute(user: User, connectionRef: string, input: CallInpu
         responseType: ex.response.headers.get('content-type'),
         retried: ex.sent.retried,
         requestHeaders: ex.sent.headers.map(([name, value, byHub]) => ({ name, value, byHub })),
-        requestBody: redactBody(ex.sent.body, type),
+        requestBody: bound ? undefined : redactBody(ex.sent.body, type),
       });
     }
     if (ex.auditId && !caller?.peerId && caller?.source !== 'plugin' && !one('SELECT peer_shadow FROM users WHERE id = ?', user.id)?.peer_shadow) {
@@ -204,7 +220,7 @@ export async function execute(user: User, connectionRef: string, input: CallInpu
   }
 }
 
-async function executeRemote(user: User, row: any, input: CallInput, method: string, signal?: AbortSignal, caller?: Caller, beforeSend?: () => void): Promise<Executed> {
+async function executeRemote(user: User, row: any, input: CallInput, method: string, signal?: AbortSignal, caller?: Caller, beforeSend?: () => void, bound = false): Promise<Executed> {
   const started = Date.now();
   const recovered = trackConnectionHealth(row.id);
   const encoded = {
@@ -219,7 +235,10 @@ async function executeRemote(user: User, row: any, input: CallInput, method: str
   try {
     if (signal?.aborted) throw new HttpError(499, 'Request cancelled');
     beforeSend?.();
-    const r = await requestPeer<any>(row.peer_id, user.id, 'call', { connection: row.remote_connection_id, input: encoded, caller, transport: { sse: canStream() } }, 120_000, signal);
+    const binding = bound ? peerConnection(user.id, row.peer_id, row.remote_connection_id).httpBinding : undefined;
+    const r = await requestPeer<any>(row.peer_id, user.id, bound ? 'bound-call' : 'call', {
+      connection: row.remote_connection_id, binding, input: encoded, caller, transport: { sse: canStream() },
+    }, 120_000, signal);
     if (aborted) throw new HttpError(499, 'Request cancelled; the outcome may be unknown');
     const sent: SentRequest = {
       ...r.sent,
@@ -234,9 +253,9 @@ async function executeRemote(user: User, row: any, input: CallInput, method: str
       ex.auditId = record({
         userId: user.id, caller, connection: { id: row.id, name: row.name, serviceId: row.service_id }, method,
         url: sent.url, status: ex.response.status, durationMs: ex.durationMs,
-        requestSize: sent.body ? Buffer.byteLength(sent.body as any) : 0,
+        requestSize: bound ? (input.body ? Buffer.byteLength(input.body) : 0) : sent.body ? Buffer.byteLength(sent.body as any) : 0,
         responseSize: Buffer.byteLength(r.body ?? '', 'base64'), responseType: ex.response.headers.get('content-type'), retried: sent.retried,
-        requestHeaders: sent.headers.map(([name, value, byHub]) => ({ name, value, byHub })), requestBody: redactBody(sent.body, type),
+        requestHeaders: sent.headers.map(([name, value, byHub]) => ({ name, value, byHub })), requestBody: bound ? undefined : redactBody(sent.body, type),
       });
     }
     touch(row.id);

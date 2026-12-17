@@ -5,11 +5,12 @@ import { z } from 'zod';
 import { requireUser, type Env } from '../auth.ts';
 import { sessionUser } from '../users.ts';
 import { plugins } from '../plugins/manager.ts';
-import { listConnections } from '../connections.ts';
+import { listConnections, toView } from '../connections.ts';
 import { one } from '../db.ts';
 import { randomToken, sha256 } from '../crypto.ts';
-import { boundRequest } from '../proxy.ts';
-import { parseRepo } from '../plugins/github-access.ts';
+import { PEER_MAX_MESSAGE } from '../peer-protocol.ts';
+import { boundRequest, execute } from '../proxy.ts';
+import { isGithubConnection, parseRepo } from '../plugins/github-access.ts';
 
 interface Destination {
   id: string;
@@ -78,6 +79,8 @@ const reviews = new Map<string, { expires: number; selectionHash: string; scope:
 function selectionHash(c: Context<Env>, { target, repo, connection, binding }: z.infer<typeof selection>) {
   return sha256(JSON.stringify([c.get('sessionToken'), target, repo, connection, binding]));
 }
+// The peer frame also carries routing, headers and the authenticated caller.
+const peerImageLimit = PEER_MAX_MESSAGE - 16 * 1024;
 const unavailable = 'The destination or account changed. Check access again before sending.';
 const denied =
   'Check that this account can see the repository and create issues. For a fine-grained token, grant Issues read and write for this repository. Check organization approval or SSO, then reconnect or select another account.';
@@ -97,17 +100,33 @@ function client(c: Context<Env>, selected: z.infer<typeof selection>) {
       !destinations(current.role === 'admin').some(d => d.id === target && d.repo === repo)
     )
       fail(unavailable);
-    if (
-      !binding ||
-      !one(
-        "SELECT 1 FROM connections WHERE id=? AND user_id=? AND binding_revision=? AND peer_id IS NULL AND service_id='github' AND status='ok'",
-        connection,
-        user.id,
-        binding,
+    const row = one('SELECT * FROM connections WHERE id=? AND user_id=?', connection, user.id);
+    if (!row) fail(unavailable);
+    if (!row.peer_id) {
+      if (
+        !binding ||
+        row.binding_revision !== binding ||
+        row.service_id !== 'github' ||
+        row.kind !== 'http' ||
+        row.status !== 'ok'
       )
-    )
-      fail(unavailable);
+        fail(unavailable);
+      return;
+    }
+    const view = toView(row);
+    if (!isGithubConnection(view) || view.status !== 'ok') fail(unavailable);
+    if (!view.bindingRevision)
+      fail('Update Switchboard on the sharing peer or choose another account. You can also submit manually.');
+    if (!binding || view.bindingRevision !== binding) fail(unavailable);
+    return view.peer;
   };
+  const peer = check();
+  const reconnect = peer
+    ? 'Ask the owner to reconnect GitHub on the sharing peer or choose another account.'
+    : 'Reconnect your GitHub account and check its permissions.';
+  const accessDenied = peer
+    ? 'Ask the connection owner to check repository access, Issues read and write permission and organization approval. Or choose another account.'
+    : denied;
   const signal = AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(45000)]);
   const request = async (url: string, body?: string | Buffer) => {
     const headers: [string, string][] = [
@@ -115,16 +134,25 @@ function client(c: Context<Env>, selected: z.infer<typeof selection>) {
       ['user-agent', 'Switchboard'],
     ];
     if (body) headers.push(['content-type', typeof body === 'string' ? 'application/json' : 'application/octet-stream']);
-    return boundRequest(user, connection, { url, method: body ? 'POST' : 'GET', headers, body }, signal, check, !body);
+    const input = { url, method: body ? 'POST' : 'GET', headers, body };
+    if (peer) {
+      try {
+        return (await execute(user, connection, input, signal, undefined, check, binding)).response;
+      } catch (error) {
+        if (body || error instanceof ReportError) throw error;
+        fail('Could not verify the shared account. Check that the peer is online and still shares this connection.');
+      }
+    }
+    return boundRequest(user, connection, input, signal, check, !body);
   };
   async function inspect() {
     const res = await request('https://api.github.com/repos/' + repo);
     if (!res.ok) {
       await res.body?.cancel();
-      if (res.status === 401) fail('GitHub rejected this sign-in. Reconnect the account in Connections.');
+      if (res.status === 401) fail(reconnect);
       if (res.status === 429 || res.headers.get('x-ratelimit-remaining') === '0')
         fail('GitHub is rate limiting this account. Wait or choose another account.');
-      fail(denied);
+      fail(accessDenied);
     }
     const data = (await res.json()) as {
       id: number;
@@ -146,14 +174,14 @@ function client(c: Context<Env>, selected: z.infer<typeof selection>) {
     if (!data.has_issues || data.archived || data.disabled)
       fail('This repository is archived or has issues disabled. Contact its maintainer.');
     const viewer = await request('https://api.github.com/user');
-    if (!viewer.ok) fail(denied);
+    if (!viewer.ok) fail(accessDenied);
     const { login, id } = (await viewer.json()) as { login: string; id: number };
-    if (!Number.isSafeInteger(id) || typeof login !== 'string') fail(denied);
+    if (!Number.isSafeInteger(id) || typeof login !== 'string') fail(accessDenied);
     const info = { login, private: data.private, upload: data.permissions?.push === true };
     const scope = sha256(JSON.stringify([data.id, id, info, data.visibility]));
     return { scope, info, id: data.id };
   }
-  return { inspect, request };
+  return { inspect, request, peer, reconnect, accessDenied };
 }
 
 export const feedback = new Hono<Env>();
@@ -173,8 +201,15 @@ feedback.use(
 feedback.get('/options', c => {
   const user = c.get('user');
   const connections = listConnections(user.id)
-    .filter(v => !v.peer && v.serviceId === 'github' && v.kind === 'http' && v.bindingRevision && v.status === 'ok')
-    .map(v => ({ id: v.id, name: v.name, account: v.account?.label, binding: v.bindingRevision }));
+    .filter(v => isGithubConnection(v) && v.status === 'ok' && (v.bindingRevision || v.peer))
+    .map(v => ({
+      id: v.id,
+      name: v.name,
+      account: v.account?.label,
+      binding: v.bindingRevision ?? '',
+      peer: v.peer?.name,
+      imageLimit: v.peer ? peerImageLimit : undefined,
+    }));
   return c.json({ connections, targets: destinations(user.role === 'admin') });
 });
 async function json(c: Context<Env>) {
@@ -212,7 +247,9 @@ feedback.post('/submit', bodyLimit({ maxSize: 7 * 1024 * 1024 }), async c => {
   let stage: 'check' | 'upload' | 'issue' = 'check';
   let uploaded = false;
   try {
-    const { inspect, request } = client(c, data);
+    const { inspect, request, peer, reconnect, accessDenied } = client(c, data);
+    if (peer && data.image && data.image.length > peerImageLimit)
+      fail('This image is too large for a shared connection. Use a smaller screenshot or submit manually.');
     const { scope, info, id } = await inspect();
     if (proof.scope !== scope) fail(unavailable);
     let body = data.body;
@@ -243,10 +280,10 @@ feedback.post('/submit', bodyLimit({ maxSize: 7 * 1024 * 1024 }), async c => {
       'https://api.github.com/repos/' + data.repo + '/issues',
       JSON.stringify({ title: data.title, body, labels: [data.kind] }),
     );
-    if (response.status === 401) fail('Reconnect your GitHub account and check its permissions.');
+    if (response.status === 401) fail(reconnect);
     if (response.status === 429 || (response.headers.get('x-ratelimit-remaining') === '0' && !response.ok))
       fail('GitHub is rate limiting this account. Try again later.');
-    if ([403, 404, 410].includes(response.status)) fail(denied);
+    if ([403, 404, 410].includes(response.status)) fail(accessDenied);
     if (response.status === 422) fail('GitHub rejected the issue. Check the title, body and repository permissions.');
     if (response.status !== 201) throw Error();
     const issue = (await response.json()) as { number: number; labels?: { name: string }[] };

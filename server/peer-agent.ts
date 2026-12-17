@@ -15,7 +15,7 @@ import { getUser } from './users.ts';
 import { all } from './db.ts';
 import { executeMcp } from './provider-mcp.ts';
 import { sharedConnection } from './peer-settings.ts';
-import { peerConnection } from './peers.ts';
+import { httpBinding, peerConnection } from './peers.ts';
 import { instanceId, MAX_PEER_HOPS, PEER_OPERATIONS } from './peer-protocol.ts';
 import { HttpError } from './http.ts';
 
@@ -32,6 +32,7 @@ export function sharedCatalogue(peerId: string, targetInstance?: string) {
     if (route.length > MAX_PEER_HOPS || new Set(route).size !== route.length || (targetInstance && route.includes(targetInstance))) return [];
     return [{ id: row.id, name: c.name, serviceId: c.serviceId, serviceName: c.serviceName, kind: c.kind,
       connectionPolicyLabels: c.connectionPolicyLabels,
+      httpBinding: row.peer_id ? c.bindingRevision : httpBinding(row),
       icon: row.peer_id ? peerConnection(row.user_id, row.peer_id, row.remote_connection_id).icon : plugins.service(c.serviceId)?.icon,
       credentialProvider: !row.peer_id && one('SELECT 1 FROM connection_credential_shares WHERE connection_id = ? AND peer_id = ?', row.id, peerId) ? (() => { const method = loadConnection(row.user_id, row.id, true).method; return method.credentialProvider ? { format: method.credentialProvider.format } : undefined; })() : undefined,
       contractAuthRevision: config.sharedContracts ? (row.peer_id ? peerConnection(row.user_id, row.peer_id, row.remote_connection_id).contractAuthRevision : plugins.service(c.serviceId)?.contracts ? contractAuthRevision(row.id) : undefined) : undefined,
@@ -76,7 +77,11 @@ export async function handleSharedRequest(peerId: string, peerUserId: string, op
     }
     const { conn, service } = loadConnection(user.id, row.id); return describe(service, conn, !!payload.refresh);
   }
-  const ex = await streamingPolicy.run(payload.transport?.sse !== false, () => execute(user, row.id, decodeInput(payload.input), signal, caller));
+  const bound = operation === 'bound-call';
+  if (bound && (typeof payload.binding !== 'string' || !payload.binding)) throw new HttpError(400, 'Missing HTTP binding');
+  const ex = await streamingPolicy.run(payload.transport?.sse !== false, () =>
+    execute(user, row.id, decodeInput(payload.input), signal, caller,
+      bound ? () => { sharedConnection(peerId, row.id); } : undefined, bound ? payload.binding : undefined));
   await streamingPolicy.run(payload.transport?.sse !== false, () => checkResponseTransport(ex.response));
   const reader = ex.response.body?.getReader(); const chunks: Buffer[] = []; let size = 0;
   if (reader) try {
@@ -87,5 +92,5 @@ export async function handleSharedRequest(peerId: string, peerUserId: string, op
   const body = Buffer.concat(chunks); if (ex.auditId) setResponseSize(ex.auditId, body.length);
   return { status: ex.response.status, statusText: ex.response.statusText, headers: credentialSafeHeaders(ex.response.headers), body: body.toString('base64'),
     url: ex.sent.url, durationMs: ex.durationMs,
-    sent: { ...ex.sent, body: ex.sent.body == null ? undefined : Buffer.from(ex.sent.body as any).toString('base64'), bodyEncoding: ex.sent.body == null ? undefined : 'base64' } };
+    sent: { ...ex.sent, body: bound || ex.sent.body == null ? undefined : Buffer.from(ex.sent.body as any).toString('base64'), bodyEncoding: bound || ex.sent.body == null ? undefined : 'base64' } };
 }
