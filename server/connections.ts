@@ -1,3 +1,4 @@
+import { bindingStorageKey } from './local-clients.ts';
 import { assertOriginActive, originKey, requestOrigin } from './request-origin.ts';
 import { bindConnectionPolicies, effectiveConnectionPolicies } from './connection-policies.ts';
 import { authenticationFailed, authenticationRecovered } from './attention.ts';
@@ -39,6 +40,7 @@ export interface ConnectionView {
   statusMessage: string | null;
   baseUrl: string | null;
   hasOpenapi: boolean;
+  hasLocalOperations?: boolean;
   hasWebSocket: boolean;
   /** Redirect URI used instead of Switchboard's own when signing in; suggested again on reconnect. */
   redirectUri: string | null;
@@ -127,6 +129,7 @@ export function toView(r: any): ConnectionView {
     statusMessage: unavailable ?? (r.credential_id && getCredential(r.user_id, r.credential_id).status !== 'ok' ? 'Shared credential needs reconnection' : r.status_message),
     baseUrl,
     hasOpenapi: !!service?.openapi,
+    ...(service?.localOperations ? { hasLocalOperations: true } : {}),
     hasWebSocket: !!service?.websocket,
     redirectUri: r.redirect_uri ?? null,
     createdAt: r.created_at,
@@ -252,7 +255,9 @@ export async function deleteConnection(userId: string, ref: string) {
   const conn = rowToConnection(row);
   const service = plugins.service(conn.serviceId);
   const method = service && findMethod(service, conn.methodId);
-  await method?.beforeDelete?.(conn);
+  const registration = plugins.services.get(conn.serviceId);
+  await method?.beforeDelete?.(conn, registration && row.binding_revision
+    ? { storageKey: bindingStorageKey(registration.pluginId, row) } : undefined);
   try {
     if (!row.credential_id) await method?.revoke?.(conn);
   } catch (e: any) {

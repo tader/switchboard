@@ -95,6 +95,13 @@ export function openapiDocument() {
       '/api/connections/{ref}/credential': { post: op('Credentials', 'Link a compatible credential after destination validation', { parameters: [ref], requestBody: json({ type: 'object', properties: { credentialId: { type: 'string' }, sourceConnection: { type: 'string' }, name: { type: 'string' } } }) }) },
       '/api/connections/{ref}/credential/independent': { post: op('Credentials', 'Make a static connection independent without returning its secret', { parameters: [ref], description: 'OAuth requires a fresh reconnect with independent: true instead of copying a refresh token.' }) },
       '/api/connections/{ref}/websocket/proxy': { get: op('WebSocket', 'Upgrade to an authenticated provider frame relay', { parameters: [ref], description: 'Local connections with proxy support only. Authenticate with a Switchboard bearer token or same-origin session cookie. Provider authentication is performed server-side before frames are relayed.', responses: { '101': { description: 'WebSocket relay established' } } }) },
+      '/api/connections/{id}/local-operations': { get: op('Connections', 'List in-process operation schemas for a local connection', {
+        parameters: [id('Local connection ID')], description: 'API token required. Available when hasLocalOperations is true.',
+      }) },
+      '/api/connections/{id}/local-operations/{operationId}': { post: op('Connections', 'Invoke a declared local operation', {
+        parameters: [id('Local connection ID'), { name: 'operationId', in: 'path', required: true, schema: { type: 'string' } }],
+        requestBody: json({ type: 'object' }), description: 'API token required. Send the JSON object described by the operation input schema.',
+      }) },
       '/api/connections/{ref}/plugin/openapi.json': { get: op('Connections', 'OpenAPI reference for plugin REST endpoints backed by WebSocket commands', { parameters: [ref] }) },
       '/api/connections/{ref}/websocket/operations': { get: op('WebSocket', 'Search/list WebSocket operations', { parameters: [ref, { name: 'query', in: 'query', schema: { type: 'string' } }, { name: 'offset', in: 'query', schema: { type: 'integer', minimum: 0 } }, { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 100, default: 20 } }] }) },
       '/api/connections/{ref}/websocket/operations/{operationId}': { get: op('WebSocket', 'Inspect a WebSocket operation', { parameters: [ref, { name: 'operationId', in: 'path', required: true, description: 'URL-encode slashes in operation ids', schema: { type: 'string' } }] }) },

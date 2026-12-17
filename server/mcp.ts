@@ -1,3 +1,4 @@
+import { executeLocal, localCatalog } from './routes/local-operations.ts';
 import { executeWebSocket, isWebSocketTaskEligible, type WebSocketAction } from './websocket.ts';
 import { cancelMcpTask, createMcpTask, ownedMcpTask, readMcpTask, TASK_EXTENSIONS, taskCreationEnabled } from './mcp-tasks.ts';
 import { websocketAccess } from './websocket-access.ts';
@@ -212,7 +213,7 @@ function connectionFor(ctx: Ctx, ref: unknown) {
   try {
     row = getConnectionRow(ctx.user.id, ref);
   } catch {
-    throw new ToolError(`No connection "${ref}". Use list_connections.`);
+    throw new ToolError(`This client may not use "${ref}". Use list_connections.`);
   }
   if (ctx.token.connectionIds && !ctx.token.connectionIds.includes(row.id)) throw new ToolError(`This client may not use "${ref}". Use list_connections.`);
   return row;
@@ -432,7 +433,7 @@ async function callTool(ctx: Ctx, name: string, args: Json, allowTask = false) {
         service: c.serviceName,
         account: c.account?.label ?? null,
         baseUrl: c.baseUrl,
-        hasApiReference: c.hasOpenapi,
+        hasApiReference: c.hasOpenapi || !!c.hasLocalOperations,
         hasWebSocket: c.hasWebSocket,
         status: c.status,
         location: c.peer ? { type: 'peer', name: c.peer.name, online: c.peer.online } : { type: 'local' },
@@ -443,6 +444,18 @@ async function callTool(ctx: Ctx, name: string, args: Json, allowTask = false) {
     case 'search_operations':
     case 'get_operation': {
       const row = connectionFor(ctx, args.connection);
+      const local = !row.peer_id && localCatalog(row.service_id);
+      if (local) {
+        if (name === 'search_operations') {
+          const words = String(args.query ?? '').toLowerCase().split(/\s+/);
+          const hits = local.filter(op => words.every(w => (op.operationId+' '+op.summary).toLowerCase().includes(w)));
+          return json({ total: hits.length, operations: hits.slice(0, Math.min(100, Math.max(1, Number(args.limit)||20)))
+            .map(({operationId, summary, readOnly}) => ({operationId, summary, readOnly})) });
+        }
+        const op = local.find(op => op.operationId === args.operationId);
+        if (!op) throw new ToolError('Operation not found; use search_operations');
+        return json({ ...op, requestBody: op.inputSchema, callMapping: { requestBody: 'call_operation.body' } });
+      }
       let api: Awaited<ReturnType<typeof apiDescription>>;
       try {
         api = await apiDescription(ctx, row);
@@ -489,6 +502,11 @@ async function callTool(ctx: Ctx, name: string, args: Json, allowTask = false) {
     }
     case 'call_operation': {
       const row = connectionFor(ctx, args.connection);
+      if (!row.peer_id && localCatalog(row.service_id)) {
+        if (args.follow_redirects || Object.keys(args.parameters ?? {}).length) throw new ToolError('Use body for local operation inputs');
+        const result = await executeLocal(ctx.c, row.id, args.operationId, args.body === undefined ? {} : args.body);
+        return 'data' in result ? json(result.data) : {...json(result), isError: true};
+      }
       let api: Awaited<ReturnType<typeof apiDescription>>;
       try {
         api = await apiDescription(ctx, row);
@@ -628,6 +646,7 @@ const resourceMetadataUrl = () => `${config.publicUrl}/.well-known/oauth-protect
 export const mcp = new Hono<Env>();
 
 mcp.post('/', async (c) => {
+  c.header('Cache-Control', 'no-store');
   // DNS rebinding protection: browsers send Origin, and only Switchboard's own pages may use it.
   const origin = c.req.header('origin');
   if (origin && origin !== new URL(config.publicUrl).origin) return c.json({ jsonrpc: '2.0', error: { code: -32600, message: 'Origin not allowed' } }, 403);

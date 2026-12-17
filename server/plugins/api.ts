@@ -73,7 +73,7 @@ export interface PluginContext {
   /** True when this instance has a peer connection configured. */
   peer: boolean;
   /** Optional for compatibility with older Switchboard instances. */
-  capabilities?: { connectionViews?: 1; deviceQr?: boolean; deviceUpdates?: boolean; deviceBrowser?: boolean; browserProfiles?: boolean; freshLocalBrowserProfiles?: boolean; ownerBootstrapPreflight?: boolean; dedicatedWebSocketCommands?: boolean };
+  capabilities?: { localOperations?: 1; connectionViews?: 1; deviceQr?: boolean; deviceUpdates?: boolean; deviceBrowser?: boolean; browserProfiles?: boolean; freshLocalBrowserProfiles?: boolean; ownerBootstrapPreflight?: boolean; dedicatedWebSocketCommands?: boolean };
   /** Backend-only authentication browser access, scoped to this plugin’s connections. */
   browserProfiles?: { forConnection(connection: Connection): AuthenticationProfile };
   /** Backend-only live reader scoped to this plugin's declared local services.
@@ -306,7 +306,7 @@ export interface AuthMethod {
   /** Hands out a usable bearer token, for scripts that use a provider SDK directly. */
   token?(conn: Connection, opts: { force?: boolean; signal?: AbortSignal; persistCredentials?: (credentials: any) => void | Promise<void> }): Promise<TokenResult>;
   /** Optional deletion precondition. Unlike revoke, failures prevent deletion. */
-  beforeDelete?(conn: Connection): Promise<void> | void;
+  beforeDelete?(conn: Connection, binding?: { storageKey: string }): Promise<void> | void;
   /** Called when the connection is deleted. Never remove core-owned browser data. */
   revoke?(conn: Connection): Promise<void>;
 }
@@ -331,7 +331,10 @@ export interface ViewSchema {
   properties: Record<string, { type: 'string' | 'boolean' | 'number' | 'integer'; enum?: (string | boolean | number)[]; minLength?: number; maxLength?: number }>;
   required?: string[];
 }
+export interface LocalClient { key: string; label: string }
 export interface ViewContext {
+  /** Eligible callers for this binding. No secrets or cross-connection identifiers. */
+  clients?(): LocalClient[];
   binding: Readonly<{ id: string; serviceId: string; methodId: string; storageKey: string }>;
   signal: AbortSignal;
   /** Call after awaits and immediately before each local effect. */
@@ -398,7 +401,27 @@ export type ViewScreen =
   | { kind: 'diff'; before: string; after: string }
   | ViewAction | ViewForm | ViewCollection;
 
+export interface LocalOperationContext {
+  storageKey: string;
+  callerKey: string;
+  signal: AbortSignal;
+  /** Call after awaits and just before a local effect. */
+  checkAccess(): void;
+}
+export type LocalResult =
+  | { status: 200 | 201; data: Record<string, unknown> }
+  | { status: 400 | 403 | 404 | 409 | 413 | 422; code: string; version?: number };
+export interface LocalOperation {
+  id: string;
+  summary: string;
+  readOnly: boolean;
+  inputSchema: Record<string, unknown>;
+  outputSchema: Record<string, unknown>;
+  run(input: Record<string, unknown>, context: LocalOperationContext): LocalResult | Promise<LocalResult>;
+}
 export interface ServiceDefinition {
+  /** In-process, token-only operations for local services without upstream HTTP. */
+  localOperations?: LocalOperation[];
   views?: ConnectionViewDefinition[];
   /** Opt-in administrator-only booleans. Missing/invalid values always mean false.
    * These are independent of connect fields, plugin settings and shared credentials. */
