@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       ref: {description: Release tag or revision, required: true}
-      publish: {description: Attach to the existing stable release, type: boolean, default: false}
+      publish: {description: Attach to the existing release, type: boolean, default: false}
 permissions:
   contents: write
 jobs:

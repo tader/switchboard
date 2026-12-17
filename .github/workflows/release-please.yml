@@ -1,4 +1,4 @@
-name: Release please
+name: Publish development release
 on:
   push:
     branches: [main]
@@ -8,22 +8,31 @@ permissions:
   pull-requests: write
   issues: write
   actions: write
-concurrency:
-  group: release-please
-  cancel-in-progress: false
 jobs:
   release:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-please
+      queue: max
     outputs:
-      release_created: ${{ steps.release.outputs.release_created }}
-      tag_name: ${{ steps.release.outputs.tag_name }}
+      tag: ${{ steps.alpha.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --omit=dev
+      # Keep the stable proposal up to date. Only the manual workflow can release it.
       - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         id: release
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+          skip-github-release: true
       - name: Dispatch required checks for the release PR head
         if: steps.release.outputs.prs_created == 'true'
         env:
@@ -31,23 +40,46 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_PRS: ${{ steps.release.outputs.prs }}
         run: node .github/scripts/dispatch-release-checks.mjs
-  publish:
+      - name: Tag the triggering revision and create a draft prerelease
+        id: alpha
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: node .github/scripts/development-release.mjs
+
+  images:
     needs: release
-    if: needs.release.outputs.release_created == 'true'
+    if: needs.release.outputs.tag != ''
     uses: ./.github/workflows/docker-publish.yml
     with:
-      ref: ${{ needs.release.outputs.tag_name }}
-      stable: true
+      ref: ${{ needs.release.outputs.tag }}
+      versioned: true
     permissions:
       contents: read
       packages: write
 
   runtimes:
-    needs: [release, publish]
-    if: needs.release.outputs.release_created == 'true'
+    needs: release
+    if: needs.release.outputs.tag != ''
     uses: ./.github/workflows/prepared-runtimes.yml
     with:
-      ref: ${{ needs.release.outputs.tag_name }}
+      ref: ${{ needs.release.outputs.tag }}
       publish: true
     permissions:
       contents: write
+
+  publish:
+    needs: [release, images, runtimes]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Make the complete development build available
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          node .github/scripts/verify-runtimes.mjs
+          gh release edit "$TAG" --draft=false --prerelease --latest=false
