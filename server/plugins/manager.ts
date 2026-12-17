@@ -1,3 +1,4 @@
+import { validateLocalOperations } from '../local-schema.ts';
 import { validateViews } from '../view-schema.ts';
 import { admitContract, fenceContracts, retainUploadBinding } from '../contracts/admission.ts';
 import { browserProfileOwner, pluginBrowserProfiles, registerServiceProfiles, stopBrowserProfiles } from '../browser-profiles.ts';
@@ -288,6 +289,7 @@ class PluginManager {
       const services = instance.services ?? [];
       for (const s of services) {
         validateService(s);
+        if (s.localOperations !== undefined) validateLocalOperations(s);
         if (s.views !== undefined) {
           validateViews(s);
           for (const view of s.views) if (view.version !== 1) this.log(p, 'warn', 'Unsupported connection view version');
@@ -353,7 +355,7 @@ class PluginManager {
       dir: p.dir,
       dataDir,
       peer: hasConfiguredPeers(),
-      capabilities: { connectionViews: 1, deviceQr: true, deviceUpdates: true, deviceBrowser: true, browserProfiles: true, freshLocalBrowserProfiles: true, ownerBootstrapPreflight: true, dedicatedWebSocketCommands: true },
+      capabilities: { localOperations: 1, connectionViews: 1, deviceQr: true, deviceUpdates: true, deviceBrowser: true, browserProfiles: true, freshLocalBrowserProfiles: true, ownerBootstrapPreflight: true, dedicatedWebSocketCommands: true },
       browserProfiles: pluginBrowserProfiles(p.id),
       connectionPolicies: pluginConnectionPolicies(p.id),
       mcp: { oauth: mcpOAuth },

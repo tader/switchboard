@@ -1,3 +1,4 @@
+import { bindingStorageKey, localClients } from '../local-clients.ts';
 import { Hono, type Context } from 'hono';
 import type { Env } from '../auth.ts';
 import { sessionUser } from '../users.ts';
@@ -95,7 +96,7 @@ async function dispatch(c: Context<Env>, commandId?: string) {
     const command = commandId && view && Object.hasOwn(view.commands, commandId) ? view.commands[commandId] : undefined;
     if (!view || !registration || !row.binding_revision || (commandId && !command)) throw new ViewError(404, 'view_missing');
     audit = { id, name: row.name, serviceId: row.service_id };
-    const identity = sha256(JSON.stringify([registration.pluginId, row.service_id, id, row.binding_revision]));
+    const identity = bindingStorageKey(registration.pluginId, row);
     const scope = sha256(JSON.stringify([sha256(session), identity, row.method_id, generation(registration), viewId, 1]));
     const render = command ? undefined : renderBody.safeParse(data).data;
     const submit = command ? commandBody.safeParse(data).data : undefined;
@@ -145,6 +146,7 @@ async function dispatch(c: Context<Env>, commandId?: string) {
     }
     checkAccess();
     const ctx: ViewContext = {
+      ...(service?.localOperations ? { clients: () => { checkAccess(); return localClients(user.id, id, identity); } } : {}),
       binding: Object.freeze({ id, serviceId: row.service_id, methodId: row.method_id, storageKey: identity }),
       signal,
       checkAccess,

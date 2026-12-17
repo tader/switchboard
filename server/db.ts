@@ -394,6 +394,20 @@ const migrations: string[] = [
      actor TEXT NOT NULL, fingerprint TEXT NOT NULL, created_at INTEGER NOT NULL,
      activation TEXT NOT NULL DEFAULT 'pending', failed_at INTEGER, activated_at INTEGER
    );`,
+  // Forget only the caller identities for connections removed from the scope.
+  `CREATE TABLE local_caller_epochs (
+     token_id TEXT NOT NULL REFERENCES api_tokens(id) ON DELETE CASCADE,
+     connection_id TEXT NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
+     epoch TEXT NOT NULL, PRIMARY KEY(token_id,connection_id)
+   );
+   CREATE TRIGGER local_caller_revocation AFTER UPDATE OF connection_ids ON api_tokens
+   WHEN NEW.connection_ids IS NOT NULL BEGIN
+     INSERT OR REPLACE INTO local_caller_epochs(token_id,connection_id,epoch)
+     SELECT NEW.id,c.id,hex(randomblob(16)) FROM connections c
+     WHERE c.user_id=NEW.user_id
+       AND (OLD.connection_ids IS NULL OR c.id IN (SELECT value FROM json_each(OLD.connection_ids)))
+       AND NOT EXISTS (SELECT 1 FROM json_each(NEW.connection_ids) WHERE value=c.id);
+   END;`,
 ];
 
 export function initDb() {

@@ -260,6 +260,16 @@ Finite commands may declare `dedicatedSession: true` to use a quota-managed sess
 
 Command operations may declare `rest: { method: 'GET' | 'POST' | 'PUT', path: '/relative/path' }`. Core serves these under `/api/connections/:ref/plugin`, executing the command through its managed WebSocket adapter and returning its result directly as JSON. GET bindings require `readOnlyHint: true`. Paths must be unique per method and contain lowercase letters, digits, slashes, or hyphens. GET query arguments are validated against the input schema (boolean values are decoded); POST/PUT accept the argument object as JSON. Core generates `/plugin/openapi.json` from the operation schemas. These features currently require local connections.
 
+## Local operations
+
+For an in-process service with no upstream URL or OpenAPI document, check `ctx.capabilities?.localOperations === 1` and declare `ServiceDefinition.localOperations`. Each entry supplies a unique `id`, a `summary`, a `readOnly` hint, closed object schemas `inputSchema` and `outputSchema` (JSON Schema 2020-12), and `run(input, context)`. Validation runs at activation and on each call. Limit a service to 100 operations, each declaration to 32 KiB and each request and result to 256 KiB.
+
+Clients with a selected local connection can use an API token to GET `/api/connections/:id/local-operations` and POST a JSON object to `/api/connections/:id/local-operations/:operationId`. MCP exposes the same declarations through `search_operations`, `get_operation` and `call_operation`. Supply arguments in `body`. Cookie sessions, peer connections and raw proxy calls cannot invoke these handlers.
+
+The context carries an opaque `storageKey` shared with owner views and the deletion hook, an opaque per-authorization `callerKey`, an abort signal and a live `checkAccess()` guard. Call the guard after awaits and just before committing effects. Respect the 30-second timeout. Check any narrower plugin permissions on every read, write and retry. A view on the same service can use `ctx.clients()` to list eligible caller keys and safe labels. Match only by key. Refreshing an OAuth access token retains the key. Revoking the authorization, replacing the binding or removing and re-adding the connection invalidates it. Credentials are never handed to the handler.
+
+Return `{ status: 200, data }` or `{ status: 201, data }` with an object matching the declared output. For known rejections return a supported error status, a short lowercase underscore-separated `code` and optionally a numeric `version`. Exceptions and invalid output produce a generic failure. Deduplicate writes in plugin storage because a timed-out operation may have committed. Activity logs include the operation and status and exclude payloads.
+
 ## Connection views
 
 A service can add pages to its local HTTP connections with `ServiceDefinition.views`. The first view appears on the connection. The actions menu lists every view. Only the owner can open one, from a signed-in session on the regular web listener. API tokens, peer shares, public sharing links and MCP clients have no access to these pages or their commands.
