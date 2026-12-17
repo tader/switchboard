@@ -36,9 +36,8 @@ function fetcher(pkg: Record<string, unknown> = { version: target.version, manag
     const url = String(input);
     const routes: Record<string, unknown> = {
       'releases/latest': { tag_name: `v${target.version}`, body: 'Synthetic release' },
-      [`commits/v${target.version}`]: { sha: revision }, 'commits/main': { sha: revision },
+      [`commits/v${target.version}`]: { sha: revision },
       [`contents/package.json?ref=${revision}`]: { content: Buffer.from(JSON.stringify(pkg)).toString('base64') },
-      [`actions/workflows/check.yml/runs?head_sha=${revision}&event=push&status=success&per_page=10`]: { workflow_runs: [{ head_sha: revision, head_branch: 'main', conclusion: 'success' }] },
       [`compare/${baseRevision}...${revision}`]: { status: 'ahead', base_commit: { sha: baseRevision }, merge_base_commit: { sha: baseRevision } }, ...overrides,
     };
     const key = url.split('/repos/tader/switchboard/')[1];
@@ -58,11 +57,77 @@ test('release selection pins source, requires protocol and validates exact runni
   await assert.rejects(bindTarget(build, target, fetcher(undefined, { [`compare/${baseRevision}...${revision}`]: { status: 'behind' } })), /descendant/);
   await assert.rejects(selectTarget('stable', 'checkout', (async () => { throw Error('network'); }) as typeof fetch));
 });
-test('validated main requires successful exact CI and source Compose never requests a registry', async () => {
-  const found = await selectTarget('validated-main', 'compose', fetcher(), true);
-  assert.equal(found.image, undefined); assert.equal(found.revision, revision);
-  await assert.rejects(selectTarget('validated-main', 'checkout', fetcher(undefined, { [`actions/workflows/check.yml/runs?head_sha=${revision}&event=push&status=success&per_page=10`]: { workflow_runs: [] } })), /validation/);
+const alpha = { tag_name: 'v1.1.0-alpha.10', draft: false, prerelease: true, body: 'Synthetic alpha' };
+const alphaPackage = { version: alpha.tag_name.slice(1), managedUpgradeProtocol: 1 };
+const releasePage = 'releases?per_page=100&page=1';
+const alphaRoutes = {
+  [releasePage]: [
+    { ...alpha, tag_name: 'v1.1.0-alpha.9' }, alpha,
+    { ...alpha, tag_name: 'v1.1.0-alpha.11', draft: true },
+    { ...alpha, tag_name: 'v1.1.0-alpha.12', prerelease: false },
+    { ...alpha, tag_name: 'v1.1.0' }, { ...alpha, tag_name: 'v1.1.0-beta.1' },
+    { ...alpha, tag_name: 'v1.1.0-alpha.13/other' },
+  ],
+  [`commits/${alpha.tag_name}`]: { sha: revision },
+};
+
+test('development selects the highest published alpha and pins its exact Compose image', async () => {
+  const github = fetcher(alphaPackage, alphaRoutes);
+  const registry: typeof fetch = async input => {
+    if (String(input).startsWith('https://ghcr.io/token?')) return Response.json({ token: 'synthetic' });
+    if (String(input) === `https://ghcr.io/v2/tader/switchboard/manifests/sha-${revision}`)
+      return new Response('{}', { headers: { 'docker-content-digest': 'sha256:' + 'c'.repeat(64) } });
+    return github(input);
+  };
+  const found = await selectTarget('development', 'compose', registry);
+  assert.equal(found.version, alphaPackage.version);
+  assert.equal(found.channel, 'development');
+  assert.equal(found.notes, alpha.body);
+  assert.equal(found.url, 'https://github.com/tader/switchboard/releases/tag/' + alpha.tag_name);
+  assert.equal(found.image, 'ghcr.io/tader/switchboard@sha256:' + 'c'.repeat(64));
+  assert.equal(eligible(build, await bindTarget(build, found, github)), true);
+  assert.equal(eligible({ ...build, version: found.version }, { ...found, baseRevision }), false);
+  assert.equal(eligible(build, { ...found, baseRevision, channel: 'stable' }), false);
+  // Source builds never need a registry, even when the first page contains no alphas.
+  const source = await selectTarget('development', 'compose', fetcher(alphaPackage, {
+    ...alphaRoutes, [releasePage]: Array(100).fill({ ...alpha, draft: true }), 'releases?per_page=100&page=2': [alpha],
+  }), true);
+  assert.equal(source.image, undefined);
+  assert.equal(source.revision, revision);
+  await assert.rejects(selectTarget('development', 'runtime', github), /stable/);
+  await assert.rejects(selectTarget('development', 'checkout', fetcher(alphaPackage, { [releasePage]: [] })), /No development/);
+  await assert.rejects(selectTarget('development', 'checkout', fetcher(undefined, alphaRoutes)), /version/);
+  await assert.rejects(selectTarget('development', 'compose', github), /Unexpected external/);
   await assert.rejects(selectTarget('stable', 'compose', fetcher()), /Unexpected external/);
+});
+
+test('alpha updates verify the installed tag and its source history while retaining the real base revision', async () => {
+  const installed = { ...build, version: '1.1.0-alpha.9' };
+  const parent = 'c'.repeat(40);
+  const tag = `commits/v${installed.version}`;
+  const compare = `compare/${parent}...${revision}`;
+  const patch = `-  "version": "1.0.0",\n+  "version": "${installed.version}",\n`;
+  const commit = { sha: baseRevision, parents: [{ sha: parent }], files: [
+    { filename: 'package.json', status: 'modified', changes: 2, patch },
+    { filename: 'package-lock.json', status: 'modified', changes: 4, patch: patch.repeat(2) },
+  ] };
+  const routes = { [tag]: commit, [compare]: { status: 'ahead', base_commit: { sha: parent }, merge_base_commit: { sha: parent } } };
+  const next = await selectTarget('development', 'checkout', fetcher(alphaPackage, alphaRoutes));
+  for (const candidate of [next, target]) {
+    const bound = await bindTarget(installed, candidate, fetcher(undefined, routes));
+    assert.equal(bound.baseRevision, baseRevision);
+    assert.equal(eligible(installed, bound), true);
+    assert.equal(eligible({ ...installed, revision: parent }, bound), false);
+  }
+  for (const change of [
+    { sha: parent }, { parents: [] }, { files: [...commit.files, { filename: 'server/main.ts' }] },
+    { files: [{ ...commit.files[0], patch: patch.replace('version', 'description') }, commit.files[1]] },
+  ]) {
+    await assert.rejects(bindTarget(installed, next, fetcher(undefined, { ...routes, [tag]: { ...commit, ...change } })), /installed/);
+  }
+  await assert.rejects(bindTarget(installed, next, fetcher(undefined, { ...routes, [compare]: { status: 'diverged' } })), /descendant/);
+  const older = await bindTarget(installed, { ...target, version: '1.0.0' }, fetcher());
+  assert.equal(eligible(installed, older), false);
 });
 test('published image must exist and is pinned to digest', async () => {
   let n = 0;
@@ -953,6 +1018,38 @@ test('admin-only jobs and one-time narrow enrollment reject scoped, MCP, peer an
   await req('/updater/report', token, { id: failed.id, state: 'failed', reason: 'preflight', error: 'synthetic-secret' });
   const failure = (await (await req('/updater/poll', token, {})).json() as any).job;
   assert.match(failure.error, /validate the installation/); assert.ok(!failure.error.includes('synthetic-secret'));
+
+  // The legacy channel must drop even a fresh cached main target, without disrupting enrollment or prior jobs.
+  const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  atomic(stateFile, { ...saved, channel: 'validated-main', attemptedAt: Date.now(), target: { ...target, channel: 'validated-main' } });
+  const status = async () => (await (await req('/admin', full, undefined, 'GET')).json()) as any;
+  const migrated = await status();
+  assert.equal(migrated.channel, 'development');
+  assert.equal(migrated.target, undefined);
+  assert.equal(migrated.job.id, failed.id);
+  assert.equal((await req('/admin/jobs', full)).status, 409);
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = fetcher(alphaPackage, alphaRoutes);
+    assert.equal((await req('/admin/check', full)).status, 200);
+    assert.equal((await status()).target.version, alphaPackage.version);
+    assert.equal((await req('/admin/jobs', full)).status, 202);
+    const polled = (await (await req('/updater/poll', token, {})).json() as any).job;
+    assert.equal(polled.target.channel, 'validated-main', 'protocol 1 updater compatibility');
+    assert.equal(polled.target.revision, revision);
+    assertTarget(polled.target);
+    assert.equal((await req('/admin/channel', full, { channel: 'stable' }, 'PUT')).status, 409);
+    await req('/admin/jobs/cancel', full);
+    globalThis.fetch = fetcher();
+    assert.equal((await req('/admin/channel', full, { channel: 'stable' }, 'PUT')).status, 200);
+    assert.equal((await status()).target.channel, 'stable');
+    globalThis.fetch = fetcher(alphaPackage, alphaRoutes);
+    for (const channel of ['development', 'validated-main']) {
+      assert.equal((await req('/admin/channel', full, { channel }, 'PUT')).status, 200);
+      assert.equal((await status()).target.channel, 'development');
+    }
+    assert.equal((await req('/admin/channel', full, { channel: 'unknown' }, 'PUT')).status, 400);
+  } finally { globalThis.fetch = originalFetch; }
 
   const frozen = runningBuild();
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ version: '9.0.0' }));
