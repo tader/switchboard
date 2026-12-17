@@ -80,18 +80,26 @@ GitHub reports them fully mergeable. It runs after CI and every five minutes
 and never bypasses protection or executes PR code. After a bot merge it
 explicitly dispatches main checks and Release Please because `GITHUB_TOKEN`
 merges do not trigger push workflows. A failed dispatch is reported as a failed
-workflow; rerun the named main workflow manually if needed. Draft PRs and PRs
-with requested changes stay paused. Fork PRs require a manual merge decision.
+workflow. Rerun the named main workflow manually if needed. Draft PRs, release
+branches and PRs with requested changes stay paused. Fork PRs require a manual
+merge decision.
 
-## Automatic versions
+## Development and stable releases
 
-`.github/workflows/release-please.yml` maintains version/changelog PRs and creates
-releases after those PRs merge. Release PRs need the same required CI checks and
-resolved conversations as other PRs; no approving review is required. The release
-workflow explicitly dispatches CI on bot PR
-heads and publishes matching application/updater images and prepared runtimes.
-Wait for publication to finish before deploying a released version.
+Every normal merge into `main` runs **Publish development release**. Bot merges
+explicitly dispatch this workflow and the main checks with edge publishing enabled.
+Release Please keeps a draft PR for the next stable version and changelog.
+The development workflow uses that version with an incrementing `-alpha.N` suffix.
+Until Release Please proposes a version, development builds use the next patch.
+Only the tag gets the alpha version commit. After Docker and the four desktop
+runtimes finish and the checksums match, GitHub publishes the prerelease.
+Rerun the failed jobs for an incomplete build. A retry reuses the same tag.
 
-Bot merges with `GITHUB_TOKEN` do not trigger push workflows. The automatic merge
-workflow explicitly dispatches main validation with edge publishing enabled and
-Release Please; a manual CI dispatch does not publish edge images by default.
+For a stable release, review the draft Release Please PR and wait for CI. In
+**Actions → Publish stable release → Run workflow**, select `main` and enter
+the version shown in the PR without the leading `v` (for example `0.24.0`).
+The workflow verifies the proposal, merges through normal branch protection,
+then runs Release Please and publishes versioned images, `latest` and desktop
+runtimes. Leave the PR in draft until running the workflow. If the branch has
+changed, review the refreshed proposal and run again. Wait for packaging to
+finish before deploying. A stable version-only merge does not start another alpha.

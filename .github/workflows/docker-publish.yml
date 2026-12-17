@@ -5,7 +5,7 @@ on:
       ref:
         type: string
         required: true
-      stable:
+      versioned:
         type: boolean
         default: false
       publish:
@@ -21,7 +21,7 @@ on:
         description: Commit SHA or release tag
         required: true
         default: main
-      stable:
+      versioned:
         description: Publish a released version (tag must match package.json)
         type: boolean
         default: false
@@ -74,7 +74,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REF: ${{ inputs.ref }}
-          STABLE: ${{ inputs.stable }}
+          STABLE: ${{ inputs.versioned }}
           REPOSITORY: ${{ github.repository }}
         run: node .github/scripts/image-tags.mjs >> "$GITHUB_OUTPUT"
       - name: Build application once for the native architecture
@@ -182,7 +182,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
-      group: docker-tags-${{ inputs.stable && inputs.ref || 'edge' }}
+      group: docker-tags-${{ inputs.versioned && inputs.ref || 'edge' }}
       cancel-in-progress: false
     steps:
       - name: Require every native build and test
@@ -206,7 +206,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REF: ${{ inputs.ref }}
-          STABLE: ${{ inputs.stable }}
+          STABLE: ${{ inputs.versioned }}
           REPOSITORY: ${{ github.repository }}
         run: node .github/scripts/image-tags.mjs >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -231,5 +231,5 @@ jobs:
           DIGESTS: ${{ runner.temp }}/digests
           REPOSITORY: ${{ github.repository }}
           EXPECTED_SHA: ${{ needs.source.outputs.sha }}
-          STABLE: ${{ inputs.stable }}
+          STABLE: ${{ inputs.versioned }}
         run: bash .github/scripts/publish-image-manifests.sh
