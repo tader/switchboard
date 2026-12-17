@@ -147,19 +147,33 @@ try {
         [255, 0, 0, 255],
       ],
     );
-    options.connections.push({ ...account, id: 'second', name: 'Work' });
+    options.connections.push({
+      ...account,
+      id: 'second',
+      name: 'Work',
+      peer: 'Example peer',
+      binding: 'shared',
+      imageLimit: 2000000,
+    });
     await button('Give feedback').click();
     await page.getByText('github.com/tader/switchboard').waitFor();
     await dialog.getByLabel('Title').fill('A request');
     await dialog.getByLabel(/Describe your idea/).fill('Please add this.');
     assert.ok(await button('Review issue').isDisabled());
-    await dialog.getByLabel('GitHub connection').selectOption('second');
+    await dialog.getByLabel('GitHub connection').selectOption({ label: 'Work · via Example peer' });
+    await dialog.getByText(/repository name through Example peer/).waitFor();
     await button('Review issue').click();
+    await dialog.getByText(/issue through Example peer/).waitFor();
+    await checkWidth();
+    await snapshot('peer-review');
+    assert.equal(reviews.at(-1).binding, 'shared');
+    assert.ok(await button('Create issue').isDisabled());
     await dialog.getByRole('checkbox').check();
     await button('Create issue').click();
     await button('Done').click();
     assert.equal(submitted[1].kind, 'feedback');
     assert.equal(submitted[1].connection, 'second');
+    assert.doesNotMatch(JSON.stringify(submitted[1]), /Example peer/);
     assert.match(submitted[1].body, /Page: Connections/);
     // Use a synthetic video track to exercise one-frame capture without accessing a display.
     await page.evaluate(() => {
@@ -195,6 +209,16 @@ try {
     assert.doesNotMatch(await nested.getByLabel('Diagnostics and page context').inputValue(), /Keep my draft/);
     await nested.getByRole('button', { name: 'Cancel' }).click();
     assert.equal(await dialog.getByLabel(/Describe your idea/).inputValue(), 'Keep my draft.');
+    await button('Cancel').click();
+    options.connections = [{ ...account, peer: 'Legacy peer', binding: '' }];
+    await button('Give feedback').click();
+    await dialog.getByText(/Update Switchboard on Legacy peer/).waitFor();
+    await dialog.getByLabel('Title').fill('Review offline');
+    await dialog.getByLabel(/Describe your idea/).fill('Keep this draft.');
+    assert.ok(await button('Review issue').isDisabled());
+    await button('Review for manual submission').click();
+    assert.ok(await button('Open GitHub').isDisabled());
+    await button('Edit').click();
     await button('Cancel').click();
     options.connections = [];
     await button('Give feedback').click();

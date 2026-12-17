@@ -14,7 +14,7 @@ type Target = {
   services: string[];
   builtins?: string[];
 };
-type Account = { id: string; binding: string; name: string; account?: string };
+type Account = { id: string; binding: string; name: string; account?: string; peer?: string; imageLimit?: number };
 type Options = { connections: Account[]; targets: Target[] };
 type Review = { ticket: string; login: string; private: boolean; upload: boolean };
 const core: Target = { id: 'core', name: 'Switchboard', repo: 'tader/switchboard', services: [] };
@@ -116,7 +116,9 @@ function Composer({ report, close }: { report: Report; close: () => void }) {
       setTarget(dest?.id ?? '');
       pristine.current = initialContext(report, dest);
       setContext(pristine.current);
-      if (data.connections.length === 1) setConnection(data.connections[0].id);
+      const available = data.connections.filter(a => a.binding);
+      if (available.length === 1) setConnection(available[0].id);
+      else if (data.connections.length === 1) setConnection(data.connections[0].id);
     };
     request<Options>('options')
       .then(init)
@@ -129,6 +131,7 @@ function Composer({ report, close }: { report: Report; close: () => void }) {
     top.current?.scrollIntoView({ block: 'nearest' });
   }, [review, manual, result, error]);
   const account = options?.connections.find(a => a.id === connection);
+  const tooLarge = !!account?.imageLimit && image.split(',')[1]?.length > account.imageLimit;
   const target = options?.targets.find(t => t.id === targetId);
   const selected = { target: targetId, connection, repo: target?.repo, binding: account?.binding };
   const heading = (bug ? '[Bug] ' : '[Feedback] ') + title.trim();
@@ -195,7 +198,12 @@ function Composer({ report, close }: { report: Report; close: () => void }) {
               Cancel
             </Button>
             {options?.connections.length ? (
-              <Button loading={busy} disabled={!account || !valid || busy} variant="primary" onClick={send}>
+              <Button
+                loading={busy}
+                disabled={!account?.binding || tooLarge || !valid || busy}
+                variant="primary"
+                onClick={send}
+              >
                 Review issue
               </Button>
             ) : (
@@ -338,7 +346,7 @@ function Composer({ report, close }: { report: Report; close: () => void }) {
                 {options.connections.map(a => (
                   <option key={a.id} value={a.id}>
                     {a.name}
-                    {a.account ? ' · ' + a.account : ''}
+                    {a.peer ? ' · via ' + a.peer : a.account ? ' · ' + a.account : ''}
                   </option>
                 ))}
               </Select>
@@ -353,8 +361,14 @@ function Composer({ report, close }: { report: Report; close: () => void }) {
           </p>
           {!options.connections.length && (
             <p className={muted}>
-              Sign in to Switchboard and add or reconnect a local GitHub account in Connections, or review and copy this
-              draft to GitHub manually.
+              Add or reconnect a GitHub account in Connections, check that your sharing peer is online, or submit manually.
+            </p>
+          )}
+          {account?.peer && (
+            <p className={muted + ' break-words'}>
+              {account.binding
+                ? `Review sends the repository name through ${account.peer} to check access. Your draft stays here until you approve it.`
+                : `Update Switchboard on ${account.peer} to submit through this connection, or submit manually.`}
             </p>
           )}
           <label className="block space-y-1.5 font-medium">
@@ -383,11 +397,16 @@ function Composer({ report, close }: { report: Report; close: () => void }) {
             />
           </label>
           <ReportImage key={targetId} image={image} change={setImage} disabled={busy} />
+          {tooLarge && (
+            <p role="alert">This image is too large for a shared connection. Use a smaller screenshot or submit manually.</p>
+          )}
           <p className={muted}>
             Remove personal details and secrets.{' '}
-            {options.connections.length > 0
-              ? 'Review checks the account and repository with GitHub. Your draft stays here until you approve it.'
-              : 'You can review and copy this draft without sending anything to GitHub.'}
+            {account?.peer
+              ? null
+              : options.connections.length > 0
+                ? 'Review checks the account and repository with GitHub. Your draft stays here until you approve it.'
+                : 'You can review and copy this draft without sending anything to GitHub.'}
           </p>
           {options.connections.length > 0 && (
             <button
@@ -414,6 +433,11 @@ function Composer({ report, close }: { report: Report; close: () => void }) {
               <strong>{kind}</strong>
             </div>
           </div>
+          {review && account?.peer && (
+            <p className="break-words">
+              The shared connection sends your issue{image ? ' and screenshot' : ''} through {account.peer} to GitHub.
+            </p>
+          )}
           {review && !review.upload && (
             <p className={muted}>
               GitHub may omit the {kind} label without write access. The title still identifies the report.

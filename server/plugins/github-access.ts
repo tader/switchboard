@@ -49,7 +49,7 @@ export function parseRepo(input: string, ref?: string, subpath?: string): RepoRe
   return { repo: s, ref: r, path: p || undefined };
 }
 
-function isGithubConnection(connection: ConnectionView): boolean {
+export function isGithubConnection(connection: ConnectionView): boolean {
   return connection.kind === 'http' && (connection.peer
     ? /^(?:peer\/[A-Za-z0-9_-]+\/)+github$/.test(connection.serviceId)
     : connection.serviceId === 'github');
