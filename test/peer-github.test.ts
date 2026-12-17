@@ -1,6 +1,7 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -62,7 +63,7 @@ async function launch(role: string, port: number, providerUrl: string, extra: Re
   return { call, dir };
 }
 
-test('plugin releases, installation and updates use a shared GitHub connection without copying its token', async () => {
+test('plugin management and feedback use a shared GitHub connection without copying its token', async t => {
   for (let n = 0; n < commits.length; n++) {
     const dir = path.join(scratch, commits[n], 'archive-root');
     fs.mkdirSync(dir, { recursive: true });
@@ -74,7 +75,10 @@ test('plugin releases, installation and updates use a shared GitHub connection w
     await tar.c({ gzip: true, file, cwd: path.dirname(dir) }, ['archive-root']);
     archives.set(commits[n], fs.readFileSync(file));
   }
-  upstream = http.createServer((req, res) => {
+  const writes: Buffer[] = [];
+  let issueStatus = 201, author = 1;
+  const asset = 'https://github.com/user-attachments/assets/00000000-0000-0000-0000-000000000000';
+  upstream = http.createServer(async (req, res) => {
     const pathname = req.url!;
     const host = String(req.headers['x-test-upstream']);
     seen.push({ path: pathname, host, instance: String(req.headers['x-test-instance']), auth: req.headers.authorization });
@@ -86,7 +90,22 @@ test('plugin releases, installation and updates use a shared GitHub connection w
     if (req.headers.authorization !== `Bearer ${secret}`) { res.writeHead(404); res.end('{}'); return; }
     res.setHeader('content-type', 'application/json');
     if (pathname.includes('/contents/')) { res.end(JSON.stringify({ schemaVersion: 1, plugins: [{ id: 'peer-github-app', name: 'Peer app', description: '', repo: 'owner/private' }] })); return; }
-    if (pathname === '/user') { res.end(JSON.stringify({ id: 1, login: 'owner' })); return; }
+    if (pathname === '/user') { res.end(JSON.stringify({ id: author, login: 'owner' })); return; }
+    if (pathname === '/repos/tader/switchboard') {
+      res.end(JSON.stringify({ id: 5, full_name: 'tader/switchboard', private: false, has_issues: true, permissions: { push: true } }));
+      return;
+    }
+    if (req.method === 'POST') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      writes.push(Buffer.concat(chunks));
+      if (host === 'uploads.github.com') {
+        assert.match(pathname, /^\/user-attachments\/assets\?.*repository_id=5$/);
+        res.writeHead(201); res.end(JSON.stringify({ url: asset })); return;
+      }
+      assert.equal(pathname, '/repos/tader/switchboard/issues');
+      res.writeHead(issueStatus); res.end(JSON.stringify({ number: 7, labels: [{ name: 'feedback' }] })); return;
+    }
     if (pathname.includes('/releases')) {
       const items = Array.from({ length: release + 1 }, (_, n) => ({ tag_name: `v1.${release - n}.0`, published_at: '2026-01-01T00:00:00Z' }));
       res.end(JSON.stringify(pathname.endsWith('/latest') ? items[0] : items)); return;
@@ -107,7 +126,7 @@ test('plugin releases, installation and updates use a shared GitHub connection w
     const original = globalThis.fetch;
     globalThis.fetch = (input, init = {}) => {
       const url = new URL(input);
-      if (!['api.github.com', 'codeload.github.com'].includes(url.hostname)) return original(input, init);
+      if (!['api.github.com', 'codeload.github.com', 'uploads.github.com'].includes(url.hostname)) return original(input, init);
       const headers = new Headers(init.headers);
       headers.set('x-test-upstream', url.hostname);
       headers.set('x-test-instance', process.env.SWITCHBOARD_TEST_INSTANCE);
@@ -175,14 +194,87 @@ test('plugin releases, installation and updates use a shared GitHub connection w
   });
   assert.equal((await consumer.call('POST', '/api/admin/plugins/releases', { repo: 'owner/private', githubConnectionId: wrong.id })).status, 400);
 
+  const accounts = async () => (await consumer.call('GET', '/api/feedback/options')).data.connections;
+  const [account] = await accounts();
+  const selection = { target: 'core', repo: 'tader/switchboard', connection: shared.id, binding: account.binding };
+  const draft = { ...selection, kind: 'feedback', title: 'Reviewed title', body: 'Private draft text', consent: true };
+  const review = async () => {
+    const result = await consumer.call('POST', '/api/feedback/review', selection);
+    assert.equal(result.status, 200, JSON.stringify(result.data));
+    assert.equal(result.data.login, 'owner');
+    return result.data.ticket;
+  };
+  const submit = (ticket: string, extra = {}) => consumer.call('POST', '/api/feedback/submit', { ...draft, ticket, ...extra });
+  await t.test('reviewed feedback uses only the chosen peer and omits the draft from activity', async () => {
+    assert.equal((await accounts()).length, 1);
+    assert.equal(account.id, shared.id);
+    assert.equal(account.peer, 'GitHub owner');
+    assert.match(account.binding, /^[a-f0-9]{64}$/);
+    for (const change of [{ binding: 'stale' }, { connection: wrong.id, binding: wrong.bindingRevision }]) {
+      assert.equal((await consumer.call('POST', '/api/feedback/review', { ...selection, ...change })).status, 400);
+    }
+    const ticket = await review();
+    assert.equal((await submit(ticket, { consent: false })).status, 400);
+    assert.equal(writes.length, 0);
+    const image = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const result = await submit(ticket, { image });
+    assert.deepEqual(result.data, { url: 'https://github.com/tader/switchboard/issues/7', labeled: true });
+    assert.equal((await submit(ticket)).status, 409);
+    assert.equal(writes.length, 2);
+    assert.deepEqual(writes[0], Buffer.from(image, 'base64'));
+    assert.deepEqual(JSON.parse(writes[1].toString()), {
+      title: draft.title, body: draft.body + '\n\n![Screenshot](' + asset + ')', labels: ['feedback'],
+    });
+    assert(seen.slice(-4).every(r => r.instance === 'owner' && r.auth === 'Bearer ' + secret));
+    const db = new DatabaseSync(path.join(owner.dir, 'switchboard.db'), { readOnly: true });
+    try {
+      const logged = db.prepare("SELECT request_body FROM audit_log WHERE method = 'POST' AND peer_id = ?").all(ownerPeer);
+      assert.equal(logged.length, 2);
+      assert(logged.every(row => row.request_body === null));
+    } finally { db.close(); }
+  });
+
+  await t.test('shared writes stop on account changes, oversized uploads and failed authorization', async () => {
+    const ticket = await review();
+    author++;
+    assert.equal((await submit(ticket)).status, 400);
+    const large = await submit(await review(), { image: 'a'.repeat(account.imageLimit + 1) });
+    assert.match(large.data.error, /too large/);
+    assert.equal(writes.length, 2);
+    issueStatus = 401;
+    assert.match((await submit(await review())).data.error, /owner to reconnect/);
+    assert.equal(writes.length, 3, 'a rejected write is never replayed');
+  });
+
+  await t.test('a stale catalogue cannot authorize a different connection on the owner', async () => {
+    const ticket = await review();
+    const db = new DatabaseSync(path.join(owner.dir, 'switchboard.db'));
+    const revision = db.prepare('SELECT binding_revision FROM connections WHERE id = ?').get(ownerConnection)!.binding_revision;
+    const replace = db.prepare('UPDATE connections SET binding_revision = ? WHERE id = ?');
+    try {
+      // Simulate a reconnect before the new catalogue reaches the consumer.
+      replace.run('changed', ownerConnection);
+      const before = seen.length;
+      assert.equal((await submit(ticket)).status, 400);
+      assert.equal(seen.length, before);
+    } finally {
+      replace.run(revision, ownerConnection);
+      db.close();
+    }
+  });
+
   for (const file of ['switchboard.db', 'switchboard.db-wal']) if (fs.existsSync(path.join(consumer.dir, file))) {
     assert(!fs.readFileSync(path.join(consumer.dir, file)).includes(Buffer.from(secret)), 'consumer stores no upstream token');
   }
   release = 2;
   const preview = await consumer.call('POST', '/api/admin/plugins/update/plan', { updates: [{ id: 'peer-github-app', githubConnectionId: shared.id }] });
   assert.equal(preview.status, 200, JSON.stringify(preview.data));
+  const pending = await review();
   await owner.call('PUT', `/api/connections/${ownerConnection}/shares`, { peerIds: [] });
   await waitFor(async () => (await consumer.call('GET', '/api/connections')).data.find((c: any) => c.id === shared.id)?.status === 'unavailable');
+  assert.deepEqual(await accounts(), []);
+  assert.equal((await submit(pending)).status, 400);
+  assert.equal(writes.length, 3);
   const applied = await consumer.call('POST', '/api/admin/plugins/apply', { planId: preview.data.planId });
   assert.equal(applied.status, 503, JSON.stringify(applied.data));
   assert.equal((await consumer.call('GET', '/api/admin/plugins/peer-github-app')).data.version, '1.1.0');
