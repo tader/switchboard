@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.24.0](https://github.com/tader/switchboard/compare/v0.23.0...v0.24.0) (2026-12-17)
+
+
+### Features
+
+* expose scoped local plugin operations over REST and MCP ([#122](https://github.com/tader/switchboard/issues/122)) ([10462bf](https://github.com/tader/switchboard/commit/10462bf8ba581b779461f82ec9681a501ed68dbe))
+* let plugins provide connection-scoped views and commands ([#119](https://github.com/tader/switchboard/issues/119)) ([6a4fcdd](https://github.com/tader/switchboard/commit/6a4fcddb724d305d74ea8b47782202e834d0f558))
+* let users review and submit bug reports and feedback to GitHub ([#121](https://github.com/tader/switchboard/issues/121)) ([93fa127](https://github.com/tader/switchboard/commit/93fa127d238da70d8e52ccce0b5db1696c730dd5))
+
+
+### Bug Fixes
+
+* allow reviewed issue submission through shared GitHub connections ([#124](https://github.com/tader/switchboard/issues/124)) ([7d64330](https://github.com/tader/switchboard/commit/7d64330290445ff7eb7c9fead1fb4c1783093d9b))
+* follow published development releases for managed Compose updates ([#125](https://github.com/tader/switchboard/issues/125)) ([c8f9d8d](https://github.com/tader/switchboard/commit/c8f9d8d160b4eca2da2d4bf90dc37997aeed0ff7))
+
 ## [0.23.0](https://github.com/tader/switchboard/compare/v0.22.1...v0.23.0) (2026-12-16)
 
 
