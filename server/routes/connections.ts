@@ -1,3 +1,4 @@
+import { localRoutes } from './local-operations.ts';
 import { boundAttempt, finishAttempt, outcome, redeem, remember, verifyAttempt } from '../diagnostics.ts';
 import { views, withViews } from './views.ts';
 import { readOutput } from '../activity-output.ts';
@@ -30,6 +31,7 @@ api.use('/audit/:id/output*', async (c, next) => { c.header('cache-control', 'no
 api.use('/connections/:id/views/*', async (c, next) => { c.header('cache-control', 'no-store'); await next(); });
 api.use('*', requireUser);
 api.route('/', views);
+api.route('/', localRoutes);
 if(config.sharedContracts)api.route('/', contracts);
 
 api.get('/services', (c) => {
