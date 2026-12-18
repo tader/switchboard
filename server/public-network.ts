@@ -42,7 +42,10 @@ export async function publicOAuthFetch(url: URL, init: RequestInit | undefined, 
   if (current?.controller.signal.aborted || signal.aborted) { socket?.destroy(); throw signal.reason ?? current?.controller.signal.reason; }
   return new Promise((resolve, reject) => {
     const req = https.request(url, {
-      ...(socket ? { createConnection: () => socket } : trust ? {agent:false,ca:trust.ca,allowPartialTrustChain:true} : {}), method: init?.method ?? 'GET', headers: Object.fromEntries(headers), signal,
+      // A preconnected socket bypasses the HTTPS agent. Without its default port Node adds :80 to Host.
+      ...(socket ? { createConnection: () => socket, defaultPort: 443 }
+        : trust ? { agent: false, ca: trust.ca, allowPartialTrustChain: true } : {}),
+      method: init?.method ?? 'GET', headers: Object.fromEntries(headers), signal,
       lookup: (_host, options, callback) => {
         if (typeof options === 'object' && options.all) callback(null, addresses);
         else callback(null, address.address, address.family);
