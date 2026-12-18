@@ -105,7 +105,9 @@ test('upgrade preserves existing non-expiring tokens and adds refresh storage', 
   const user = users.createUser('legacy-token-user', 'user');
   const legacy = users.createToken(user.id, 'Existing authorization', null);
   const version = one('PRAGMA user_version').user_version;
-  database.db.exec(`DROP TRIGGER local_caller_revocation; DROP TABLE local_caller_epochs; DROP TABLE outbound_changes; DROP TABLE outbound_authorities; DROP TABLE oauth_refresh_tokens; PRAGMA user_version = ${version - 3}`);
+  database.db.exec(`DROP TRIGGER client_role_disconnect; DROP TRIGGER client_role_scope;
+    DROP INDEX token_role; ALTER TABLE api_tokens DROP COLUMN role_id; ALTER TABLE oauth_codes DROP COLUMN role_id; DROP TABLE client_roles;
+    DROP TRIGGER local_caller_revocation; DROP TABLE local_caller_epochs; DROP TABLE outbound_changes; DROP TABLE outbound_authorities; DROP TABLE oauth_refresh_tokens; PRAGMA user_version = ${version - 4}`);
   database.db.close();
   initDb();
   assert.equal(one('PRAGMA user_version').user_version, version);

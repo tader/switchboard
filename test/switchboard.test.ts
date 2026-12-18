@@ -883,6 +883,55 @@ test('users: invite, sign in, admin-only areas', async () => {
   cookie = adminCookie;
 });
 
+test('client roles are private, update every assigned token and never grant management', async () => {
+  const roles = '/api/client-roles';
+  const input = { name: 'Reports', connectionIds: [connId] };
+  const created = await req('POST', roles, input);
+  assert.equal(created.status, 201);
+  const roleId = created.data.id;
+  const path = `${roles}/${roleId}`;
+  assert.equal((await req('POST', roles, { ...input, name: ' reports ' })).status, 409);
+  assert.equal((await req('PUT', path, { ...input, connectionIds: ['missing'] })).status, 400);
+  const other = { cookie: aliceCookie };
+  assert.deepEqual((await req('GET', roles, undefined, other)).data, []);
+  assert.equal((await req('POST', roles, input, other)).status, 400);
+  assert.equal((await req('PUT', path, input, other)).status, 404);
+  assert.equal((await req('DELETE', path, undefined, other)).status, 404);
+  assert.equal((await req('POST', '/api/tokens', { name: 'other', roleId }, other)).status, 400);
+  for (const invalid of [{ roleId: null }, { roleId: '' }, { roleId, connectionIds: null }, { roleId, ...input }]) {
+    assert.equal((await req('POST', '/api/tokens', { name: 'invalid', ...invalid })).status, 400);
+  }
+  const first = (await req('POST', '/api/tokens', { name: 'first', roleId })).data;
+  const second = (await req('POST', '/api/tokens', { name: 'second' })).data;
+  const secondPath = `/api/tokens/${second.token.id}`;
+  assert.deepEqual((await req('PATCH', secondPath, { roleId })).data.connectionIds, [connId]);
+  assert.equal((await req('PATCH', secondPath, { name: 'renamed' })).data.roleId, roleId);
+  assert.equal((await req('DELETE', path)).status, 409);
+  for (const connectionIds of [[connId], []]) {
+    assert.equal((await req('PUT', path, { name: 'Weekly', connectionIds })).status, 200);
+    for (const { secret } of [first, second]) {
+      const headers = { authorization: `Bearer ${secret}` };
+      assert.deepEqual((await req('GET', '/api/connections', undefined, headers)).data.map((c: any) => c.id), connectionIds);
+      assert.equal((await req('GET', roles, undefined, headers)).status, 403);
+      assert.equal((await req('PUT', path, input, headers)).status, 403);
+      assert.equal((await req('GET', '/api/tokens', undefined, headers)).status, 403);
+      assert.equal((await req('POST', '/api/call', { connection: connId, url: '/' }, headers)).status, connectionIds.length ? 200 : 403);
+    }
+  }
+  const temporary = (await req('POST', '/api/connections', { name: 'temporary', service: 'http', method: 'header',
+    config: { baseUrl: up, key: 'demo', header: 'X-Key' } })).data.connection;
+  await req('PUT', path, { name: 'Weekly', connectionIds: [temporary.id] });
+  assert.equal((await req('DELETE', `/api/connections/${temporary.id}`)).status, 200);
+  assert.deepEqual((await req('GET', roles)).data.find((r: any) => r.id === roleId).connectionIds, []);
+  const headers = { authorization: `Bearer ${first.secret}` };
+  assert.deepEqual((await req('GET', '/api/me', undefined, headers)).data.token.connectionIds, []);
+  assert.equal((await req('PATCH', secondPath, { connectionIds: [connId] })).data.roleId, null);
+  await req('DELETE', `/api/tokens/${first.token.id}`);
+  assert.equal((await req('DELETE', path)).status, 200);
+  assert.deepEqual((await req('GET', '/api/me', undefined, { authorization: `Bearer ${second.secret}` })).data.token.connectionIds, [connId]);
+  await req('DELETE', secondPath);
+});
+
 test('peers expose read-only shared connections, never connection-management services', async () => {
   const admin = (await req('GET', '/api/me')).data;
   const made = await req('POST', '/api/admin/peers', { name: 'Home PC', ownerUserId: admin.id });
@@ -1242,6 +1291,39 @@ test('MCP: OAuth with dynamic client registration, resource binding and iss', as
 
   // A second exchange of the same code fails.
   assert.equal((await token()).error, 'invalid_grant');
+});
+
+test('MCP OAuth carries the role across exchange and refresh and invalidates pending grants on deletion', async () => {
+  const { verifier, challenge } = await pkce();
+  const client_id = 'role-test', redirect_uri = 'http://localhost:9000/callback';
+  const role = (await req('POST', '/api/client-roles', { name: 'Team', connectionIds: [connId] })).data;
+  const approve = async () => {
+    const response = await req('POST', '/api/oauth/authorize', { response_type: 'code', client_id, redirect_uri,
+      code_challenge: challenge, code_challenge_method: 'S256', resource: `${base}/mcp`, approve: true, roleId: role.id });
+    assert.equal(response.status, 200);
+    return new URL(response.data.redirect).searchParams.get('code');
+  };
+  const exchange = async (code: string | null) => (await req('POST', '/oauth/token', {
+    grant_type: 'authorization_code', client_id, redirect_uri, code, code_verifier: verifier,
+  })).data;
+  const code = await approve();
+  const path = `/api/client-roles/${role.id}`;
+  await req('PUT', path, { name: role.name, connectionIds: [mcpConn.id] });
+  const issued = await exchange(code);
+  assert.equal(issued.scope, 'connections');
+  const token = (await req('POST', '/oauth/token', { grant_type: 'refresh_token', client_id, refresh_token: issued.refresh_token })).data;
+  assert.equal(token.scope, 'connections');
+  assert.equal(token.token_id, issued.token_id);
+  const list = async () => (await rpc({ id: 1, method: 'tools/call', params: { name: 'list_connections', arguments: {} } },
+    { token: token.access_token })).data.result.structuredContent.items;
+  assert.deepEqual((await list()).map((c: any) => c.name), ['mcp-api']);
+  await req('PUT', path, { name: role.name, connectionIds: [] });
+  assert.deepEqual(await list(), []);
+  assert.equal((await req('GET', '/api/me', undefined, { authorization: `Bearer ${token.access_token}` })).status, 401);
+  await req('DELETE', `/api/tokens/${token.token_id}`);
+  const pending = await approve();
+  assert.equal((await req('DELETE', path)).status, 200);
+  assert.equal((await exchange(pending)).error, 'invalid_grant');
 });
 
 test('MCP: OAuth with a client ID metadata document', async () => {

@@ -26,11 +26,11 @@ function response(access: string, refresh: string, id: string, scoped: boolean) 
 }
 
 export function issueOAuthToken(userId: string, name: string, connectionIds: string[] | null,
-  opts: { audience: string | null; clientName: string | null; clientId: string; resource: string }) {
+  opts: { roleId: string | null; audience: string | null; clientName: string | null; clientId: string; resource: string }) {
   return transaction(() => {
     const { token, secret } = createToken(userId, name, connectionIds, ACCESS_SECONDS / 86400,
-      { audience: opts.audience, clientName: opts.clientName, originKey: originKey() });
-    return response(secret, newRefresh(token.id, opts.clientId, opts.resource), token.id, connectionIds !== null);
+      { roleId: opts.roleId, audience: opts.audience, clientName: opts.clientName, originKey: originKey() });
+    return response(secret, newRefresh(token.id, opts.clientId, opts.resource), token.id, token.connectionIds !== null);
   });
 }
 

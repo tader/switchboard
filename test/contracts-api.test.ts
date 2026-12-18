@@ -296,6 +296,22 @@ test("writes validate and replay without sending twice", async () => {
     400,
   );
 });
+test("background collection follows current role membership", async () => {
+  const { saveClientRole } = await import("../server/client-roles.ts");
+  const { activityFor } = await import("../server/contracts/service.ts");
+  const role = saveClientRole(user.id, { name: "Collector", connectionIds: ["second"] });
+  const { secret } = createToken(user.id, "collector", [], null, { roleId: role.id });
+  const result = await call("/contracts/v1/subscriptions", { connections: ["second"] }, secret);
+  assert.equal(result.status, 201);
+  const { id } = (await result.json()) as any;
+  const route = "/contracts/v1/subscriptions/" + id + "/activity";
+  assert.equal((await call(route, { active: true }, secret)).status, 200);
+  assert.equal(activityFor("second").user.id, user.id);
+  saveClientRole(user.id, { name: role.name, connectionIds: [] }, role.id);
+  assert.throws(() => activityFor("second"), { code: "access_revoked" });
+  assert.equal((await call(route, { active: true }, secret)).status, 403);
+});
+
 test("subscriptions are owner and scope bound", async () => {
   assert.equal(
     (await call("/contracts/v1/subscriptions", { connections: ["second"] }))

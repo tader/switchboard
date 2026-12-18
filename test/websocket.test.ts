@@ -188,6 +188,19 @@ test('bounded buffers report overflow, oversized events stop collection, and rev
   const lease2 = await request(`${endpoint}/subscriptions`, { operationId: 'watch' }, restricted.secret);
   deleteToken(user.id, restricted.token.id); assert.equal((await request(`${endpoint}/subscriptions/${lease2.data.id}/read`, {}, restricted.secret)).status, 401);
 });
+test('client role removal terminates the active subscription even if access is restored', async () => {
+  const { saveClientRole } = await import('../server/client-roles.ts');
+  const conn = await connect();
+  const role = saveClientRole(user.id, { name: 'Watch', connectionIds: [conn.id] });
+  const { secret } = createToken(user.id, 'watcher', [], null, { roleId: role.id });
+  const endpoint = root(conn.id);
+  const lease = await request(`${endpoint}/subscriptions`, { operationId: 'watch', arguments: { count: 0 } }, secret);
+  assert.equal(lease.status, 200);
+  saveClientRole(user.id, { name: role.name, connectionIds: [] }, role.id);
+  saveClientRole(user.id, role, role.id);
+  assert.equal((await request(`${endpoint}/subscriptions/${lease.data.id}/read`, {}, secret)).status, 404);
+});
+
 test('credential replacement and connection changes stop sessions and preserve buffered events', async () => {
   const conn = await connect(); const endpoint = root(conn.id);
   const lease = await request(`${endpoint}/subscriptions`, { operationId: 'watch', arguments: { count: 2 } });

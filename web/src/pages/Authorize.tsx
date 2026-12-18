@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
-import { api, type Connection } from '../api';
+import { api, type ClientRole, type Connection } from '../api';
 import { useSession } from '../auth';
-import { AccessPicker } from '../components/AccessPicker';
+import { useResource } from '../lib';
+import { AccessPicker, useAccess } from '../components/AccessPicker';
 import { Alert, Button, Spinner } from '../components/ui';
 import { AuthCard } from './Login';
 
@@ -15,9 +16,9 @@ export function Authorize() {
   const [reviewBusy,setReviewBusy]=useState(false);
   const [verified,setVerified]=useState(false);
   const [error, setError] = useState<string | Error>('');
-  const [connections, setConnections] = useState<Connection[]>([]);
-  const [limited, setLimited] = useState(true);
-  const [selected, setSelected] = useState<string[]>([]);
+  const connections = useResource(() => api<Connection[]>('/connections'));
+  const roles = useResource(() => api<ClientRole[]>('/client-roles'));
+  const access = useAccess(roles.data ?? []);
   const [busy, setBusy] = useState<'allow' | 'deny' | null>(null);
 
   useEffect(() => {
@@ -26,14 +27,13 @@ export function Authorize() {
       setCertificateError(e.code === 'oauth_metadata_certificate_untrusted');
       setRequest(null);
     });
-    api<Connection[]>('/connections').then(setConnections, () => {});
   }, []);
 
   const decide = async (approve: boolean) => {
     setBusy(approve ? 'allow' : 'deny');
     setError('');
     try {
-      const r = await api<{ redirect: string }>('/oauth/authorize', { body: { ...params, approve, connectionIds: limited ? selected : null } });
+      const r = await api<{ redirect: string }>('/oauth/authorize', { body: { ...params, approve, ...access.grant } });
       location.href = r.redirect;
     } catch (e: any) {
       setError(e);
@@ -98,13 +98,16 @@ export function Authorize() {
           You can revoke access any time on the API tokens page.
         </p>
         {!request.secure && <Alert tone="amber">{request.redirectHost} does not use HTTPS.</Alert>}
-        <AccessPicker connections={connections} limited={limited} setLimited={setLimited} selected={selected} setSelected={setSelected} />
+        {connections.error && <Alert site="Authorize" failure={connections.error} />}
+        {roles.error && <Alert site="Authorize" failure={roles.error} />}
+        <AccessPicker connections={connections.data ?? []} access={access}
+          onCreated={role => roles.setData(current => [...(current ?? []), role])} />
         {error && <Alert site="Authorize" failure={error} />}
         <div className="flex gap-2">
           <Button className="flex-1" onClick={() => decide(false)} loading={busy === 'deny'} disabled={!!busy}>
             Deny
           </Button>
-          <Button className="flex-1" variant="primary" onClick={() => decide(true)} loading={busy === 'allow'} disabled={!!busy || (limited && !selected.length)}>
+          <Button className="flex-1" variant="primary" onClick={() => decide(true)} loading={busy === 'allow'} disabled={!!busy || !access.valid}>
             Allow
           </Button>
         </div>
