@@ -7,7 +7,7 @@ import {
 } from '../users.ts';
 import { verifyPassword } from '../crypto.ts';
 import { one } from '../db.ts';
-import { listConnections } from '../connections.ts';
+import { type AccessInput, checkAccess, deleteClientRole, listClientRoles, saveClientRole } from '../client-roles.ts';
 import { callbackUrl, config } from '../config.ts';
 
 export const account = new Hono<Env>();
@@ -52,6 +52,8 @@ account.post('/auth/invite', requireBrowserOrigin, async (c) => {
 
 account.use('/me', requireUser);
 account.use('/me/*', requireUser);
+account.use('/client-roles', requireUser, requireFullAccess);
+account.use('/client-roles/*', requireUser, requireFullAccess);
 account.use('/tokens', requireUser, requireFullAccess);
 account.use('/tokens/*', requireUser, requireFullAccess);
 
@@ -72,26 +74,27 @@ account.put('/me/password', requireFullAccess, async (c) => {
 
 account.get('/tokens', (c) => c.json(listTokens(c.get('user').id)));
 
-function checkConnectionIds(userId: string, ids: unknown): string[] | null {
-  if (ids === null || ids === undefined) return null;
-  if (!Array.isArray(ids) || !ids.length) throw badRequest('Choose at least one connection');
-  const own = new Set(listConnections(userId).map((x) => x.id));
-  for (const id of ids) if (!own.has(id)) throw badRequest(`Unknown connection ${id}`);
-  return ids as string[];
-}
+account.get('/client-roles', (c) => c.json(listClientRoles(c.get('user').id)));
+account.post('/client-roles', async (c) => c.json(saveClientRole(c.get('user').id, await c.req.json()), 201));
+account.put('/client-roles/:id', async (c) => c.json(saveClientRole(c.get('user').id, await c.req.json(), c.req.param('id'))));
+account.delete('/client-roles/:id', (c) => {
+  deleteClientRole(c.get('user').id, c.req.param('id'));
+  return c.json({ ok: true });
+});
 
 account.post('/tokens', async (c) => {
-  const body = await c.req.json<{ name: string; connectionIds?: string[] | null; expiresInDays?: number | null }>();
+  const body = await c.req.json<AccessInput & { name: string; expiresInDays?: number | null }>();
   const user = c.get('user');
-  return c.json(createToken(user.id, body.name ?? '', checkConnectionIds(user.id, body.connectionIds), body.expiresInDays), 201);
+  const { connectionIds, roleId } = checkAccess(user.id, body);
+  return c.json(createToken(user.id, body.name ?? '', connectionIds, body.expiresInDays, { roleId }), 201);
 });
 
 account.patch('/tokens/:id', async (c) => {
-  const body = await c.req.json<{ name?: string; connectionIds?: string[] | null }>();
+  const body = await c.req.json<AccessInput & { name?: string }>();
   const user = c.get('user');
-  const patch: { name?: string; connectionIds?: string[] | null } = { name: body.name };
-  if ('connectionIds' in body) patch.connectionIds = checkConnectionIds(user.id, body.connectionIds);
-  return c.json(updateToken(user.id, c.req.param('id'), patch));
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw badRequest('Invalid token update');
+  const access = 'connectionIds' in body || 'roleId' in body ? checkAccess(user.id, body) : {};
+  return c.json(updateToken(user.id, c.req.param('id'), { name: body.name, ...access }));
 });
 
 account.delete('/tokens/:id', (c) => {

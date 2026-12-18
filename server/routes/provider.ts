@@ -15,7 +15,7 @@ import { config } from '../config.ts';
 import { randomToken, sha256 } from '../crypto.ts';
 import { now, one, run, all } from '../db.ts';
 import { badRequest, HttpError } from '../http.ts';
-import { listConnections } from '../connections.ts';
+import { type AccessInput, checkAccess } from '../client-roles.ts';
 import { deleteToken, getUser } from '../users.ts';
 import { issueOAuthToken, refreshOAuthToken } from '../oauth-tokens.ts';
 
@@ -188,7 +188,7 @@ authorizeApi.get('/', async (c) => {
 });
 
 authorizeApi.post('/', async (c) => {
-  const b = await c.req.json<AuthorizeParams & { approve: boolean; connectionIds?: string[] | null }>();
+  const b = await c.req.json<AuthorizeParams & AccessInput & { approve: boolean }>();
   const { client, redirect } = await validate(b);
   if (b.state) redirect.searchParams.set('state', b.state);
   // RFC 9207: lets the client check which authorization server answered.
@@ -198,20 +198,15 @@ authorizeApi.post('/', async (c) => {
     return c.json({ redirect: redirect.toString() });
   }
   const user = c.get('user');
-  let ids: string[] | null = null;
-  if (b.connectionIds) {
-    const own = new Set(listConnections(user.id).map((x) => x.id));
-    ids = b.connectionIds.filter((id) => own.has(id));
-    if (!ids.length) throw badRequest('Choose at least one connection');
-  }
+  const { connectionIds: ids, roleId } = checkAccess(user.id, b);
   assertOriginActive();
   const code = randomToken();
   run('DELETE FROM oauth_codes WHERE expires_at < ?', now());
   run(
-    `INSERT INTO oauth_codes (code_hash, user_id, client_id, redirect_uri, code_challenge, token_name, connection_ids, expires_at, resource, client_name, origin_key)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO oauth_codes (code_hash, user_id, client_id, redirect_uri, code_challenge, token_name, connection_ids, expires_at, resource, client_name, origin_key, role_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     sha256(code), user.id, b.client_id!, b.redirect_uri!, b.code_challenge!, client.name, ids ? JSON.stringify(ids) : null, now() + 5 * 60_000, b.resource ?? null,
-    client.kind === 'origin' ? null : client.name, originKey(),
+    client.kind === 'origin' ? null : client.name, originKey(), roleId,
   );
   if (client.kind === 'registered') run('UPDATE oauth_clients SET last_used_at = ? WHERE client_id = ?', now(), b.client_id);
   redirect.searchParams.set('code', code);
@@ -246,7 +241,7 @@ tokenEndpoint.post('/', async (c) => {
   const user = getUser(row.user_id);
   if (!user || user.disabled) return fail('invalid_grant', 'The user is not active');
   const name = audience === 'mcp' ? `${row.token_name} (MCP)` : row.token_name;
-  return c.json(issueOAuthToken(user.id, name, row.connection_ids ? JSON.parse(row.connection_ids) : null, { audience, clientName: row.client_name, clientId: row.client_id, resource: row.resource ?? config.publicUrl }));
+  return c.json(issueOAuthToken(user.id, name, row.connection_ids ? JSON.parse(row.connection_ids) : null, { audience, roleId: row.role_id, clientName: row.client_name, clientId: row.client_id, resource: row.resource ?? config.publicUrl }));
 });
 
 // --- Dynamic Client Registration (RFC 7591) ---

@@ -15,13 +15,29 @@ Create a token on the [API tokens](/tokens) page, one per script or agent, so yo
 Authorization: Bearer swb_…
 ```
 
-A token has one of three kinds of access:
+Choose how much access to grant each token.
 
 | Access | Can use |
 |---|---|
 | **Everything** | All your connections and account management APIs. For admins, that includes managing plugins and users. |
 | **Selected connections** | Only those connections, to make calls and run saved calls. It cannot manage anything or read the activity log. |
-| **MCP only** | Tokens that AI assistants get when signing in through [MCP](/docs/guides/mcp). They work only at `/mcp`. |
+| **Client role** | Only the connections in the role, with the same restrictions as **Selected connections**. |
+
+Tokens issued through [MCP sign-in](/docs/guides/mcp) work only at `/mcp`, regardless of the access you choose.
+
+### Client roles
+
+Use a role when several agents need the same connections. Each agent keeps its own token, so you can revoke one without affecting the others.
+
+1. Open [API tokens](/tokens) → **Client roles** → **New role**. Name the role and select its connections.
+2. When you create a token or approve a sign-in, choose the role under **Access** and review the connections.
+3. For an existing token, open its actions menu and choose **Edit**. You can also choose **Save as role** to reuse its selected connections. Save the token to assign it.
+
+Each token can use one role. Editing the role changes access for all assigned tokens immediately. Clear all connections to suspend access. Reassign or revoke its tokens before deleting a role.
+
+To assign a role through the API, find its ID with `GET /api/client-roles`. Pass `roleId` and omit `connectionIds` in `POST /api/tokens` or `PATCH /api/tokens/{id}`. Token listings include both the assigned role ID and the current connection IDs.
+
+## Connections
 
 Connections are made in the web app, or with `POST /api/connections`. If a provider only accepts a redirect URI that does not lead to Switchboard (often `http://localhost`), pass it as `redirectUri`. After signing in, send the address the browser ended up on to `POST /api/connect/<flow>/complete`.
 

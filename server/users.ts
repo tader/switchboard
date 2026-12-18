@@ -1,4 +1,5 @@
 import { assertOriginActive, originKey, requestOrigin } from './request-origin.ts';
+import { roleConnections } from './client-roles.ts';
 import { accessChanged } from './access-events.ts';
 import { all, db, now, one, run } from './db.ts';
 import { hashPassword, randomId, randomToken, sha256, verifyPassword } from './crypto.ts';
@@ -25,6 +26,7 @@ export interface ApiToken {
   id: string;
   name: string;
   prefix: string;
+  roleId: string | null;
   connectionIds: string[] | null;
   createdAt: number;
   lastUsedAt: number | null;
@@ -237,6 +239,7 @@ const toToken = (r: any): ApiToken => ({
   id: r.id,
   name: r.name,
   prefix: r.prefix,
+  roleId: r.role_id,
   connectionIds: r.connection_ids ? JSON.parse(r.connection_ids) : null,
   createdAt: r.created_at,
   lastUsedAt: r.last_used_at,
@@ -254,26 +257,29 @@ export function createToken(
   name: string,
   connectionIds: string[] | null,
   expiresInDays?: number | null,
-  opts: { audience?: string | null; clientName?: string | null; originKey?: string } = {},
+  opts: { roleId?: string | null; audience?: string | null; clientName?: string | null; originKey?: string } = {},
 ) {
   assertOriginActive();
   name = name.trim();
   if (!name) throw badRequest('Give the token a name');
+  // A role can change between OAuth consent and authorization code exchange.
+  if (opts.roleId) connectionIds = roleConnections(userId, opts.roleId);
   const secret = `${TOKEN_PREFIX}${randomToken(24)}`;
   const id = randomId('t');
   const expiresAt = expiresInDays ? now() + expiresInDays * 86400_000 : null;
   run(
-    `INSERT INTO api_tokens (id, user_id, name, token_hash, prefix, connection_ids, created_at, expires_at, audience, client_name, origin_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    id, userId, name, sha256(secret), secret.slice(0, 10), connectionIds ? JSON.stringify(connectionIds) : null, now(), expiresAt, opts.audience ?? null, opts.clientName ?? null, opts.originKey ?? (opts.audience === 'mcp' ? originKey() : null),
+    `INSERT INTO api_tokens (id, user_id, name, token_hash, prefix, connection_ids, created_at, expires_at, audience, client_name, origin_key, role_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    id, userId, name, sha256(secret), secret.slice(0, 10), connectionIds ? JSON.stringify(connectionIds) : null, now(), expiresAt, opts.audience ?? null, opts.clientName ?? null, opts.originKey ?? (opts.audience === 'mcp' ? originKey() : null), opts.roleId ?? null,
   );
   return { token: toToken(one('SELECT * FROM api_tokens WHERE id = ?', id)), secret };
 }
 
-export function updateToken(userId: string, id: string, patch: { name?: string; connectionIds?: string[] | null }) {
+export function updateToken(userId: string, id: string, patch: { name?: string; roleId?: string | null; connectionIds?: string[] | null }) {
   if (!one('SELECT 1 FROM api_tokens WHERE id = ? AND user_id = ?', id, userId)) throw notFound();
+  if (patch.roleId) patch = { ...patch, connectionIds: roleConnections(userId, patch.roleId) };
   if (patch.name !== undefined) run('UPDATE api_tokens SET name = ? WHERE id = ?', patch.name.trim(), id);
   if (patch.connectionIds !== undefined) {
-    run('UPDATE api_tokens SET connection_ids = ? WHERE id = ?', patch.connectionIds ? JSON.stringify(patch.connectionIds) : null, id);
+    run('UPDATE api_tokens SET connection_ids = ?, role_id = ? WHERE id = ?', patch.connectionIds ? JSON.stringify(patch.connectionIds) : null, patch.roleId ?? null, id);
   }
   accessChanged();
   return toToken(one('SELECT * FROM api_tokens WHERE id = ?', id));

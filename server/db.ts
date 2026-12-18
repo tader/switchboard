@@ -408,6 +408,27 @@ const migrations: string[] = [
        AND (OLD.connection_ids IS NULL OR c.id IN (SELECT value FROM json_each(OLD.connection_ids)))
        AND NOT EXISTS (SELECT 1 FROM json_each(NEW.connection_ids) WHERE value=c.id);
    END;`,
+  // Keep the effective scope in api_tokens for all transports and the local caller revocation trigger.
+  `CREATE TABLE client_roles (
+     id TEXT PRIMARY KEY,
+     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     name TEXT NOT NULL COLLATE NOCASE,
+     connection_ids TEXT NOT NULL CHECK (json_type(connection_ids) = 'array'),
+     UNIQUE(user_id, name)
+   );
+   ALTER TABLE api_tokens ADD COLUMN role_id TEXT REFERENCES client_roles(id);
+   ALTER TABLE oauth_codes ADD COLUMN role_id TEXT REFERENCES client_roles(id) ON DELETE CASCADE;
+   CREATE INDEX token_role ON api_tokens(role_id);
+   CREATE TRIGGER client_role_scope AFTER UPDATE OF connection_ids ON client_roles
+   WHEN OLD.connection_ids != NEW.connection_ids BEGIN
+     UPDATE api_tokens SET connection_ids = NEW.connection_ids
+     WHERE role_id = NEW.id AND user_id = NEW.user_id;
+   END;
+   CREATE TRIGGER client_role_disconnect AFTER DELETE ON connections BEGIN
+     UPDATE client_roles SET connection_ids = (
+       SELECT json_group_array(value) FROM json_each(client_roles.connection_ids) WHERE value != OLD.id
+     ) WHERE user_id = OLD.user_id AND OLD.id IN (SELECT value FROM json_each(client_roles.connection_ids));
+   END;`,
 ];
 
 export function initDb() {

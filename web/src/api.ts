@@ -305,7 +305,14 @@ export interface ApiDescription {
   operations: Operation[];
 }
 
+export interface ClientRole {
+  id: string;
+  name: string;
+  connectionIds: string[];
+}
+
 export interface ApiToken {
+  roleId: string | null;
   id: string;
   name: string;
   prefix: string;

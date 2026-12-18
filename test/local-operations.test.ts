@@ -124,6 +124,25 @@ test('catalog, owner view and both transports agree on binding and scoped princi
   assert.equal((await call()).status, 404);
 });
 
+test('role changes reset local caller identity only for removed connections', async () => {
+  const { saveClientRole } = await import('../server/client-roles.ts');
+  pause = async () => {};
+  const role = saveClientRole(user.id, { name: 'Records', connectionIds: [a, b] });
+  const client = createToken(user.id, 'reader', [], null, { roleId: role.id });
+  const read = (id: string) => post(route(id), {}, { authorization: 'Bearer ' + client.secret });
+  const before = await Promise.all([a, b].map(async id => {
+    const response = await read(id);
+    assert.equal(response.status, 200);
+    return response.json();
+  }));
+  saveClientRole(user.id, { name: role.name, connectionIds: [b] }, role.id);
+  assert.equal((await read(a)).status, 404);
+  saveClientRole(user.id, role, role.id);
+  assert.notDeepEqual(await (await read(a)).json(), before[0]);
+  assert.deepEqual(await (await read(b)).json(), before[1]);
+  deleteToken(user.id, client.token.id);
+});
+
 test('rejects duplicate IDs, upstream declarations, undeclared output and oversize inputs', async () => {
   const op = service.localOperations![0];
   assert.throws(() => validateLocalOperations({ ...service, localOperations: [op, op] }));
