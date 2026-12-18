@@ -358,6 +358,17 @@ test('catalog freshness, validation, bounded responses and admin API routes', as
   const applied = await call('/plugins/apply', adminSecret, { planId: preview.planId });
   assert.equal(applied.status, 200);
   assert.equal(((await applied.json()) as any).plugins[0].id, 'api-new');
+  const reload = (ids: unknown, token = adminSecret) => call('/plugins/reload', token, { ids });
+  for (const token of [ordinarySecret, limitedSecret]) assert.equal((await reload(['api-new'], token)).status, 403);
+  for (const ids of [[], 'api-new', [42], ['api-new', 'api-new']]) assert.equal((await reload(ids)).status, 400);
+  const { plugins } = await import('../server/plugins/manager.ts');
+  const before = plugins.get('api-new');
+  assert.equal((await reload(['api-new', 'missing-plugin'])).status, 404);
+  assert.equal(plugins.get('api-new'), before, 'validate the whole selection before reloading');
+  const reloaded = await reload(['api-new', 'api-key']);
+  assert.equal(reloaded.status, 200);
+  assert.deepEqual((await reloaded.json() as any[]).map(p => p.id), ['api-new', 'api-key']);
+  assert.notEqual(plugins.get('api-new'), before);
   const { one } = await import('../server/db.ts');
   await call('/plugins/check-updates', adminSecret, {});
   const audit = one('SELECT request_headers FROM audit_log WHERE source = ? AND connection_id = ? ORDER BY id DESC LIMIT 1', 'plugin', aliceToken);
@@ -451,6 +462,25 @@ test('release channels exclude unpublished code, pin immutably, and opt into dev
   await assert.rejects(gh.install({ repo: 'owner/no-release' }), /No stable release/);
   await gh.install({ repo: 'owner/no-release', channel: 'branch' });
   assert.equal(plugins.get('no-release').source?.channel, 'branch');
+});
+
+test('a reviewed batch can switch both pinned and development plugins to stable releases', async () => {
+  const gh = await import('../server/plugins/github.ts');
+  const { plugins } = await import('../server/plugins/manager.ts');
+  const ids = ['batch-pinned', 'batch-development'];
+  for (const id of ids) {
+    const repo = `owner/${id}`;
+    await fixture(repo, [{ id }]);
+    await gh.install(id === 'batch-pinned' ? { repo, channel: 'release', ref: 'v1.0.0' } : { repo, channel: 'branch' });
+    await fixture(repo, [{ id, version: '2.0.0' }]);
+  }
+  const plan = await gh.previewUpdates(ids.map(id => ({ id, channel: 'latest' })));
+  assert.deepEqual(ids.map(id => plugins.get(id).source?.channel), ['release', 'branch']);
+  await gh.applyPlan(plan.planId);
+  for (const id of ids) {
+    assert.equal(plugins.get(id).source?.channel, 'latest');
+    assert.equal(plugins.get(id).manifest.version, '2.0.0');
+  }
 });
 
 test('component releases are scoped to the selected plugin folder', async () => {

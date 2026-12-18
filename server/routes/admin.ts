@@ -138,6 +138,17 @@ admin.post('/plugins/:id/rollback', async (c) => {
   return c.json(view(plugins.get(id)));
 });
 
+admin.post('/plugins/reload', async (c) => {
+  const { ids } = await pluginRequest(c);
+  if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== 'string') || new Set(ids).size !== ids.length)
+    throw badRequest('Expected a nonempty list of unique plugin ids');
+  return c.json(await plugins.mutate(async reload => {
+    for (const id of ids) plugins.get(id);
+    await reload(ids);
+    return ids.map(id => view(plugins.get(id)));
+  }));
+});
+
 admin.post('/plugins/:id/reload', async (c) => {
   const id = c.req.param('id');
   plugins.get(id);
