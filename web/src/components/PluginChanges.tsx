@@ -6,7 +6,7 @@ import { Alert, Badge, Button, Checkbox, Dialog, FormField, Input, Select, Spinn
 
 export type PluginChangeRequest =
   | { kind: 'install'; initial?: CommunityPlugin; listings?: CommunityPlugin[] }
-  | { kind: 'update'; plugins: PluginInfo[]; editRef?: boolean; initialError?: string | Error; initialPlan?: PluginPlan };
+  | { kind: 'update'; plugins: PluginInfo[]; mode?: 'edit' | 'latest'; initialError?: string | Error; initialPlan?: PluginPlan };
 
 export function CommunityPlugins({ installed, onInstall }: { installed: PluginInfo[]; onInstall: (listings: CommunityPlugin[]) => void }) {
   const [selected, setSelected] = useState<string[]>([]);
@@ -115,7 +115,7 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
     return () => controller.abort();
   }, [request]);
   const batch = request?.kind === 'install' && !!request.listings;
-  const choosingChannel = (request?.kind === 'install' && !batch) || (request?.kind === 'update' && request.editRef);
+  const choosingChannel = (request?.kind === 'install' && !batch) || (request?.kind === 'update' && request.mode === 'edit');
   useEffect(() => {
     setReleases([]); setReleaseError('');
     if (!request || !choosingChannel || channel === 'branch' || !repo.trim()) { setLoadingReleases(false); return; }
@@ -145,7 +145,11 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
           if (request.listings) setPlan(await api<PluginPlan>('/admin/plugins/install/plan', { body: { installs: request.listings.map(p => ({ repo: p.repo, path: p.path, ref: p.ref, expectedId: p.id })), githubConnectionId } }));
           else setPlan(await api<PluginPlan>('/admin/plugins/install/plan', { body: { repo, channel, ...(channel !== 'latest' && ref.trim() ? { ref: ref.trim() } : {}), path: subpath, githubConnectionId, expectedId: request.initial?.id } }));
         } else {
-          setPlan(await api<PluginPlan>('/admin/plugins/update/plan', { body: { updates: request.plugins.map((p) => ({ id: p.id, ...(request.editRef ? { channel, ...(channel !== 'latest' ? { ref: ref.trim() || null } : {}) } : {}), githubConnectionId })) } }));
+          const policy = request.mode === 'latest' ? { channel: 'latest' }
+            : request.mode === 'edit' ? { channel, ...(channel !== 'latest' ? { ref: ref.trim() || null } : {}) }
+            : {};
+          const updates = request.plugins.map(p => ({ id: p.id, ...policy, githubConnectionId }));
+          setPlan(await api<PluginPlan>('/admin/plugins/update/plan', { body: { updates } }));
         }
       }
     } catch (e: any) {
@@ -176,7 +180,8 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
         </>}
         {request?.kind === 'update' && <>
           <p className="break-all text-[13px] text-zinc-500">{request.plugins.map((p) => p.name).join(', ')}</p>
-          {!request.editRef && <p className="text-xs text-zinc-500">Each plugin keeps its release or development branch setting. Pinned releases stay pinned.</p>}
+          {request.mode === 'latest' && <p className="text-[13px]">Switch to the latest stable release of each plugin. Future updates will follow stable releases, replacing any pins or branch settings.</p>}
+          {!request.mode && <p className="text-xs text-zinc-500">Each plugin keeps its release or development branch setting. Pinned releases stay pinned.</p>}
         </>}
         {choosingChannel && <>
           <FormField label="Updates" htmlFor="plugin-channel">

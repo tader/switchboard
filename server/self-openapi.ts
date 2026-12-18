@@ -310,6 +310,12 @@ export function openapiDocument() {
           githubConnectionId: { type: 'string', nullable: true, description: 'Select an accessible local or shared peer GitHub connection; omit to prefer the remembered connection, or null for automatic selection' },
         } }), required: false },
       }) },
+      '/api/admin/plugins/reload': { post: op('Admin', 'Reload plugins and their dependents together', {
+        requestBody: json({ type: 'object', required: ['ids'], properties: {
+          ids: { type: 'array', minItems: 1, uniqueItems: true, items: { type: 'string' } },
+        } }),
+        description: 'Returns the selected plugins with their status after reload.',
+      }) },
       '/api/admin/plugins/{id}/reload': { post: op('Admin', 'Reload a plugin', { parameters: [id('Plugin id')] }) },
       '/api/admin/users': {
         get: op('Admin', 'List users'),

@@ -135,10 +135,11 @@ export function Switch({ checked, onChange, label, disabled }: { checked: boolea
   );
 }
 
-export function Checkbox({ checked, onChange, className, ...rest }: Omit<InputHTMLAttributes<HTMLInputElement>, 'onChange'> & { onChange: (v: boolean) => void }) {
+export function Checkbox({ checked, indeterminate, onChange, className, ...rest }: Omit<InputHTMLAttributes<HTMLInputElement>, 'onChange'> & { indeterminate?: boolean; onChange: (v: boolean) => void }) {
   return (
     <input
       type="checkbox"
+      ref={input => { if (input) input.indeterminate = !!indeterminate; }}
       checked={checked}
       onChange={(e) => onChange(e.target.checked)}
       className={cx('size-4 shrink-0 rounded border-zinc-300 accent-indigo-600', className)}
