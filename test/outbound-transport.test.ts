@@ -127,3 +127,33 @@ default_crl_days = 1
   }
   assert.equal(hits, 0);
 });
+
+test('pinned OAuth requests send the HTTPS authority in Host', async (t) => {
+  const { activate, pinnedGeneration, retire } = await import('../server/outbound-transport.ts');
+  const { publicOAuthFetch } = await import('../server/public-network.ts');
+  const dir = fs.mkdtempSync(os.tmpdir() + '/oauth-host-');
+  const { issuer, leaf } = certificates(dir);
+  const server = https.createServer(leaf, (req, res) => res.end(req.headers.host));
+  t.after(async () => {
+    await retire();
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const port = (server.address() as net.AddressInfo).port;
+  activate([issuer.cert], () => {});
+  const transport = pinnedGeneration()!;
+  const connect = transport.connect.bind(transport);
+  // Route both authorities to the same TLS fixture without binding privileged ports.
+  t.mock.method(transport, 'connect', (host: string, _port: number, _ip: string, signal: AbortSignal) =>
+    connect(host, port, '127.0.0.1', signal, [issuer.cert], true),
+  );
+  for (const authority of ['localhost', 'localhost:8443']) {
+    const response = await publicOAuthFetch(
+      new URL('https://' + authority + '/client.json'), undefined, AbortSignal.timeout(3000),
+      { allowPrivate: true, ca: [issuer.cert] },
+    );
+    assert.equal(await response.text(), authority);
+  }
+});
