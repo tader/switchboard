@@ -16,7 +16,7 @@ const { initKey, encrypt } = await import('../server/crypto.ts');
 initKey();
 const { createUser } = await import('../server/users.ts');
 const { plugins } = await import('../server/plugins/manager.ts');
-const { obtainCredentials } = await import('../server/credential-providers.ts');
+const { obtainCredentials, provideCredentials } = await import('../server/credential-providers.ts');
 const { execute } = await import('../server/proxy.ts');
 const { listConnections } = await import('../server/connections.ts');
 const { HttpError } = await import('../server/http.ts');
@@ -59,6 +59,16 @@ test('confirmed provider sign-in failures mark the consumer and recover on the n
       assert.equal(view(id).statusMessage, null);
     }
   }
+});
+
+test('successful local provision resolves a source prompt without a consumer request', async () => {
+  failure = Object.assign(new Error('Synthetic sign-in failure'), { code: 'signin_required' });
+  await assert.rejects(call, { code: 'authentication_required' });
+  failure = undefined;
+  await provideCredentials(user.id, 'source', format);
+  assert.equal(view('consumer').status, 'ok');
+  assert.equal(view('consumer').statusMessage, null);
+  assert.equal(database.one('SELECT 1 FROM connection_attention WHERE connection_id = ?', 'consumer'), undefined);
 });
 
 test('typed consumer sign-in errors also mark health without a provider wrapper', async () => {
