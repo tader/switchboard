@@ -1,4 +1,4 @@
-import { bindingStorageKey, localClients } from '../local-clients.ts';
+import { bindingStorageKey, localClientRoles, localClients } from '../local-clients.ts';
 import { Hono, type Context } from 'hono';
 import type { Env } from '../auth.ts';
 import { sessionUser } from '../users.ts';
@@ -161,6 +161,10 @@ async function dispatch(c: Context<Env>, commandId?: string) {
     const ctx: ViewContext = {
       ...(service?.localOperations
         ? {
+            clientRoles: () => {
+              checkAccess();
+              return localClientRoles(user.id, id, identity);
+            },
             clients: () => {
               checkAccess();
               return localClients(user.id, id, identity);
