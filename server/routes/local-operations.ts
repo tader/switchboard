@@ -52,9 +52,10 @@ export async function executeLocal(c: Context<Env>, id: string, operation: unkno
     user = c.get('user'),
     token = c.get('token')!;
   const storageKey = bindingStorageKey(registration.pluginId, row);
-  const caller = () => localClients(user.id, id, storageKey, token.id)[0]?.key;
-  const callerKey = caller();
-  if (!callerKey) return unavailable;
+  const caller = () => localClients(user.id, id, storageKey, token.id)[0];
+  const principal = caller();
+  if (!principal) return unavailable;
+  const { key: callerKey, roleKey: callerRoleKey } = principal;
   const cancel = new AbortController();
   const signal = AbortSignal.any([cancel.signal, c.req.raw.signal, AbortSignal.timeout(30000)]);
   let release: (() => void) | undefined;
@@ -66,12 +67,14 @@ export async function executeLocal(c: Context<Env>, id: string, operation: unkno
       assertOriginActive();
       lease.check();
       const live = current(c, id);
+      const client = caller();
       if (
         signal.aborted ||
         live?.token_hash !== row.token_hash ||
         live.binding_revision !== row.binding_revision ||
         plugins.services.get(row.service_id) !== registration ||
-        caller() !== callerKey
+        client?.key !== callerKey ||
+        client.roleKey !== callerRoleKey
       )
         throw new AccessChanged();
     }
@@ -86,7 +89,7 @@ export async function executeLocal(c: Context<Env>, id: string, operation: unkno
     );
     const value = await Promise.race([
       interrupted,
-      op.run(input as Record<string, unknown>, { storageKey, callerKey, checkAccess, signal }),
+      op.run(input as Record<string, unknown>, { storageKey, callerKey, callerRoleKey, checkAccess, signal }),
     ]);
     checkAccess();
     const raw = JSON.stringify(value);

@@ -283,6 +283,15 @@ test('matrix fields share choices and toolbar actions must match the view', () =
   );
 });
 
+test('toolbar selectors validate the active option and every navigation query', () => {
+  const selector = { label: 'Filter', selected: 1, options: [{ label: 'Open', query: {} }, { label: 'All', query: {} }] };
+  const parse = (input: unknown) => parseScreen(editor, { kind: 'toolbar', actions: [], selector: input }, {});
+  assert.doesNotThrow(() => parse(selector));
+  assert.throws(() => parse({ ...selector, selected: 2 }));
+  assert.throws(() => parse({ ...selector, options: [selector.options[0], selector.options[0]] }));
+  assert.throws(() => parse({ ...selector, options: [...selector.options, { label: 'Bad', query: { unknown: 'x' } }] }));
+});
+
 test('owner file commands require an explicit upload and keep contents outside activity logs', async () => {
   const { stamp } = await open(a.id);
   const post = (cmd: string, data: object, auth = headers) => request(root(a.id) + '/commands/' + cmd, data, auth);

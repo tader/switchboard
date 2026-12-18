@@ -160,6 +160,11 @@ const screen: z.ZodType<ViewScreen> = z.lazy(() =>
       description: text.optional(),
       actions: z.array(action).max(16),
       primary: z.boolean().optional(),
+      selector: z.strictObject({
+        label,
+        selected: z.int().nonnegative(),
+        options: z.array(z.strictObject({ label, query: values })).min(2).max(6),
+      }).optional(),
     }),
     z.strictObject({ kind: z.literal('stack'), children: z.array(screen) }),
     z.strictObject({ kind: z.literal('split'), list: collection, detail: screen }),
@@ -247,6 +252,11 @@ export function parseScreen(view: ConnectionViewDefinition, value: unknown, poli
     const child = (n: ViewScreen) => walk(n, depth + 1);
     switch (node.kind) {
       case 'toolbar':
+        if (node.selector) {
+          const { options, selected } = node.selector;
+          ensure(selected < options.length && unique(options.map(o => o.label)));
+          options.forEach(o => query(o.query));
+        }
         node.actions.forEach(child);
         break;
       case 'stack':
