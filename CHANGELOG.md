@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.25.0](https://github.com/tader/switchboard/compare/v0.24.0...v0.25.0) (2026-12-18)
+
+
+### Features
+
+* add batch actions for installed plugins ([#131](https://github.com/tader/switchboard/issues/131)) ([c75cbf5](https://github.com/tader/switchboard/commit/c75cbf512e41b599b1870bda5a146a88da703852))
+* add responsive choice matrices, toolbars and file transfers to connection views ([#129](https://github.com/tader/switchboard/issues/129)) ([984b265](https://github.com/tader/switchboard/commit/984b2653b893eb0a3d37f3023c5391e244f4ec15))
+* capture useful activity output previews ([#133](https://github.com/tader/switchboard/issues/133)) ([e8215de](https://github.com/tader/switchboard/commit/e8215de512dd0de46cf983e2b009844694ca8a06))
+* expose connection-scoped client roles and toolbar selectors to plugins ([#132](https://github.com/tader/switchboard/issues/132)) ([68fa8da](https://github.com/tader/switchboard/commit/68fa8da83528c665f8ffbdb4166febe3ee46cb8e))
+* share connection access across clients with reusable roles ([#130](https://github.com/tader/switchboard/issues/130)) ([1c6ba3b](https://github.com/tader/switchboard/commit/1c6ba3b506cedd5af88ec607c8d84057bab1cca8))
+
+
+### Bug Fixes
+
+* clear sign-in errors when a shared authentication source recovers ([#128](https://github.com/tader/switchboard/issues/128)) ([1d97fd2](https://github.com/tader/switchboard/commit/1d97fd2dd627ff44ff3f1f618f5935b72608b21d))
+* prevent scrolling past the end of the page ([#126](https://github.com/tader/switchboard/issues/126)) ([b0fb4c6](https://github.com/tader/switchboard/commit/b0fb4c65006f5921285630ab9ef5995ce3a2e78a))
+* use the HTTPS default port for pinned OAuth requests ([#134](https://github.com/tader/switchboard/issues/134)) ([4527e5d](https://github.com/tader/switchboard/commit/4527e5dbde8a6aba4a88c3ae2e07532aef69e8d7))
+
 ## [0.24.0](https://github.com/tader/switchboard/compare/v0.23.0...v0.24.0) (2026-12-17)
 
 
