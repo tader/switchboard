@@ -146,7 +146,8 @@ export function Layout({ children }: { children: ReactNode }) {
           <Logo className="size-6" />
           <span className="font-semibold">Switchboard</span>
         </header>
-        <main className={cx('min-h-0 flex-1', fullBleed ? 'overflow-hidden' : 'scrollbar-thin overflow-y-auto')}>
+        {/* Keep absolutely positioned content, including sr-only labels, inside this scroll area. */}
+        <main className={cx('relative min-h-0 flex-1', fullBleed ? 'overflow-hidden' : 'scrollbar-thin overflow-y-auto')}>
           {fullBleed ? children : <div className={cx('mx-auto px-4 py-8 sm:px-8', loc.pathname === '/activity' ? 'max-w-7xl' : loc.pathname.startsWith('/docs') ? 'max-w-6xl' : 'max-w-5xl')}>{children}</div>}
         </main>
       </div>
