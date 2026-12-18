@@ -35,7 +35,9 @@ Update scripts that refer to the old local name after renaming. Connection IDs, 
 
 Some plugins provide authentication that another local connection can consume. On the source connection, first share it with the destination peer, then enable **Share authentication → Allow authentication on [peer]**. This additional grant allows that peer's backend to receive and store refresh-capable credentials. Ordinary sharing alone never enables credential transfer.
 
-On the destination, create a local service connection and select the received authentication source. The service calls its provider directly and can refresh its cached credentials while the source device is offline. If renewal requires a fresh browser sign-in, sign in to the authentication connection on its original device, then retry. Token lifetimes and provider policy still apply.
+On the destination, create a local service connection and select the received authentication source. The service calls its provider directly and can refresh its cached credentials while the source device is offline.
+
+If renewal requires a fresh sign-in, reconnect the authentication source on its original device. When the destination receives the updated status, it clears the sign-in error on all connections using that source. If the peers are offline, this happens when they reconnect. Retry any failed requests yourself. Switchboard refreshes credentials as needed and does not replay requests.
 
 Only direct peers support authentication transfer; it cannot be forwarded through a chain. Removing either sharing grant stops future transfers. Once the destination receives the change, linked consumers stop using their cached credentials. Removing a grant cannot recall credentials already stored on an offline peer; use the provider's session revocation controls when needed. Both instances must support authentication providers for the selector and grant to appear. Credentials are never returned to the web app or exposed through the regular token API for an authentication source.
 

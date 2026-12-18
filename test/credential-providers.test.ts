@@ -1,4 +1,4 @@
-import {test,after} from 'node:test';
+import {test,after,before} from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -43,10 +43,11 @@ async function launch(name: string, port: number) {
   return { request, user, url, dir, child };
 }
 
+before(() => new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', resolve)));
+const freePort=async()=>{const probe=http.createServer();await new Promise<void>(r=>probe.listen(0,'127.0.0.1',r));const port=(probe.address() as AddressInfo).port;await new Promise<void>(r=>probe.close(()=>r()));return port;};
+
 test('credential transfers require an explicit grant; imported credentials work offline and stop after delivered unsharing',async()=>{
- await new Promise<void>(resolve=>upstream.listen(0,'127.0.0.1',resolve));
  const endpoint=`http://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
- const freePort=async()=>{const probe=http.createServer();await new Promise<void>(r=>probe.listen(0,'127.0.0.1',r));const port=(probe.address() as AddressInfo).port;await new Promise<void>(r=>probe.close(()=>r()));return port;};
  const laptop=await launch('laptop',await freePort());const serverPort=await freePort();let server=await launch('server',serverPort);
  const accepted=await server.request('POST','/api/admin/peers',{name:'Laptop',ownerUserId:server.user.id});assert.equal(accepted.status,201);
  const linked=await laptop.request('POST','/api/admin/peers',{direction:'outgoing',name:'Server',url:server.url,token:accepted.data.token,ownerUserId:laptop.user.id});assert.equal(linked.status,201);
@@ -99,4 +100,74 @@ test('credential transfers require an explicit grant; imported credentials work 
  await waitFor(async()=>(await candidates()).data.length===0);
  assert.notEqual((await call()).status,200,'delivered revocation blocks even an unexpired cached credential');
  const logs=await server.request('GET','/api/activity');assert.ok(!JSON.stringify(logs.data).includes('fixture-access-secret'));assert.ok(!JSON.stringify(logs.data).includes('fixture-refresh'));
+});
+
+test('reconnecting a shared source clears only its consumers’ sign-in errors without replaying requests', async () => {
+  const endpoint = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
+  const origin = await launch('origin', await freePort());
+  const destination = await launch('destination', await freePort());
+  const accepted = await destination.request('POST', '/api/admin/peers', { name: 'Origin', ownerUserId: destination.user.id });
+  const linked = await origin.request('POST', '/api/admin/peers', {
+    direction: 'outgoing', name: 'Destination', url: destination.url, token: accepted.data.token, ownerUserId: origin.user.id,
+  });
+  const peer = linked.data.peer.id;
+  const list = async () => (await destination.request('GET', '/api/connections')).data;
+  async function share(name: string) {
+    const created = await origin.request('POST', '/api/connections', {
+      service: 'fixture-authentication', name, config: { secret: 'fixture-expired' },
+    });
+    const id = created.data.connection.id;
+    await origin.request('PUT', `/api/connections/${id}/shares`, { peerIds: [peer], credentialPeerIds: [peer] });
+    await waitFor(async () => (await list()).some((c: any) => c.name === name));
+    return { id, handle: (await list()).find((c: any) => c.name === name).id };
+  }
+  async function consume(name: string, authenticationSource: string) {
+    const result = await destination.request('POST', '/api/connections', {
+      service: 'fixture-consumer', name, config: { authenticationSource, endpoint },
+    });
+    assert.equal(result.status, 200);
+    return result.data.connection;
+  }
+  const first = await share('first');
+  const second = await share('second');
+  const a = await consume('consumer-a', first.handle);
+  const b = await consume('consumer-b', first.handle);
+  const other = await consume('consumer-other', second.handle);
+  const unrelated = await consume('unrelated', first.handle);
+  assert.equal(a.credential.id, b.credential.id);
+  const call = (connection: string) => destination.request('POST', '/api/call', { connection, method: 'GET', url: '/test' });
+  const failures = await Promise.all([a, b, other].map(c => call(c.id)));
+  assert.deepEqual(failures.map(result => result.status), [503, 503, 503]);
+
+  const stored = new DatabaseSync(path.join(destination.dir, 'switchboard.db'));
+  try {
+    const state = (id: string) => stored.prepare('SELECT status, status_message, last_used_at FROM connections WHERE id = ?').get(id)!;
+    const attention = () => stored.prepare('SELECT COUNT(*) AS n FROM connection_attention').get()!.n;
+    for (const c of [a, b, other]) assert.equal(state(c.id).status_message, 'Sign in to the authentication source on its device');
+    assert.equal(attention(), 3);
+    stored.prepare("UPDATE connections SET status='error', status_message='Unrelated error' WHERE id=?").run(unrelated.id);
+    const reconnect = (id: string) => origin.request('POST', `/api/connections/${id}/reconnect`, { config: { secret: 'fixture-restored' } });
+    assert.equal((await reconnect(first.id)).status, 200);
+    await waitFor(() => state(a.id).status === 'ok' && state(b.id).status === 'ok' && attention() === 1);
+    for (const c of [a, b]) {
+      assert.equal(state(c.id).status_message, null);
+      assert.equal(state(c.id).last_used_at, null);
+    }
+    assert.equal(state(other.id).status, 'error');
+    assert.equal(state(unrelated.id).status_message, 'Unrelated error');
+    assert.equal(JSON.parse((await call(a.id)).data.body).authorization, 'Bearer fixture-restored');
+
+    // The destination may be offline for the entire reconnect.
+    await origin.request('PATCH', `/api/admin/peers/${peer}`, { disabled: true });
+    await waitFor(async () => !(await destination.request('GET', '/api/admin/peers')).data[0].online);
+    assert.equal((await reconnect(second.id)).status, 200);
+    assert.equal((await list()).find((c: any) => c.id === other.id).status, 'error');
+    const shares = `/api/connections/${second.id}/shares`;
+    await origin.request('PUT', shares, { peerIds: [peer], credentialPeerIds: [] });
+    await origin.request('PATCH', `/api/admin/peers/${peer}`, { disabled: false });
+    await waitFor(async () => (await list()).find((c: any) => c.id === second.handle).status === 'ok');
+    assert.equal(state(other.id).status, 'error', 'ordinary sharing does not prove a usable credential source');
+    await origin.request('PUT', shares, { peerIds: [peer], credentialPeerIds: [peer] });
+    await waitFor(() => state(other.id).status === 'ok' && attention() === 0);
+  } finally { stored.close(); }
 });

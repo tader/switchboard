@@ -4,18 +4,18 @@ import { bindConnectionPolicies, effectiveConnectionPolicies } from './connectio
 import { authenticationFailed, authenticationRecovered } from './attention.ts';
 import { browserProfileView, browserFlowDeadline, registerBrowserProfile, reserveBrowserProfile, flowBrowserProfile, commitBrowserProfile, releaseBrowserFlow, collectBrowserProfile } from './browser-profiles.ts';
 import { isDeepStrictEqual } from 'node:util';
-import { credentialCall, credentialMethod } from './credential-providers.ts';
+import { credentialCall, credentialMethod, SOURCE_SIGN_IN_REQUIRED } from './credential-providers.ts';
 import { assertBinding, assertCompatible, binding, covers, exportCredential, importCredential, getCredential, notifyCredential, privateConfig, replaceCredential, sourceConnection } from './credentials.ts';
 import { invalidateAttempt, pluginFailure } from './diagnostics.ts';
 import { callbackUrl } from './config.ts';
-import { connectionChanged, credentialsChanged } from './connection-events.ts';
+import { connectionChanged, connectionHealthChanged, credentialsChanged } from './connection-events.ts';
 import { decrypt, encrypt, randomId, randomToken } from './crypto.ts';
 import { all, db, now, one, run } from './db.ts';
 import { HttpError, badRequest, notFound } from './http.ts';
 import type { AuthMethod, ConnectArgs, ConnectStep, Connected, Connection, DeviceAuthorization, Field, ServiceDefinition } from './plugins/api.ts';
 import { plugins } from './plugins/manager.ts';
 import type { User } from './users.ts';
-import { getPeer, httpBinding, parseRemoteServiceId, peerConnection, syncPeerConnections } from './peers.ts';
+import { getPeer, httpBinding, parseRemoteServiceId, peerConnection, syncPeerConnections, userCanUsePeer } from './peers.ts';
 
 export interface ConnectionView {
   connectionPolicyLabels?: { key: string; label: string }[];
@@ -55,17 +55,21 @@ export interface ConnectionView {
 
 const NAME = /^[a-zA-Z0-9][a-zA-Z0-9._@+-]{0,99}$/;
 
-function rowToConnection(r: any): Connection {
-  const source = r.credential_id ? getCredential(r.user_id, r.credential_id) : undefined;
+function connectionConfig(r: any, source: any) {
   const localConfig = decrypt(r.config_enc) ?? {};
   const lifecycle = source ? decrypt(source.config_enc) : {};
   const inheritedConfig = source ? Object.fromEntries(JSON.parse(source.config_keys).map((key: string) => [key, lifecycle[key]])) : {};
+  return { ...inheritedConfig, ...localConfig };
+}
+
+function rowToConnection(r: any): Connection {
+  const source = r.credential_id ? getCredential(r.user_id, r.credential_id) : undefined;
   const method = source ? plugins.service(r.service_id)?.authMethods.find(method => method.id === r.method_id) : undefined;
   const credentials = decrypt(source ? source.credentials_enc : r.credentials_enc);
   return {
     bindingRevision: r.binding_revision || undefined,
     browserProfileId: r.browser_profile_id ?? undefined, id: r.id, kind: r.kind ?? 'http', name: r.name, serviceId: r.service_id, methodId: r.method_id,
-    config: { ...inheritedConfig, ...localConfig },
+    config: connectionConfig(r, source),
     credentials: source && method ? importCredential(method, credentials) : credentials,
     account: r.account_label ? { id: r.account_id ?? undefined, label: r.account_label, avatarUrl: r.account_avatar ?? undefined } : undefined,
   };
@@ -149,10 +153,14 @@ export function listConnections(userId: string, only?: string[] | null): Connect
 /** Looks a connection up by id or name. */
 export function getConnectionRow(userId: string, ref: string): any {
   syncPeerConnections(userId);
-  // Canonical IDs take precedence over names when a name collides with an ID.
-  const r = one('SELECT * FROM connections WHERE user_id = ? AND (id = ? OR name = ?) ORDER BY (id = ?) DESC LIMIT 1', userId, ref, ref, ref);
+  const r = storedConnection(userId, ref);
   if (!r) throw notFound(`Connection "${ref}" not found`);
   return r;
+}
+
+// Canonical IDs take precedence over names when a name collides with an ID.
+function storedConnection(userId: string, ref: string) {
+  return one('SELECT * FROM connections WHERE user_id = ? AND (id = ? OR name = ?) ORDER BY (id = ?) DESC LIMIT 1', userId, ref, ref, ref);
 }
 
 function attentionMethod(method: AuthMethod, id: string): AuthMethod {
@@ -281,7 +289,10 @@ const errorRevisions = new Map<string, number>();
 
 export function markError(id: string, message: string) {
   const result = run(`UPDATE connections SET status = 'error', status_message = ?, updated_at = ? WHERE id = ?`, message.slice(0, 500), now(), id);
-  if (result.changes) errorRevisions.set(id, (errorRevisions.get(id) ?? 0) + 1);
+  if (result.changes) {
+    errorRevisions.set(id, (errorRevisions.get(id) ?? 0) + 1);
+    connectionHealthChanged();
+  }
 }
 
 /** Capture the error an operation can resolve; an older success must not erase a newer failure. */
@@ -290,8 +301,44 @@ export function trackConnectionHealth(id: string): () => void {
   const revision = errorRevisions.get(id) ?? 0;
   return () => {
     if (!previous || !['ok', 'error'].includes(previous.status) || (previous.status === 'ok' && !previous.status_message) || (errorRevisions.get(id) ?? 0) !== revision) return;
-    run("UPDATE connections SET status = 'ok', status_message = NULL, updated_at = ? WHERE id = ? AND status IN ('ok', 'error') AND status_message IS ?", now(), id, previous.status_message);
+    const row = one(`UPDATE connections SET status = 'ok', status_message = NULL, updated_at = ?
+      WHERE id = ? AND status IN ('ok', 'error') AND status_message IS ?
+      RETURNING service_id, method_id, peer_id`, now(), id, previous.status_message);
+    if (!row) return;
+    connectionHealthChanged();
+    const service = !row.peer_id && plugins.service(row.service_id);
+    const provider = service && findMethod(service, row.method_id)?.credentialProvider;
+    if (provider) recoverSourceSignInErrors(new Map([[id, provider.format]]));
   };
+}
+
+/**
+ * Only fresh provider evidence can resolve the source prompt. Never use the
+ * last cached peer catalogue here: it can predate the sign-in failure.
+ * Keys are local connection IDs, including per-user handles for peer sources.
+ */
+export function recoverSourceSignInErrors(sources: ReadonlyMap<string, string>) {
+  if (!sources.size) return;
+  const rows = all(`SELECT * FROM connections WHERE peer_id IS NULL AND status = 'error' AND status_message = ?
+    AND NOT EXISTS (SELECT 1 FROM connection_attention WHERE connection_id = connections.id AND updated_at > connections.updated_at)`, SOURCE_SIGN_IN_REQUIRED);
+  for (const row of rows) {
+    const service = plugins.service(row.service_id);
+    const consumer = service && findMethod(service, row.method_id)?.credentialConsumer;
+    if (!consumer) continue;
+    let ref: unknown;
+    try {
+      const shared = row.credential_id ? getCredential(row.user_id, row.credential_id) : undefined;
+      if (shared && shared.status !== 'ok') continue;
+      ref = connectionConfig(row, shared)[consumer.field];
+    } catch { continue; } // A missing or unreadable binding cannot establish recovery.
+    if (typeof ref !== 'string') continue;
+    const source = storedConnection(row.user_id, ref);
+    if (!source || sources.get(source.id) !== consumer.format) continue;
+    if (source.peer_id && !userCanUsePeer(row.user_id, source.peer_id)) continue;
+    run("UPDATE connections SET status = 'ok', status_message = NULL, updated_at = ? WHERE id = ?", now(), row.id);
+    authenticationRecovered(row.id);
+    connectionHealthChanged();
+  }
 }
 
 /** Recover pre-fix status rows only when the latest recorded operation proves later recovery. */
@@ -776,6 +823,10 @@ function storeConnectionUnchecked(user: User, f: FlowInfo, result: Connected): C
     bindConnectionPolicies(id, original, { ...rowToConnection(one('SELECT * FROM connections WHERE id = ?', id)), account }, f.method);
   }
   if (f.method.browserProfile) commitBrowserProfile(f.flowId, id);
+  if (original && f.method.credentialProvider) {
+    recoverSourceSignInErrors(new Map([[id, f.method.credentialProvider.format]]));
+    connectionHealthChanged();
+  }
   const saved = one('SELECT * FROM connections WHERE id = ?', id);
   if (!isDeepStrictEqual(previousCredentials, rowToConnection(saved).credentials)) credentialsChanged(id);
   return toView(saved);
