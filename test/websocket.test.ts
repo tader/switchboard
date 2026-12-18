@@ -11,7 +11,12 @@ import { getRequestListener } from '@hono/node-server';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'switchboard-websocket-'));
+const previewRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'switchboard-websocket-preview-'));
 process.env.SWITCHBOARD_DATA_DIR = dir;
+process.env.SWITCHBOARD_ACTIVITY_PREVIEW_ROOT = previewRoot;
+process.env.SWITCHBOARD_ACTIVITY_PREVIEW_RESTORE_SAFE = '1';
+process.env.SWITCHBOARD_ACTIVITY_PREVIEW_INSTANCE = 'websocket-test';
+process.env.SWITCHBOARD_ACTIVITY_PREVIEW_EPOCH = 'websocket-test';
 process.env.SWITCHBOARD_MCP_TASKS = '1';
 process.env.SWITCHBOARD_WATCH_PLUGINS = 'false';
 process.env.SWITCHBOARD_PUBLIC_URL = 'http://switchboard.example';
@@ -28,9 +33,15 @@ const { HttpError } = await import('../server/http.ts');
 const { connectionChanged } = await import('../server/connection-events.ts');
 const { attachWebSocketProxy } = await import('../server/websocket-proxy.ts');
 const { stopWebSockets } = await import('../server/websocket-transport.ts');
-const { stopWebSocketSubscriptions } = await import('../server/websocket.ts');
+const { executeWebSocket, stopWebSocketSubscriptions } = await import('../server/websocket.ts');
 const { validateWebSocketCapability } = await import('../server/websocket-schema.ts');
+const output = await import('../server/activity-output.ts');
+const { openPreviewStore } = await import('../shared/activity-preview-store.ts');
+const { config } = await import('../server/config.ts');
+openPreviewStore(previewRoot, [dir, config.root], 'websocket-test');
+config.previewStoreId = JSON.parse(fs.readFileSync(path.join(previewRoot, 'store.json'), 'utf8')).storeId;
 initKey(); initDb(); startMcpTasks();
+output.initOutputStore();
 const user = createUser('owner', 'admin');
 const other = createUser('other', 'user');
 const full = createToken(user.id, 'full', null);
@@ -65,13 +76,13 @@ upstream.on('upgrade', (req, socket, head) => {
       if (msg.type === 'wait_task' && msg.value === 'hold') { mutations++; return; }
       if (msg.type === 'wait') { mutations++; return; }
       if (msg.type === 'stop') stopped++;
-      ws.send(JSON.stringify({ id: msg.id, type: 'result', result: { value: msg.value ?? 'ok' } }));
+      ws.send(JSON.stringify({ id: msg.id, type: 'result', result: { value: msg.value ?? 'ok', ...(msg.value?.startsWith('capture:') ? { password: 'synthetic-password' } : {}) } }));
       if (msg.type === 'watch') {
         latestWatch = { socket: ws, id: msg.id };
         let i = 0;
         const send = () => {
           for (let count = 0; count < 50 && i < (msg.count ?? 1); count++, i++) {
-            if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ id: msg.id, type: 'event', event: { value: msg.payload === 'oversized' ? 'x'.repeat(256 * 1024) : msg.payload ?? String(i) } }));
+            if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ id: msg.id, type: 'event', event: { value: msg.payload === 'oversized' ? 'x'.repeat(256 * 1024) : msg.payload ?? String(i), ...(msg.payload?.startsWith('capture:') ? { password: 'synthetic-password' } : {}) } }));
           }
           // Deliberately take longer than the old 150ms assertion window for overflow.
           if (i < (msg.count ?? 1) && ws.readyState === WebSocket.OPEN) setTimeout(send, 10);
@@ -90,7 +101,7 @@ before(async () => {
   await new Promise<void>(resolve => downstream.listen(0, '127.0.0.1', resolve));
   proxyBase = `ws://127.0.0.1:${(downstream.address() as AddressInfo).port}`;
 });
-after(async () => { stopMcpTasks(); stopProxy(); downstream.close(); stopWebSocketSubscriptions(); stopWebSockets(); for (const ws of wss.clients) ws.terminate(); wss.close(); upstream.close(); await plugins.stop(); database.db.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+after(async () => { stopMcpTasks(); stopProxy(); downstream.close(); stopWebSocketSubscriptions(); stopWebSockets(); for (const ws of wss.clients) ws.terminate(); wss.close(); upstream.close(); await plugins.stop(); database.db.close(); fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(previewRoot, { recursive: true, force: true }); });
 async function connect(method = 'message', token = 'upstream-secret') {
   const result = await startConnect(user, { service: 'websocket-test', method, config: { endpoint: base, token } });
   if (result.status !== 'connected') throw new Error('Expected connection');
@@ -236,6 +247,74 @@ test('saved WebSocket commands validate and run; audit records redact arguments 
   assert.equal((await request('/audit?q=echo')).status, 200);
   assert.equal(one('SELECT kind FROM saved_calls WHERE id = ?', saved.data.id).kind, 'websocket');
 });
+
+test('local WebSocket output previews redact credentials and exclude metadata, failures and peers', async () => {
+  const conn = await connect('message', 'expired');
+  const endpoint = root(conn.id);
+  const command = await request(`${endpoint}/call`, { operationId: 'echo/value', arguments: { value: 'capture:expired upstream-secret' } });
+  assert.equal(command.status, 200);
+  assert.deepEqual(command.data.result, { value: 'capture:expired upstream-secret', password: 'synthetic-password' });
+  const preview = output.readOutput(user.id, command.data.auditId, true).preview as any;
+  assert.ok(!JSON.stringify(preview).includes('expired'));
+  assert.ok(!JSON.stringify(preview).includes('upstream-secret'));
+  assert.equal(preview.password, '••••••••');
+
+  const created = await request(`${endpoint}/subscriptions`, { operationId: 'watch', arguments: { count: 1, payload: 'capture:upstream-secret' } });
+  assert.equal(output.readOutput(user.id, created.data.auditId, true).state, 'omitted');
+  const page = await eventually(async () => {
+    const response = await request(`${endpoint}/subscriptions/${created.data.id}/read`, { waitMs: 1000 });
+    return response.data.events.length ? response : undefined;
+  }, 'captured event');
+  assert.equal(page.data.events[0].value.value, 'capture:upstream-secret');
+  saveCredentials(conn.id, { token: 'new-credential' });
+  const replay = await request(`${endpoint}/subscriptions/${created.data.id}/read`, {});
+  const eventPreview = output.readOutput(user.id, replay.data.auditId, true).preview as any;
+  assert.equal(eventPreview.events[0].value.password, '••••••••');
+  assert.ok(!JSON.stringify(eventPreview).includes('upstream-secret'));
+  assert.equal(output.readOutput(user.id, page.data.auditId, true).state, 'retained');
+  const empty = await request(`${endpoint}/subscriptions/${created.data.id}/read`, { cursor: replay.data.nextCursor });
+  assert.equal(output.readOutput(user.id, empty.data.auditId, true).state, 'omitted');
+  const stopped = await request(`${endpoint}/subscriptions/${created.data.id}`, undefined, full.secret, 'DELETE');
+  assert.equal(output.readOutput(user.id, stopped.data.auditId, true).state, 'omitted');
+
+  for (const route of ['/operations', '/subscriptions']) {
+    const metadata = await request(`${endpoint}${route}`);
+    assert.equal(output.readOutput(user.id, metadata.data.auditId, true).state, 'omitted');
+  }
+  const before = one('SELECT max(id) AS id FROM audit_log').id;
+  assert.equal((await request(`${endpoint}/call`, { operationId: 'bad', arguments: {} })).status, 502);
+  const failed = one('SELECT id FROM audit_log WHERE id > ? AND ws_operation = ? ORDER BY id DESC', before, 'call');
+  assert.equal(output.readOutput(user.id, failed.id, true).state, 'omitted');
+
+  const caller = { source: 'mcp' as const, tokenId: null, tokenName: null, ip: null, userAgent: null, peerId: 'peer' };
+  const access = { user, principal: 'peer-test', peerId: 'peer', check() {} };
+  const remoteResult = await executeWebSocket(access, conn.id, { action: 'call', operationId: 'echo/value', arguments: { value: 'capture:upstream-secret' } }, undefined, caller);
+  assert.equal(output.readOutput(user.id, remoteResult.auditId, true).state, 'omitted');
+
+  const localCaller = { ...caller, peerId: undefined };
+  const localAccess = { ...access, peerId: undefined };
+  const localSub = await executeWebSocket(localAccess, conn.id, { action: 'subscribe', operationId: 'watch', arguments: { count: 1 } }, undefined, localCaller);
+  await eventually(async () => {
+    const result = await executeWebSocket(localAccess, conn.id, { action: 'read', subscriptionId: localSub.id, waitMs: 1000 }, undefined, localCaller);
+    return result.events.length > 0;
+  }, 'local peer-exclusion event');
+  const { createPeer } = await import('../server/peers.ts');
+  const peer = createPeer('Synthetic preview peer', user.id).peer;
+  run('UPDATE connections SET peer_id = ?, remote_connection_id = ? WHERE id = ?', peer.id, 'remote', conn.id);
+  try {
+    const relayed = await executeWebSocket(localAccess, conn.id, { action: 'read', subscriptionId: localSub.id }, undefined, localCaller);
+    assert.equal(output.readOutput(user.id, relayed.auditId, true).state, 'omitted');
+  } finally {
+    run('UPDATE connections SET peer_id = NULL, remote_connection_id = NULL WHERE id = ?', conn.id);
+  }
+  const controller = new AbortController(); controller.abort();
+  const prior = one('SELECT max(id) AS id FROM audit_log').id;
+  await assert.rejects(executeWebSocket(localAccess, conn.id, { action: 'call', operationId: 'echo/value', arguments: { value: 'cancelled' } }, controller.signal, localCaller));
+  const cancelled = one('SELECT id FROM audit_log WHERE id > ? ORDER BY id DESC', prior);
+  assert.equal(output.readOutput(user.id, cancelled.id, true).state, 'omitted');
+  stopWebSocketSubscriptions();
+});
+
 test('MCP clients discover operations, execute structured results, and manage subscriptions on modern and legacy protocols', async () => {
   const conn = await connect();
   for (const version of ['2026-07-28', '2025-11-25']) {

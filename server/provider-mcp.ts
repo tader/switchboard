@@ -5,6 +5,8 @@ import { allowedHosts, hostAllowed } from './proxy.ts';
 import { badRequest, HttpError } from './http.ts';
 import { limitResponse, mcpEndpoint, MCP_RESPONSE_LIMIT, MCP_TIMEOUT } from './mcp-network.ts';
 import { record, redactBody, type Caller } from './audit.ts';
+import { beginOutputCapture, type OutputSecret } from './activity-output.ts';
+import { run } from './db.ts';
 import type { User } from './users.ts';
 import { peerConnection, requestPeer } from './peers.ts';
 
@@ -25,6 +27,33 @@ const OPERATIONS = new Set<McpOperation>(['tools/list', 'tools/call', 'resources
 const active = new Map<AbortController, string>();
 onConnectionChange(id => { for (const [controller, connectionId] of active) if (!id || connectionId === id) controller.abort(); });
 export function stopProviderMcp() { for (const controller of active.keys()) controller.abort(); }
+
+function secretStrings(value: unknown, name = ''): OutputSecret[] {
+  if (typeof value === 'string') return value ? [{ value, kind: /token/i.test(name) && !/secret|password|private/i.test(name) ? 'token' : 'secret' }] : [];
+  if (typeof value === 'number' && Number.isFinite(value) && /pass|secret|token|key|^pin$|^otp$|^code$/i.test(name)) return [{ value: String(value), kind: 'secret' }];
+  if (!value || typeof value !== 'object') return [];
+  return Object.entries(value).flatMap(([key, item]) => secretStrings(item, key));
+}
+
+function authHeaderSecrets(authHeaders: [string, string][]): OutputSecret[] {
+  return authHeaders.flatMap(([name, value]) => {
+    if (!/authorization|cookie|token|secret|api[-_]?key/i.test(name)) return [];
+    const bearer = /^(Bearer)\s+(.+)$/i.exec(value);
+    return [{ value: bearer?.[2] ?? value, kind: bearer ? 'token' : 'secret' }];
+  });
+}
+
+function mcpOutputSecrets(conn: { credentials: unknown; config: Record<string, unknown>; methodId: string }, service: { authMethods: { id: string; fields?: { key: string; type?: string }[] }[] }, authHeaders: [string, string][], endpoint: URL): OutputSecret[] {
+  const fields = service.authMethods.find(method => method.id === conn.methodId)?.fields;
+  const secrets = secretStrings(conn.credentials);
+  secrets.push(...Object.entries(conn.config).flatMap(([key, value]) =>
+    fields?.some(field => field.key === key && field.type === 'secret') || /pass|secret|token|api[-_]?key|credential|^pin$|^otp$/i.test(key) ? secretStrings(value, key) : []));
+  secrets.push(...authHeaderSecrets(authHeaders));
+  for (const [name, value] of endpoint.searchParams) {
+    if (/password|token|secret|api[-_]?key|authorization/i.test(name)) secrets.push(...secretStrings(value, name));
+  }
+  return secrets;
+}
 
 export function validateMcpInput(input: McpInput) {
   if (!input || !OPERATIONS.has(input.operation)) throw badRequest('Unknown MCP operation');
@@ -81,6 +110,7 @@ export async function executeMcp(user: User, ref: string, input: McpInput, signa
   const budget = { remaining: 8 * MCP_RESPONSE_LIMIT };
   let retried = false;
   let authHeaders: [string, string][] = [];
+  let outputSecrets: OutputSecret[] | undefined;
   const transport = new StreamableHTTPClientTransport(endpoint, {
     requestInit: { redirect: 'manual' }, onInsufficientScope: 'throw',
     reconnectionOptions: { maxRetries: 0, initialReconnectionDelay: 1000, maxReconnectionDelay: 1000, reconnectionDelayGrowFactor: 1 },
@@ -109,6 +139,11 @@ export async function executeMcp(user: User, ref: string, input: McpInput, signa
           if (result?.credentials !== undefined) saveCredentials(conn.id, result.credentials);
         });
         authHeaders = [...req.headers.entries()].filter(([key, value]) => before.get(key) !== value);
+        if (outputSecrets) {
+          for (const secret of authHeaderSecrets(authHeaders)) {
+            if (!outputSecrets.some(existing => existing.value === secret.value && existing.kind === secret.kind)) outputSecrets.push(secret);
+          }
+        }
         operationSignal.throwIfAborted();
         const response = await fetch(req.url, { ...init, headers: req.headers, redirect: 'manual', signal: AbortSignal.any([operationSignal, ...(init?.signal ? [init.signal] : [])]) });
         if (response.status >= 300 && response.status < 400) {
@@ -133,12 +168,27 @@ export async function executeMcp(user: User, ref: string, input: McpInput, signa
     inputRequired: { autoFulfill: false },
   });
   const options: RequestOptions = { signal: operationSignal, timeout: 60_000, maxTotalTimeout: MCP_TIMEOUT };
-  const audit = (status: number, error?: string, outcome: 'success' | 'tool-error' | 'protocol-error' | 'auth-error' | 'cancelled' = 'success') => caller && record({
+  const auditId = caller ? record({
     userId: user.id, caller, connection: { id: conn.id, name: conn.name, serviceId: conn.serviceId },
-    method: 'MCP', url: endpoint.href, status, durationMs: Date.now() - started, retried, error,
+    method: 'MCP', url: endpoint.href,
     requestBody: redactBody(JSON.stringify(input), 'application/json'),
-    mcpOperation: input.operation, mcpTarget: input.name ?? input.uri, mcpOutcome: outcome,
-  });
+    mcpOperation: input.operation, mcpTarget: input.name ?? input.uri,
+  }) : undefined;
+  let outputCapture: ReturnType<typeof beginOutputCapture> = undefined;
+  if (auditId !== undefined && !caller?.peerId && caller?.source !== 'plugin') {
+    try {
+      outputSecrets = mcpOutputSecrets(conn, service, authHeaders, endpoint);
+      outputCapture = beginOutputCapture(auditId, user.id, outputSecrets);
+    } catch {
+      console.warn('Activity output capture omitted: could not initialize capture');
+    }
+  }
+  const audit = (status: number, error?: string, outcome: 'success' | 'tool-error' | 'protocol-error' | 'auth-error' | 'cancelled' = 'success'): number | undefined => {
+    if (auditId === undefined) return;
+    run('UPDATE audit_log SET status = ?, duration_ms = ?, retried = ?, error = ?, mcp_outcome = ? WHERE id = ?',
+      status, Date.now() - started, retried ? 1 : 0, error?.slice(0, 1000) ?? null, outcome, auditId);
+    return auditId;
+  };
   try {
     await client.connect(transport, options);
     const params = input.cursor === undefined ? undefined : { cursor: input.cursor };
@@ -163,6 +213,7 @@ export async function executeMcp(user: User, ref: string, input: McpInput, signa
     touch(conn.id);
     if (!result?.isError) recovered();
     audit(result?.isError ? 502 : 200, result?.isError ? 'The MCP tool reported failure' : undefined, result?.isError ? 'tool-error' : 'success');
+    outputCapture?.capture(result);
     return result;
   } catch (error: any) {
     const cancelled = operationSignal.aborted;

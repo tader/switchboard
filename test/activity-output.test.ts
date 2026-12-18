@@ -42,7 +42,7 @@ const files = () => fs.readdirSync(root).filter(n => n.endsWith('.enc'));
 async function capture(body = '{"account_id":"demo-account","email":"private@example.test","nested":{"token":"synthetic-secret"}}', options: { status?: number; type?: string; rule?: typeof rule | null; secrets?: string[]; id?: number } = {}) {
   const id = options.id ?? idFor();
   const response = new Response(body, { status: options.status ?? 200, headers: { 'content-type': options.type ?? 'application/json' } });
-  const wrapped = output.observeOutput(response, id, owner.id, options.rule === null ? undefined : options.rule ?? rule, options.secrets ?? ['synthetic-secret']);
+  const wrapped = output.observeOutput(response, id, owner.id, (options.secrets ?? ['synthetic-secret']).map(value => ({ value, kind: 'secret' as const })));
   assert.equal(await wrapped.text(), body);
   assert.equal(wrapped.status, options.status ?? 200);
   return id;
@@ -62,7 +62,7 @@ test('four-hour default, exact deadline before cleanup, independent unlimited re
   const row = one('SELECT * FROM audit_outputs WHERE audit_id = ?', id);
   assert.equal(row.expires_at, time + 4 * 3600_000);
   const shown = output.readOutput(owner.id, id, true);
-  assert.deepEqual(shown.preview, { account_id: 'demo-account' });
+  assert.deepEqual(shown.preview, { account_id: 'demo-account', email: 'private@example.test', nested: { token: '••••••••' } });
   assert.equal(shown.displayForMs, 15_000);
   assert.ok(!('preview' in output.readOutput(owner.id, id, false)));
   time = row.expires_at - 1;
@@ -104,7 +104,7 @@ test('metadata-only database, encryption, restart, parent and user cascade unlin
   const id = await capture();
   const ciphertext = fs.readFileSync(path.join(root, files()[0]), 'utf8');
   assert.ok(!ciphertext.includes('demo-account'));
-  assert.deepEqual(decrypt(ciphertext).preview, { account_id: 'demo-account' });
+  assert.deepEqual(decrypt(ciphertext).preview, { account_id: 'demo-account', email: 'private@example.test', nested: { token: '••••••••' } });
   assert.ok(!JSON.stringify(getAudit(owner.id, id)).includes('demo-account'));
   assert.ok(!JSON.stringify(queryAudit(owner.id, {})).includes('demo-account'));
   output.initOutputStore();
@@ -115,29 +115,45 @@ test('metadata-only database, encryption, restart, parent and user cascade unlin
   output.sweepOutputs(); assert.equal(files().length, 0);
   const disposable = createUser('disposable', 'user');
   const userId = idFor(disposable);
-  await output.observeOutput(Response.json({ account_id: 'demo' }), userId, disposable.id, rule, []).text();
+  await output.observeOutput(Response.json({ account_id: 'demo' }), userId, disposable.id, []).text();
   run('DELETE FROM users WHERE id = ?', disposable.id);
   assert.equal(one('SELECT 1 FROM audit_outputs'), undefined);
   output.sweepOutputs(); assert.equal(files().length, 0);
 });
-test('bounded projection drops unknown/nested secrets and preserves caller bytes/status on omissions', async () => {
+test('bounded JSON capture redacts nested secrets and preserves caller bytes and status', async () => {
   const text = '{"account_id":"demo-account"}';
-  for (const size of [output.OUTPUT_LIMIT, output.OUTPUT_LIMIT + 1]) {
+  for (const size of [output.OUTPUT_INPUT_LIMIT, output.OUTPUT_INPUT_LIMIT + 1]) {
     const id = await capture(text.padEnd(size));
-    assert.equal(output.readOutput(owner.id, id, true).state, size === output.OUTPUT_LIMIT ? 'retained' : 'omitted');
+    assert.equal(output.readOutput(owner.id, id, true).state, size === output.OUTPUT_INPUT_LIMIT ? 'retained' : 'omitted');
   }
-  for (const body of ['{}', '[]', '{"account_id":2}', '{"account_id":"bad id"}', '{"account_id":"demo\\u0000"}', '{"account_id":"' + 'a'.repeat(129) + '"}', '{"account_id":"echo-synthetic-secret"}', '{bad', '']) {
+  for (const body of ['{bad', '']) {
     const id = await capture(body);
     assert.equal(output.readOutput(owner.id, id, true).state, 'omitted', body);
   }
-  for (const options of [{ status: 401 }, { status: 500 }, { status: 302 }, { type: 'text/plain' }, { rule: null }]) {
+  for (const options of [{ status: 401 }, { status: 500 }, { status: 302 }, { rule: null }]) {
     const id = await capture(text, options);
-    assert.equal(output.readOutput(owner.id, id, true).state, 'omitted');
+    assert.equal(output.readOutput(owner.id, id, true).state, 'retained');
   }
-  for (const [value, state] of [['é'.repeat(64), 'retained'], ['é'.repeat(65), 'omitted']] as const) {
-    const id = await capture(JSON.stringify({ account_id: value }));
-    assert.equal(output.readOutput(owner.id, id, true).state, state);
+  const plain = idFor();
+  const plainBody = 'task completed\naccess_token=xxx_xXxxXXxxXxxXXxxXxxXxxXxxxxXx\npassword=several words';
+  const plainResponse = output.observeOutput(new Response(plainBody, { headers: { 'content-type': 'text/plain; charset=utf-8' } }), plain, owner.id, []);
+  assert.equal(await plainResponse.text(), plainBody);
+  assert.equal(output.readOutput(owner.id, plain, true).preview, 'task completed\naccess_token=xxx•••xXx\npassword=••••••••');
+  const longText = idFor();
+  const largeResponse = output.observeOutput(new Response('result: ' + 'x'.repeat(30000), { headers: { 'content-type': 'text/plain' } }), longText, owner.id, []);
+  await largeResponse.text();
+  const longPreview = output.readOutput(owner.id, longText, true);
+  assert.equal(longPreview.truncated, true);
+  assert.ok((longPreview.preview as string).startsWith('result: '));
+  assert.ok((longPreview.preview as string).endsWith('[Truncated]'));
+  for (const type of ['application/json; charset=iso-8859-1', 'application/json; charset=utf-8; charset=latin1', 'application/json; charset=']) {
+    assert.equal(output.readOutput(owner.id, await capture(text, { type }), true).state, 'omitted');
   }
+  const invalidId = idFor();
+  const invalidBytes = Uint8Array.from([0x22, 0xff, 0x22]);
+  const invalid = output.observeOutput(new Response(invalidBytes, { headers: { 'content-type': 'application/json' } }), invalidId, owner.id, []);
+  assert.deepEqual(new Uint8Array(await invalid.arrayBuffer()), invalidBytes);
+  assert.equal(output.readOutput(owner.id, invalidId, true).state, 'omitted');
   const boundaryRule = { ...rule, fields: { account_id: { maxBytes: output.OUTPUT_LIMIT } } };
   const projectedBoundary = JSON.stringify({ account_id: 'a'.repeat(output.OUTPUT_LIMIT - Buffer.byteLength(JSON.stringify({ account_id: '' }))) });
   const exactProjection = output.projectOutput(Buffer.from(projectedBoundary), boundaryRule, []);
@@ -146,17 +162,45 @@ test('bounded projection drops unknown/nested secrets and preserves caller bytes
   assert.equal(output.projectOutput(Buffer.from('{"token":"unexpected"}'), { ...rule, fields: { token: { maxBytes: 128 } } }, []), undefined);
   const plus = await capture(text, { type: 'application/profile+json; charset=utf-8' });
   assert.equal(output.readOutput(owner.id, plus, true).state, 'retained');
+  const secret = 'xxx_xXxxXXxxXxxXXxxXxxXxxXxxxxXx';
+  const id = idFor();
+  const value = { pageToken: 'next-page', nested: [{ access_token: secret, password: 'a long password', text: `before ${secret} after` }], large: 'z'.repeat(30000) };
+  const result = output.beginOutputCapture(id, owner.id, [{ value: secret, kind: 'token' }])!;
+  assert.equal(result.capture(value), true);
+  assert.equal(result.capture(value), false);
+  const preview = output.readOutput(owner.id, id, true).preview as typeof value;
+  assert.equal(output.readOutput(owner.id, id, true).truncated, true);
+  assert.equal(output.readOutput(owner.id, await capture('{"value":"[Truncated]"}'), true).truncated, false);
+  assert.equal(preview.pageToken, 'next-page');
+  assert.equal(preview.nested[0].access_token, 'xxx•••xXx');
+  assert.equal(preview.nested[0].password, '••••••••');
+  assert.equal(preview.nested[0].text, 'before xxx•••xXx after');
+  assert.ok(Buffer.byteLength(JSON.stringify(preview)) <= output.OUTPUT_LIMIT);
+  assert.ok(!JSON.stringify(preview).includes(secret));
+  assert.equal(output.beginOutputCapture(idFor(other), owner.id, []), undefined);
+  const cyclic: any = {}; cyclic.self = cyclic;
+  assert.equal(output.beginOutputCapture(idFor(), owner.id, [])!.capture(cyclic), false);
+  const fenced = output.beginOutputCapture(idFor(), owner.id, [])!;
+  output.setOutputRetention(0); output.setOutputRetention(4);
+  assert.equal(fenced.capture({ ok: true }), false);
+  const pluginId = idFor(owner, { caller: { ...caller, source: 'plugin' } });
+  assert.equal(output.beginOutputCapture(pluginId, owner.id, []), undefined);
+  const overlap = output.sanitizeOutput({ text: 'abcdefg', token: 'prefixabcdefg' }, [
+    { value: 'abcd', kind: 'secret' }, { value: 'cdefg', kind: 'token' },
+  ]);
+  assert.deepEqual(JSON.parse(JSON.stringify(overlap)), { text: '••••••••', token: '••••••••' });
+  assert.equal(output.sanitizeOutput(1234, [{ value: '1234', kind: 'secret' }]), '••••••••');
 });
 test('interrupted, cancelled, policy-fenced and reused-ID captures are omitted', async () => {
   const id = idFor();
   const failed = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(Buffer.from('{"account_id":"demo"}')); c.error(Error('interrupted')); } });
-  await assert.rejects(output.observeOutput(new Response(failed, { headers: { 'content-type': 'application/json' } }), id, owner.id, rule, []).text());
+  await assert.rejects(output.observeOutput(new Response(failed, { headers: { 'content-type': 'application/json' } }), id, owner.id, []).text());
   assert.equal(one('SELECT 1 FROM audit_outputs'), undefined);
   for (const mutation of ['policy', 'reuse', 'cancel']) {
     const id = idFor();
     let end!: () => void;
     const source = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(Buffer.from('{"account_id":"old"}')); end = () => c.close(); } });
-    const wrapped = output.observeOutput(new Response(source, { headers: { 'content-type': 'application/json' } }), id, owner.id, rule, []);
+    const wrapped = output.observeOutput(new Response(source, { headers: { 'content-type': 'application/json' } }), id, owner.id, []);
     if (mutation === 'cancel') { await wrapped.body!.cancel(); continue; }
     const read = wrapped.text();
     if (mutation === 'policy') { output.setOutputRetention(0); output.setOutputRetention(4); }
@@ -164,6 +208,13 @@ test('interrupted, cancelled, policy-fenced and reused-ID captures are omitted',
     end(); await read;
     assert.equal(one('SELECT 1 FROM audit_outputs'), undefined);
   }
+});
+test('capture fence rejects a generation retired during an operation', () => {
+  const fence = output.outputCaptureFence();
+  assert.ok(fence);
+  invalidatePreviews(root, [process.env.SWITCHBOARD_DATA_DIR!], 'synthetic-instance');
+  output.initOutputStore();
+  assert.equal(output.beginOutputCapture(idFor(), owner.id, [], fence), undefined);
 });
 test('real API authorization matrix and owner-only output even for peer-visible metadata', async () => {
   const id = await capture();
@@ -259,7 +310,7 @@ test('execute captures final local response once across stream, envelope and HTT
       if (source === 'proxy') assert.equal(await passThrough(ex).text(), body);
       else if (source === 'console') assert.equal((await envelope(ex)).body, body);
       else assert.equal(await ex.response.text(), body);
-      assert.deepEqual(output.readOutput(owner.id, ex.auditId!, true).preview, { account_id: 'demo-account' });
+      assert.deepEqual(output.readOutput(owner.id, ex.auditId!, true).preview, { account_id: 'demo-account', token: 'fin•••ret' });
     }
     assert.equal(requests, 6);
     assert.equal(all('SELECT * FROM audit_outputs').length, 3);
@@ -268,12 +319,17 @@ test('execute captures final local response once across stream, envelope and HTT
       { method: 'POST', url: '/profile' }, { method: 'GET', url: '/elsewhere' }, { method: 'GET', url: '/profile?query=1' },
     ]) {
       const ex = await execute(owner, 'preview-connection', input, undefined, caller); await ex.response.text();
-      assert.equal(output.readOutput(owner.id, ex.auditId!, true).state, 'omitted');
+      assert.equal(output.readOutput(owner.id, ex.auditId!, true).state, 'retained');
     }
     run("UPDATE connections SET method_id = 'app' WHERE id = 'preview-connection'");
     const appOnly = await execute(owner, 'preview-connection', { method: 'GET', url: '/profile' }, undefined, caller); await appOnly.response.text();
-    assert.equal(output.readOutput(owner.id, appOnly.auditId!, true).state, 'omitted');
+    assert.equal(output.readOutput(owner.id, appOnly.auditId!, true).state, 'retained');
     run("UPDATE connections SET method_id = 'user' WHERE id = 'preview-connection'");
+    service.outputPreviews = [];
+    globalThis.fetch = async () => new Response(JSON.stringify({ results: [{ message: 'old-secret final-secret', password: 'passphrase' }], nextPageToken: 'next-page' }), { status: 422, headers: { 'content-type': 'application/json' } });
+    const errorResponse = await execute(owner, 'preview-connection', { method: 'POST', url: '/search?q=1' }, undefined, caller);
+    await errorResponse.response.text();
+    assert.deepEqual(output.readOutput(owner.id, errorResponse.auditId!, true).preview, { results: [{ message: '•••••••• fin•••ret', password: '••••••••' }], nextPageToken: 'next-page' });
     const peer = await execute(owner, 'preview-connection', { method: 'GET', url: '/profile' }, undefined, { ...caller, peerId: 'synthetic-peer' });
     await peer.response.text();
     assert.equal(one('SELECT 1 FROM audit_outputs WHERE audit_id = ?', peer.auditId!), undefined);

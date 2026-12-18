@@ -5,7 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import { emailOperations } from "../server/contracts/email-schema.ts";
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), "contract-api-"));
-process.env.SWITCHBOARD_DATA_DIR = temp;
+process.env.SWITCHBOARD_DATA_DIR = path.join(temp, "data");
+process.env.SWITCHBOARD_ACTIVITY_PREVIEW_ROOT = path.join(temp, "outputs");
+process.env.SWITCHBOARD_ACTIVITY_PREVIEW_RESTORE_SAFE = "1";
+process.env.SWITCHBOARD_ACTIVITY_PREVIEW_INSTANCE = "contract-fixture";
+process.env.SWITCHBOARD_ACTIVITY_PREVIEW_EPOCH = "contract-epoch";
+fs.mkdirSync(process.env.SWITCHBOARD_DATA_DIR);
 const database = await import("../server/db.ts");
 database.initDb();
 const { db, run } = database;
@@ -14,6 +19,13 @@ initKey();
 const { createUser, createToken } = await import("../server/users.ts");
 const { plugins } = await import("../server/plugins/manager.ts");
 const { contracts } = await import("../server/contracts/routes.ts");
+const output = await import("../server/activity-output.ts");
+const { openPreviewStore } = await import("../shared/activity-preview-store.ts");
+const { config } = await import("../server/config.ts");
+const previewRoot = process.env.SWITCHBOARD_ACTIVITY_PREVIEW_ROOT;
+openPreviewStore(previewRoot, [process.env.SWITCHBOARD_DATA_DIR], "contract-fixture");
+config.previewStoreId = JSON.parse(fs.readFileSync(path.join(previewRoot, "store.json"), "utf8")).storeId;
+output.initOutputStore();
 const user = createUser("fixture", "admin"),
   other = createUser("other", "user");
 let writes = 0,
@@ -63,6 +75,21 @@ plugins.services.set("fixture", {
                 code: "permission_denied",
                 status: 403,
               });
+            if (input.conversationId === "policy-change") {
+              output.setOutputRetention(0);
+              output.setOutputRetention(4);
+            }
+            if (input.conversationId === "preview")
+              return {
+                items: [{
+                  id: "message", conversationId: "preview",
+                  text: "credential: synthetic-password",
+                  authorId: null, createdAt: null, contentState: "available",
+                  contentType: "text", isOwn: false,
+                  reactions: [{ emoji: "ok", count: 1, me: false, users: [{ id: "u", displayName: "synthetic-password" }] }],
+                }],
+                coverage: { complete: true, reason: "synthetic-password" },
+              };
             return { items: [], coverage: { complete: true } };
           },
         },
@@ -248,7 +275,7 @@ for (const id of ["first", "second"])
     "fixture",
     id,
     encrypt({}),
-    encrypt({}),
+    encrypt({ password: "synthetic-password" }),
     "ok",
     Date.now(),
     Date.now(),
@@ -273,6 +300,65 @@ test("scoped discovery and execution never expose another connection", async () 
     ["first"],
   );
   assert.equal((await call("/connections/second/contracts/v1")).status, 403);
+});
+test("contract result previews redact nested credential values without changing responses or duplicating audit", async () => {
+  const before = db.prepare("SELECT coalesce(max(id), 0) AS id FROM audit_log").get() as { id: number };
+  const response = await call("/connections/first/contracts/v1/call", {
+    operation: "messaging.messages.list", arguments: { conversationId: "preview" },
+  });
+  assert.equal(response.status, 200);
+  const body = await response.json() as any;
+  assert.equal(body.items[0].text, "credential: synthetic-password");
+  assert.equal(body.items[0].reactions[0].users[0].displayName, "synthetic-password");
+  assert.equal(body.coverage.reason, "synthetic-password");
+  const rows = db.prepare("SELECT * FROM audit_log WHERE id > ? AND method = 'CONTRACT'").all(before.id) as any[];
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].connection_id, "first");
+  const captured = output.readOutput(user.id, rows[0].id, true);
+  assert.equal(captured.state, "retained");
+  const preview = captured.preview as any;
+  assert.equal(preview.items[0].text, "credential: ••••••••");
+  assert.equal(preview.items[0].reactions[0].users[0].displayName, "••••••••");
+  assert.equal(preview.coverage.reason, "••••••••");
+  assert.ok(!JSON.stringify(preview).includes("synthetic-password"));
+});
+test("failed calls and peer-shadow calls omit previews; discovery and subscriptions create no contract audit", async () => {
+  const before = db.prepare("SELECT coalesce(max(id), 0) AS id FROM audit_log").get() as { id: number };
+  assert.equal((await call("/connections/first/contracts/v1/call", {
+    operation: "messaging.messages.list", arguments: { conversationId: "denied" },
+  })).status, 403);
+  assert.equal((await call("/connections/second/contracts/v1/call", {
+    operation: "messaging.messages.list", arguments: { conversationId: "preview" },
+  })).status, 403);
+  const shadow = createUser("contract-peer-shadow", "user");
+  run("UPDATE users SET peer_shadow = 1 WHERE id = ?", shadow.id);
+  run(
+    "INSERT INTO connections(id,user_id,service_id,method_id,name,config_enc,credentials_enc,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+    "shadow", shadow.id, "fixture", "fixture", "shadow", encrypt({}), encrypt({ password: "synthetic-password" }), "ok", Date.now(), Date.now(),
+  );
+  const peerToken = createToken(shadow.id, "peer", null).secret;
+  const peerResponse = await call("/connections/shadow/contracts/v1/call", {
+    operation: "messaging.messages.list", arguments: { conversationId: "preview" },
+  }, peerToken);
+  assert.equal(peerResponse.status, 200);
+  assert.equal((await peerResponse.json() as any).coverage.reason, "synthetic-password");
+  await call("/connections/first/contracts/v1");
+  await call("/contracts/v1/subscriptions", { connections: ["first"] });
+  const rows = db.prepare("SELECT * FROM audit_log WHERE id > ? AND method = 'CONTRACT' ORDER BY id").all(before.id) as any[];
+  assert.equal(rows.length, 3);
+  assert.deepEqual(rows.map(row => row.output_state), ["omitted", "omitted", "omitted"]);
+  assert.equal(output.readOutput(shadow.id, rows[2].id, true).state, "omitted");
+});
+test("a retention policy change during a call prevents capturing its result", async () => {
+  const before = db.prepare("SELECT coalesce(max(id), 0) AS id FROM audit_log").get() as { id: number };
+  const response = await call("/connections/first/contracts/v1/call", {
+    operation: "messaging.messages.list", arguments: { conversationId: "policy-change" },
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { items: [], coverage: { complete: true } });
+  const rows = db.prepare("SELECT * FROM audit_log WHERE id > ? AND method = 'CONTRACT'").all(before.id) as any[];
+  assert.equal(rows.length, 1);
+  assert.equal(output.readOutput(user.id, rows[0].id, true).state, "omitted");
 });
 test("writes validate and replay without sending twice", async () => {
   const input = {
