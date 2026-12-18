@@ -9,6 +9,16 @@ import type {
 } from './plugins/api.ts';
 
 export const viewLimit = 1024 * 1024;
+export const fileLimit = 16 * viewLimit;
+export const encodedLimit = 4 * Math.ceil(fileLimit / 3);
+const encodedFile = z
+  .string()
+  .max(encodedLimit)
+  .refine(value => {
+    if (value.length > encodedLimit) return false;
+    const bytes = Buffer.from(value, 'base64');
+    return bytes.length <= fileLimit && bytes.toString('base64') === value;
+  });
 const key = z
   .string()
   .regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/)
@@ -42,7 +52,9 @@ const schema = z
     properties: z.record(key, spec),
     required: keys.optional(),
   })
-  .refine(s => Object.keys(s.properties).length <= 64 && s.required?.every(k => Object.hasOwn(s.properties, k)) !== false);
+  .refine(
+    s => Object.keys(s.properties).length <= 64 && s.required?.every(k => Object.hasOwn(s.properties, k)) !== false,
+  );
 const fn = z.custom<Function>(x => typeof x === 'function');
 const declaration = z.strictObject({
   version: z.literal(1),
@@ -54,6 +66,7 @@ const declaration = z.strictObject({
   commands: z.record(
     id,
     z.strictObject({
+      upload: z.boolean().optional(),
       policy: key.optional(),
       confirm: z.strictObject({ title: label, accept: label }).optional(),
       inputSchema: schema,
@@ -104,6 +117,8 @@ const field = z.discriminatedUnion('type', [
   z.strictObject({
     ...fieldBase,
     type: z.literal('select'),
+    description: label.optional(),
+    status: label.optional(),
     value: text,
     options: z
       .array(z.strictObject({ value: text, label }))
@@ -124,7 +139,14 @@ const collection = z.strictObject({
   next: values.optional(),
   rows: z
     .array(
-      z.strictObject({ id: label, title: label, description: text.optional(), status: label.optional(), query: values }),
+      z.strictObject({
+        id: label,
+        title: label,
+        icon: z.enum(['folder', 'file', 'group']).optional(),
+        description: text.optional(),
+        status: label.optional(),
+        query: values,
+      }),
     )
     .max(100),
 });
@@ -132,6 +154,13 @@ const screen: z.ZodType<ViewScreen> = z.lazy(() =>
   z.discriminatedUnion('kind', [
     ...action.options,
     collection,
+    z.strictObject({
+      kind: z.literal('toolbar'),
+      title: label.optional(),
+      description: text.optional(),
+      actions: z.array(action).max(16),
+      primary: z.boolean().optional(),
+    }),
     z.strictObject({ kind: z.literal('stack'), children: z.array(screen) }),
     z.strictObject({ kind: z.literal('split'), list: collection, detail: screen }),
     z.strictObject({
@@ -150,6 +179,7 @@ const screen: z.ZodType<ViewScreen> = z.lazy(() =>
       kind: z.literal('form'),
       key,
       title: label,
+      matrix: z.strictObject({ subject: label, status: label.optional() }).optional(),
       fields: z.array(field).min(1).max(64),
       tools: z
         .array(z.strictObject({ kind: z.enum(['preview', 'diff']), field: key }))
@@ -161,14 +191,20 @@ const screen: z.ZodType<ViewScreen> = z.lazy(() =>
 );
 const outcome = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('saved'), next: values }),
+  z.strictObject({ kind: z.literal('review'), next: values }),
   z.strictObject({ kind: z.literal('invalid'), errors: z.record(key, label) }),
   z.strictObject({ kind: z.literal('conflict'), latest: z.strictObject({ revision: label, values }) }),
   z.strictObject({ kind: z.literal('uncertain') }),
 ]);
-export const renderBody = z.strictObject({ version: z.literal(1), query: values, stamp: z.string().max(2048).optional() });
+export const renderBody = z.strictObject({
+  version: z.literal(1),
+  query: values,
+  stamp: z.string().max(2048).optional(),
+});
 export const commandBody = z.strictObject({
   version: z.literal(1),
   input: values,
+  file: encodedFile.optional(),
   stamp: z.string().max(2048),
   intentId: z.string().regex(/^[a-zA-Z0-9_-]{16,96}$/),
 });
@@ -186,13 +222,23 @@ function snapshot(value: unknown) {
   return result;
 }
 export function parseOutcome(view: ConnectionViewDefinition, value: unknown) {
+  if ((value as { kind?: string } | null)?.kind === 'download') {
+    return z
+      .strictObject({
+        kind: z.literal('download'),
+        filename: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}\.(?:json|txt|zip)$/),
+        base64: encodedFile,
+      })
+      .parse(value);
+  }
   const result = outcome.parse(snapshot(value));
-  if (result.kind === 'saved') ensure(matches(view.querySchema, result.next));
+  if (result.kind === 'saved' || result.kind === 'review') ensure(matches(view.querySchema, result.next));
   return result;
 }
 export function parseScreen(view: ConnectionViewDefinition, value: unknown, policies: Record<string, boolean>) {
   const root = screen.parse(snapshot(value));
-  const commands: Record<string, { disabled: boolean; confirm?: { title: string; accept: string } }> = {};
+  const commands: Record<string, { disabled: boolean; upload?: boolean; confirm?: { title: string; accept: string } }> =
+    {};
   let count = 0,
     forms = 0;
   const query = (q: ViewValues) => ensure(matches(view.querySchema, q));
@@ -200,6 +246,9 @@ export function parseScreen(view: ConnectionViewDefinition, value: unknown, poli
     ensure(++count <= 200 && depth <= 8);
     const child = (n: ViewScreen) => walk(n, depth + 1);
     switch (node.kind) {
+      case 'toolbar':
+        node.actions.forEach(child);
+        break;
       case 'stack':
         node.children.forEach(child);
         break;
@@ -227,8 +276,16 @@ export function parseScreen(view: ConnectionViewDefinition, value: unknown, poli
         break;
       case 'form':
         ensure(++forms === 1 && unique(node.fields.map(f => f.key)));
+        if (node.matrix) {
+          const first = node.fields[0];
+          ensure(first.type === 'select' && first.options.length <= 6);
+          ensure(
+            node.fields.every(f => f.type === 'select' && JSON.stringify(f.options) === JSON.stringify(first.options)),
+          );
+        }
         for (const f of node.fields)
-          if (f.type === 'select') ensure(unique(f.options.map(o => o.value)) && f.options.some(o => o.value === f.value));
+          if (f.type === 'select')
+            ensure(unique(f.options.map(o => o.value)) && f.options.some(o => o.value === f.value));
         for (const tool of node.tools ?? [])
           ensure(node.fields.some(f => f.key === tool.field && typeof f.value === 'string'));
         node.actions.forEach(a => walk(a, depth + 1, node.fields));
@@ -246,6 +303,7 @@ export function parseScreen(view: ConnectionViewDefinition, value: unknown, poli
         // A blank new-record form can be invalid until the user fills it.
         ensure(cmd.inputSchema.required?.every(k => Object.hasOwn(input, k)) !== false);
         commands[node.command] = {
+          ...(cmd.upload ? { upload: true } : {}),
           disabled: !!cmd.policy && policies[cmd.policy] !== true,
           confirm: cmd.confirm && { title: cmd.confirm.title, accept: cmd.confirm.accept },
         };

@@ -11,7 +11,15 @@ import { type ConnectionView, loadConnection } from '../connections.ts';
 import { effectiveConnectionPolicies } from '../connection-policies.ts';
 import { record } from '../audit.ts';
 import { boundRequest } from '../proxy.ts';
-import { commandBody, matches, parseOutcome, parseScreen, renderBody, viewLimit } from '../view-schema.ts';
+import {
+  commandBody,
+  matches,
+  parseOutcome,
+  parseScreen,
+  renderBody,
+  viewLimit,
+  encodedLimit,
+} from '../view-schema.ts';
 
 const registrations = new WeakMap<object, string>();
 function generation(registration: object) {
@@ -40,7 +48,7 @@ function stale(): never {
   throw new ViewError(409, 'view_stale');
 }
 
-async function body(c: Context<Env>) {
+async function body(c: Context<Env>, upload: boolean) {
   const stream = c.req.raw.body;
   if (!stream || !/^application\/json(?:;|$)/i.test(c.req.header('content-type') ?? ''))
     throw new ViewError(400, 'view_input');
@@ -48,7 +56,7 @@ async function body(c: Context<Env>) {
   let size = 0;
   for await (const part of stream) {
     size += part.length;
-    if (size > viewLimit) throw new ViewError(413, 'view_size');
+    if (size > viewLimit + (upload ? encodedLimit : 0)) throw new ViewError(413, 'view_size');
     chunks.push(part);
   }
   try {
@@ -65,6 +73,7 @@ async function body(c: Context<Env>) {
     }
     const inner = parsed.input ?? parsed.query;
     if (members !== Object.keys(parsed).length + Object.keys(inner).length) throw Error();
+    if (size > viewLimit + (typeof parsed.file === 'string' ? parsed.file.length : 0)) throw Error();
     return parsed;
   } catch {
     throw new ViewError(400, 'view_input');
@@ -84,7 +93,6 @@ async function dispatch(c: Context<Env>, commandId?: string) {
   const cancel = new AbortController();
   const signal = AbortSignal.any([cancel.signal, c.req.raw.signal, AbortSignal.timeout(30000)]);
   try {
-    const data = await body(c);
     const local = () => one('SELECT * FROM connections WHERE id = ? AND user_id = ? AND peer_id IS NULL', id, user.id);
     const row = local();
     if (!row) throw new ViewError(404, 'view_missing');
@@ -94,13 +102,18 @@ async function dispatch(c: Context<Env>, commandId?: string) {
       v => v.version === 1 && v.id === viewId && (!v.methods || v.methods.includes(row.method_id)),
     );
     const command = commandId && view && Object.hasOwn(view.commands, commandId) ? view.commands[commandId] : undefined;
-    if (!view || !registration || !row.binding_revision || (commandId && !command)) throw new ViewError(404, 'view_missing');
+    if (!view || !registration || !row.binding_revision || (commandId && !command))
+      throw new ViewError(404, 'view_missing');
+    const data = await body(c, !!command?.upload);
     audit = { id, name: row.name, serviceId: row.service_id };
     const identity = bindingStorageKey(registration.pluginId, row);
-    const scope = sha256(JSON.stringify([sha256(session), identity, row.method_id, generation(registration), viewId, 1]));
+    const scope = sha256(
+      JSON.stringify([sha256(session), identity, row.method_id, generation(registration), viewId, 1]),
+    );
     const render = command ? undefined : renderBody.safeParse(data).data;
     const submit = command ? commandBody.safeParse(data).data : undefined;
-    if (!render && !submit) throw new ViewError(400, 'view_input');
+    if ((!render && !submit) || !!command?.upload !== (submit?.file !== undefined))
+      throw new ViewError(400, 'view_input');
     if (data.stamp !== undefined) {
       let proof;
       try {
@@ -146,7 +159,14 @@ async function dispatch(c: Context<Env>, commandId?: string) {
     }
     checkAccess();
     const ctx: ViewContext = {
-      ...(service?.localOperations ? { clients: () => { checkAccess(); return localClients(user.id, id, identity); } } : {}),
+      ...(service?.localOperations
+        ? {
+            clients: () => {
+              checkAccess();
+              return localClients(user.id, id, identity);
+            },
+          }
+        : {}),
       binding: Object.freeze({ id, serviceId: row.service_id, methodId: row.method_id, storageKey: identity }),
       signal,
       checkAccess,
@@ -157,12 +177,18 @@ async function dispatch(c: Context<Env>, commandId?: string) {
     );
     const value = await Promise.race([
       interrupted,
-      command ? command.run(submit!.input, { ...ctx, intentId: submit!.intentId }) : view.render(render!.query, ctx),
+      command
+        ? command.run(submit!.input, {
+            ...ctx,
+            intentId: submit!.intentId,
+            ...(submit!.file !== undefined ? { file: Buffer.from(submit!.file, 'base64') } : {}),
+          })
+        : view.render(render!.query, ctx),
     ]);
     checkAccess();
     if (command) {
       const result = parseOutcome(view, value);
-      const code = { saved: 200, invalid: 422, conflict: 409, uncertain: 502 } as const;
+      const code = { review: 200, download: 200, saved: 200, invalid: 422, conflict: 409, uncertain: 502 } as const;
       status = code[result.kind];
       return c.json(result, code[result.kind]);
     }

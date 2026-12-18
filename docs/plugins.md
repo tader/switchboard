@@ -335,6 +335,14 @@ Return a `ViewScreen` from the side-effect-free `render(query, ctx)` handler. An
 
 Queries and command inputs use a closed object schema. Declare up to 64 scalar properties of type `string`, `boolean`, `number` or `integer`. Optional constraints include `required`, `enum` and string lengths (`minLength`, `maxLength`). No nested inputs or schema references. Limit screens to eight component levels, 200 components and 100 rows per collection. Text fields allow 256 KiB and each message allows 1 MiB. Handlers have 30 seconds.
 
+### Additional view controls
+
+Check `ctx.capabilities?.viewControls === 1` before using these features. Omit unsupported controls and command declarations on older hosts.
+
+- A `toolbar` groups up to 16 actions under an optional `title` and `description`. Set `primary: true` to emphasize the first action. Collection rows accept a `folder`, `file` or `group` icon.
+- For a grid of choices, add `matrix: { subject: "Item", status: "Current" }` to a form. Each field must be a select with identical options in the same order, up to six choices. The field label and optional description identify its row. Omit the status heading to hide the status column. Inputs remain scalar values. Return `{ kind: "review", next }` to navigate to a preview without reporting a save.
+- Set `upload: true` on a command to require a file selection. The handler receives `ctx.file` as bytes separately from the input schema. Validate the contents before saving. For a download, return `{ kind: "download", filename, base64 }` with canonical Base64 and a simple filename ending in `.json`, `.txt` or `.zip`. File content is limited to 16 MiB in either direction. Ordinary view limits still apply to the rest of the message.
+
 ### Commands and access
 
 - Treat all arguments as untrusted, even static values. Resolve each target inside the current binding. The opaque `binding.storageKey` changes when the account or target binding changes. The plugin owns storage, cleanup and retention.

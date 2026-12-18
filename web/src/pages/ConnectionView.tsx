@@ -6,6 +6,25 @@ import { Alert, Button, PageHeader, Select, Spinner, useConfirm, useToast } from
 import { Screen, Comparison, type Controls } from '../components/ViewScreen';
 import type { ViewAction, ViewForm, ViewOutcome, ViewScreen, ViewValues } from '../../../server/plugins/api';
 
+async function encodeFile(file: File) {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(',')[1]);
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+function download(filename: string, base64: string) {
+  const link = document.createElement('a');
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  link.href = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+}
+
 type Page = { screen: ViewScreen; stamp: string; commands: Controls['commands'] };
 type Conflict = Extract<ViewOutcome, { kind: 'conflict' }>['latest'] & { command: string };
 function getForm(node: ViewScreen): ViewForm | undefined {
@@ -68,7 +87,8 @@ function Workspace({ id, viewId }: { id: string; viewId: string }) {
               onChange={e => {
                 const target = connections.data!.find(c => c.id === e.target.value)!;
                 const next =
-                  target.views!.find(v => v.id === viewId && v.version === 1) ?? target.views!.find(v => v.version === 1)!;
+                  target.views!.find(v => v.id === viewId && v.version === 1) ??
+                  target.views!.find(v => v.version === 1)!;
                 navigate(`/connections/${target.id}/views/${next.id}`);
               }}
             >
@@ -128,6 +148,11 @@ function Session({ name, path }: { name: string; path: string }) {
   const [conflict, setConflict] = useState<Conflict>();
   const [busy, setBusy] = useState(true),
     [locked, setLocked] = useState(false);
+  const content = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (page && content.current && content.current.getBoundingClientRect().top < 0)
+      content.current.scrollIntoView({ block: 'start' });
+  }, [page]);
   const active = useRef<AbortController | null>(null);
   const mounted = useRef(false);
   const dirty = Object.keys(base).some(k => draft[k] !== base[k]);
@@ -176,7 +201,11 @@ function Session({ name, path }: { name: string; path: string }) {
     setErrors({});
     setRevision(undefined);
   }
-  async function request(query: ViewValues, stamp?: string, submit?: { command: string; input: ViewValues }) {
+  async function request(
+    query: ViewValues,
+    stamp?: string,
+    submit?: { command: string; input: ViewValues; file?: File },
+  ) {
     if (active.current || !mounted.current) return;
     const controller = new AbortController();
     active.current = controller;
@@ -216,12 +245,27 @@ function Session({ name, path }: { name: string; path: string }) {
     let saved = false;
     try {
       if (submit) {
+        let file: string | undefined;
+        if (submit.file) {
+          try {
+            file = await encodeFile(submit.file);
+          } catch {
+            setProblem('Unable to read the selected file.');
+            return;
+          }
+        }
         const result: ViewOutcome | undefined = await post('/commands/' + submit.command, {
           input: submit.input,
-          intentId: Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join(''),
+          file,
+          intentId: Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join(
+            '',
+          ),
         });
         if (!result) return;
         switch (result.kind) {
+          case 'download':
+            download(result.filename, result.base64);
+            return;
           case 'invalid':
             setErrors(result.errors);
             setProblem(Object.values(result.errors).join(' ') || 'Check the highlighted fields.');
@@ -229,6 +273,9 @@ function Session({ name, path }: { name: string; path: string }) {
           case 'conflict':
             setConflict({ ...result.latest, command: submit.command });
             return;
+          case 'review':
+            query = result.next;
+            break;
           case 'saved':
             saved = true;
             query = result.next;
@@ -266,7 +313,7 @@ function Session({ name, path }: { name: string; path: string }) {
       }
     }
   }
-  async function act(action: ViewAction) {
+  async function act(action: ViewAction, file?: File) {
     if (busy || active.current) return;
     if (action.kind === 'navigate') {
       if (!dirty || (await discard())) await request(action.query, page?.stamp);
@@ -274,6 +321,10 @@ function Session({ name, path }: { name: string; path: string }) {
     }
     const cmd = page!.commands[action.command];
     if (locked || conflict || cmd.disabled) return;
+    if (file && file.size > 16 * 1024 * 1024) {
+      setProblem('Choose a file up to 16 MiB.');
+      return;
+    }
     const input = { ...action.args };
     if (revision?.command === action.command && Object.hasOwn(input, 'revision')) input.revision = revision.value;
     const invalid: Record<string, string> = {};
@@ -292,10 +343,14 @@ function Session({ name, path }: { name: string; path: string }) {
       return;
     if (
       cmd.confirm &&
-      !(await confirm({ title: cmd.confirm.title, message: name + ' · ' + action.label, confirm: cmd.confirm.accept }))
+      !(await confirm({
+        title: cmd.confirm.title,
+        message: name + ' · ' + (file?.name ?? action.label),
+        confirm: cmd.confirm.accept,
+      }))
     )
       return;
-    await request({}, page?.stamp, { command: action.command, input });
+    await request({}, page?.stamp, { command: action.command, input, file });
   }
   const reload = async () => {
     if (!dirty || (await discard())) {
@@ -305,7 +360,7 @@ function Session({ name, path }: { name: string; path: string }) {
   };
   const fields = page ? (getForm(page.screen)?.fields ?? []) : [];
   return (
-    <div className="space-y-3" aria-busy={busy}>
+    <div ref={content} className="space-y-3 scroll-mt-4" aria-busy={busy}>
       <div role="status" className="text-sm text-zinc-600 empty:hidden dark:text-zinc-400">
         {busy ? (page ? 'Working…' : 'Loading…') : dirty ? 'Unsaved changes' : ''}
       </div>

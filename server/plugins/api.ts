@@ -73,7 +73,7 @@ export interface PluginContext {
   /** True when this instance has a peer connection configured. */
   peer: boolean;
   /** Optional for compatibility with older Switchboard instances. */
-  capabilities?: { localOperations?: 1; connectionViews?: 1; deviceQr?: boolean; deviceUpdates?: boolean; deviceBrowser?: boolean; browserProfiles?: boolean; freshLocalBrowserProfiles?: boolean; ownerBootstrapPreflight?: boolean; dedicatedWebSocketCommands?: boolean };
+  capabilities?: { localOperations?: 1; connectionViews?: 1; viewControls?: 1; deviceQr?: boolean; deviceUpdates?: boolean; deviceBrowser?: boolean; browserProfiles?: boolean; freshLocalBrowserProfiles?: boolean; ownerBootstrapPreflight?: boolean; dedicatedWebSocketCommands?: boolean };
   /** Backend-only authentication browser access, scoped to this plugin’s connections. */
   browserProfiles?: { forConnection(connection: Connection): AuthenticationProfile };
   /** Backend-only live reader scoped to this plugin's declared local services.
@@ -344,15 +344,19 @@ export interface ViewContext {
 }
 export type ViewOutcome =
   | { kind: 'saved'; next: ViewValues }
+  | { kind: 'review'; next: ViewValues }
+  | { kind: 'download'; filename: string; base64: string }
   | { kind: 'invalid'; errors: Record<string, string> }
   | { kind: 'conflict'; latest: { revision: string; values: ViewValues } }
   | { kind: 'uncertain' };
 export interface ViewCommand {
+  /** Require a user-selected file, delivered as bytes outside scalar inputs. */
+  upload?: boolean;
   inputSchema: ViewSchema;
   policy?: string;
   confirm?: { title: string; accept: string };
   /** Validate ownership and revision atomically. Deduplicate irreversible effects by intentId. */
-  run(input: ViewValues, ctx: ViewContext & { intentId: string }): Promise<ViewOutcome>;
+  run(input: ViewValues, ctx: ViewContext & { intentId: string; file?: Uint8Array }): Promise<ViewOutcome>;
 }
 export interface ConnectionViewDefinition {
   id: string;
@@ -369,7 +373,7 @@ export type ViewAction =
   | { kind: 'submit'; label: string; command: string; args: ViewValues; fields?: string[] };
 export type ViewField = { key: string; label: string; required?: boolean } & (
   | { type: 'text' | 'multiline' | 'markdown'; value: string; maxLength?: number }
-  | { type: 'select'; value: string; options: { value: string; label: string }[] }
+  | { type: 'select'; value: string; description?: string; status?: string; options: { value: string; label: string }[] }
   | { type: 'toggle'; value: boolean }
 );
 export interface ViewForm {
@@ -377,12 +381,14 @@ export interface ViewForm {
   key: string;
   title: string;
   fields: ViewField[];
+  /** Display select fields with the same options as radio rows. */
+  matrix?: { subject: string; status?: string };
   tools?: { kind: 'preview' | 'diff'; field: string }[];
   actions: ViewAction[];
 }
 export interface ViewCollection {
   kind: 'collection';
-  rows: { id: string; title: string; description?: string; status?: string; query: ViewValues }[];
+  rows: { id: string; title: string; icon?: 'folder' | 'file' | 'group'; description?: string; status?: string; query: ViewValues }[];
   selected?: string;
   empty?: string;
   /** Omit for local filtering. The submitted term replaces this key in query. */
@@ -391,6 +397,7 @@ export interface ViewCollection {
   next?: ViewValues;
 }
 export type ViewScreen =
+  | { kind: 'toolbar'; title?: string; description?: string; actions: ViewAction[]; primary?: boolean }
   | { kind: 'stack'; children: ViewScreen[] }
   | { kind: 'split'; list: ViewCollection; detail: ViewScreen }
   | { kind: 'tabs'; tabs: { key: string; title: string; content: ViewScreen }[] }
