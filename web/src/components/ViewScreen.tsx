@@ -420,7 +420,32 @@ function Node({ node, controls }: Props): ReactNode {
               {node.description && <p className={cx(muted, 'whitespace-pre-line')}>{node.description}</p>}
             </div>
           )}
-          <div className="flex flex-wrap gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            {node.selector && (
+              <div role="group" aria-label={node.selector.label}
+                className="flex max-w-full flex-wrap gap-0.5 rounded-lg bg-zinc-100 p-1 dark:bg-zinc-800">
+                {node.selector.options.map((option, i) => {
+                  const active = i === node.selector!.selected;
+                  return (
+                    <button
+                      type="button"
+                      key={option.label}
+                      aria-pressed={active}
+                      disabled={controls.locked}
+                      onClick={() => !active && controls.act({ kind: 'navigate', ...option })}
+                      className={cx(
+                        'rounded-md px-3 py-1.5 text-[13px] font-medium break-words transition-colors disabled:opacity-60',
+                        active
+                          ? 'bg-white text-zinc-900 shadow-xs dark:bg-zinc-700 dark:text-white'
+                          : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-300 dark:hover:text-white',
+                      )}
+                    >
+                      {option.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
             {node.actions.map((a, i) => (
               <Action key={i} action={a} controls={controls} primary={node.primary && i === 0} />
             ))}

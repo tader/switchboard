@@ -73,7 +73,7 @@ export interface PluginContext {
   /** True when this instance has a peer connection configured. */
   peer: boolean;
   /** Optional for compatibility with older Switchboard instances. */
-  capabilities?: { localOperations?: 1; connectionViews?: 1; viewControls?: 1; deviceQr?: boolean; deviceUpdates?: boolean; deviceBrowser?: boolean; browserProfiles?: boolean; freshLocalBrowserProfiles?: boolean; ownerBootstrapPreflight?: boolean; dedicatedWebSocketCommands?: boolean };
+  capabilities?: { localOperations?: 1; clientRoles?: 1; viewSelectors?: 1; connectionViews?: 1; viewControls?: 1; deviceQr?: boolean; deviceUpdates?: boolean; deviceBrowser?: boolean; browserProfiles?: boolean; freshLocalBrowserProfiles?: boolean; ownerBootstrapPreflight?: boolean; dedicatedWebSocketCommands?: boolean };
   /** Backend-only authentication browser access, scoped to this plugin’s connections. */
   browserProfiles?: { forConnection(connection: Connection): AuthenticationProfile };
   /** Backend-only live reader scoped to this plugin's declared local services.
@@ -331,10 +331,13 @@ export interface ViewSchema {
   properties: Record<string, { type: 'string' | 'boolean' | 'number' | 'integer'; enum?: (string | boolean | number)[]; minLength?: number; maxLength?: number }>;
   required?: string[];
 }
-export interface LocalClient { key: string; label: string }
+export interface LocalClientRole { key: string; label: string }
+export interface LocalClient { key: string; label: string; roleKey?: string }
 export interface ViewContext {
   /** Eligible callers for this binding. No secrets or cross-connection identifiers. */
   clients?(): LocalClient[];
+  /** Roles granting this binding, including roles without assigned clients. */
+  clientRoles?(): LocalClientRole[];
   binding: Readonly<{ id: string; serviceId: string; methodId: string; storageKey: string }>;
   signal: AbortSignal;
   /** Call after awaits and immediately before each local effect. */
@@ -396,8 +399,13 @@ export interface ViewCollection {
   previous?: ViewValues;
   next?: ViewValues;
 }
+export interface ViewSelector {
+  label: string;
+  selected: number;
+  options: { label: string; query: ViewValues }[];
+}
 export type ViewScreen =
-  | { kind: 'toolbar'; title?: string; description?: string; actions: ViewAction[]; primary?: boolean }
+  | { kind: 'toolbar'; title?: string; description?: string; actions: ViewAction[]; primary?: boolean; selector?: ViewSelector }
   | { kind: 'stack'; children: ViewScreen[] }
   | { kind: 'split'; list: ViewCollection; detail: ViewScreen }
   | { kind: 'tabs'; tabs: { key: string; title: string; content: ViewScreen }[] }
@@ -411,6 +419,8 @@ export type ViewScreen =
 export interface LocalOperationContext {
   storageKey: string;
   callerKey: string;
+  /** Binding-specific key of the caller's current client role, if assigned. */
+  callerRoleKey?: string;
   signal: AbortSignal;
   /** Call after awaits and just before a local effect. */
   checkAccess(): void;

@@ -143,6 +143,61 @@ test('role changes reset local caller identity only for removed connections', as
   deleteToken(user.id, client.token.id);
 });
 
+test('owner views and operations share opaque, binding-specific roles and reject stale membership', async () => {
+  const { saveClientRole } = await import('../server/client-roles.ts');
+  const a = await connect('role-a'), b = await connect('role-b');
+  const role = saveClientRole(user.id, { name: 'Team', connectionIds: [a, b] });
+  const empty = saveClientRole(user.id, { name: 'Unassigned', connectionIds: [a] });
+  const client = createToken(user.id, 'reader', [], null, { roleId: role.id });
+  const auth = { authorization: 'Bearer ' + client.secret };
+  const cookie = { cookie: 'switchboard_session=' + createSession(user.id) };
+  const view = service.views![0];
+  const op = service.localOperations![0];
+  const original = { render: view.render, run: op.run };
+  const inspect = async (id: string) => {
+    const res = await post('/api/connections/' + id + '/views/access/render', { version: 1, query: {} }, cookie);
+    assert.equal(res.status, 200);
+    return JSON.parse(((await res.json()) as any).screen.text);
+  };
+  try {
+    view.render = async (_, ctx) => ({
+      kind: 'text', text: JSON.stringify({ roles: ctx.clientRoles!(), clients: ctx.clients!() }),
+    });
+    let seen: string | undefined;
+    op.run = async (_, ctx) => {
+      seen = ctx.callerRoleKey;
+      await pause();
+      ctx.checkAccess();
+      return { status: 200, data: { value: 'ok' } };
+    };
+    const first = await inspect(a);
+    assert.deepEqual(first.roles.map((r: any) => r.label), ['Team', 'Unassigned']);
+    const key = first.roles[0].key;
+    assert.equal(first.clients[0].roleKey, key);
+    assert.ok(!JSON.stringify(first).includes(role.id));
+    const second = await inspect(b);
+    assert.equal(second.roles.length, 1);
+    assert.notEqual(second.roles[0].key, key);
+    saveClientRole(user.id, { ...role, name: 'Renamed' }, role.id);
+    assert.equal((await inspect(a)).roles[0].key, key);
+    assert.equal((await post(route(a), {}, auth)).status, 200);
+    assert.equal(seen, key);
+    pause = async () => { updateToken(user.id, client.token.id, { roleId: empty.id }); };
+    assert.equal((await post(route(a), {}, auth)).status, 404);
+    pause = async () => {};
+    assert.equal((await post(route(a), {}, auth)).status, 200);
+    assert.equal(seen, first.roles[1].key);
+    updateToken(user.id, client.token.id, { connectionIds: [a] });
+    assert.equal((await post(route(a), {}, auth)).status, 200);
+    assert.equal(seen, undefined);
+  } finally {
+    view.render = original.render;
+    op.run = original.run;
+    pause = async () => {};
+    deleteToken(user.id, client.token.id);
+  }
+});
+
 test('rejects duplicate IDs, upstream declarations, undeclared output and oversize inputs', async () => {
   const op = service.localOperations![0];
   assert.throws(() => validateLocalOperations({ ...service, localOperations: [op, op] }));
