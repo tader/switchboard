@@ -89,7 +89,10 @@ test('views only appear and run for the owning local browser session', async () 
   await requestOrigin.run(
     { url: 'https://example.invalid', generation: 'test', mode: 'instant', signal: new AbortController().signal },
     async () => {
-      const auth = { cookie: '__Host-switchboard_session=' + createSession(user.id), origin: 'https://example.invalid' };
+      const auth = {
+        cookie: '__Host-switchboard_session=' + createSession(user.id),
+        origin: 'https://example.invalid',
+      };
       assert.equal((await request(route, render, auth)).status, 403);
       assert.ok(!((await (await request('', undefined, auth)).json()) as any[])[0].views);
     },
@@ -246,5 +249,87 @@ test('service lifecycle cancels a pending render and releases its lease', async 
     assert.equal((await result).status, 504);
   } finally {
     editor.render = original;
+  }
+});
+
+test('matrix fields share choices and toolbar actions must match the view', () => {
+  const options = [
+    { label: 'Off', value: '0' },
+    { label: 'On', value: '1' },
+  ];
+  const field = { type: 'select', key: 'one', label: 'First', options, value: '0' };
+  const form = {
+    kind: 'form',
+    key: 'settings',
+    matrix: { subject: 'Target', status: 'Current' },
+    title: 'Settings',
+    fields: [field, { ...field, key: 'two', label: 'Second' }],
+    actions: [],
+  };
+  const toolbar = { kind: 'toolbar', title: 'Settings', actions: [{ kind: 'navigate', label: 'Home', query: {} }] };
+  assert.doesNotThrow(() => parseScreen(editor, { kind: 'stack', children: [toolbar, form] }, {}));
+  assert.throws(() =>
+    parseScreen(editor, { ...form, fields: [field, { ...field, key: 'two', options: [options[0]] }] }, {}),
+  );
+  assert.throws(() =>
+    parseScreen(editor, { ...form, fields: [{ type: 'text', key: 'bad', label: 'Bad', value: '' }] }, {}),
+  );
+  assert.throws(() =>
+    parseScreen(
+      editor,
+      { ...toolbar, actions: [{ kind: 'submit', label: 'Start', command: 'unknown', args: {} }] },
+      {},
+    ),
+  );
+});
+
+test('owner file commands require an explicit upload and keep contents outside activity logs', async () => {
+  const { stamp } = await open(a.id);
+  const post = (cmd: string, data: object, auth = headers) => request(root(a.id) + '/commands/' + cmd, data, auth);
+  const envelope = { ...save(stamp), input: {} };
+  const base64 = Buffer.from('private-upload-content'.repeat(50000)).toString('base64');
+  const input = { ...envelope, file: base64 };
+  let calls = 0;
+  editor.commands.transfer = {
+    upload: true,
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    async run(_, ctx) {
+      calls++;
+      assert.equal(Buffer.from(ctx.file!).toString('base64'), base64);
+      return { kind: 'download', filename: 'export.json', base64 };
+    },
+  };
+  try {
+    validateViews(docs);
+    const action = { kind: 'submit', label: 'Transfer', command: 'transfer', args: {} };
+    assert.equal(parseScreen(editor, action, {}).commands.transfer.upload, true);
+    assert.equal((await post('transfer', envelope)).status, 400);
+    assert.equal((await post('transfer', { ...input, file: '!' })).status, 400);
+    assert.equal((await post('save', { ...save(stamp), file: 'AA==' })).status, 400);
+    assert.equal((await post('transfer', input, cookie(createSession(admin.id)))).status, 404);
+    assert.equal(
+      (
+        await request(root(a.id) + '/commands/transfer', input, {
+          authorization: 'Bearer ' + createToken(user.id, 'sample', [a.id]).secret,
+        })
+      ).status,
+      403,
+    );
+    assert.equal(calls, 0);
+    const response = await post('transfer', input);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { kind: 'download', filename: 'export.json', base64 });
+    assert.equal(calls, 1);
+    const logs = database.all("SELECT * FROM audit_log WHERE method='VIEW'");
+    assert.ok(logs.every(r => !r.request_body && !r.request_headers));
+    assert.ok(!JSON.stringify(logs).includes(base64.slice(0, 32)));
+    editor.commands.transfer.run = async () => ({ kind: 'download', filename: '../unsafe.html', base64 });
+    assert.equal((await post('transfer', input)).status, 502);
+    editor.commands.transfer.run = async () => ({ kind: 'review', next: { bad: true } });
+    assert.equal((await post('transfer', input)).status, 502);
+    editor.commands.transfer.run = async () => ({ kind: 'review', next: {} });
+    assert.deepEqual(await (await post('transfer', input)).json(), { kind: 'review', next: {} });
+  } finally {
+    delete editor.commands.transfer;
   }
 });

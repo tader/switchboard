@@ -1,12 +1,12 @@
 import { useId, useRef, useState, type ReactNode } from 'react';
-import { ArrowLeft, FileText } from 'lucide-react';
+import { ArrowLeft, FileText, Folder, Users, Upload } from 'lucide-react';
 import type { ViewAction, ViewCollection, ViewForm, ViewScreen, ViewValues } from '../../../server/plugins/api';
 import { cx } from '../lib';
 import { Alert, Button, Input, Select, Tabs, Textarea } from './ui';
 
 export interface Controls {
-  act: (action: ViewAction) => Promise<void>;
-  commands: Record<string, { disabled: boolean; confirm?: { title: string; accept: string } }>;
+  act: (action: ViewAction, file?: File) => Promise<void>;
+  commands: Record<string, { disabled: boolean; upload?: boolean; confirm?: { title: string; accept: string } }>;
   draft: ViewValues;
   base: ViewValues;
   locked: boolean;
@@ -15,7 +15,7 @@ export interface Controls {
 }
 type Props = { node: ViewScreen; controls: Controls };
 const card = 'rounded-xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900';
-const muted = 'text-[13px] text-zinc-500 dark:text-zinc-400';
+const muted = 'text-[13px] text-zinc-600 dark:text-zinc-400';
 
 // Render only text nodes. No HTML, images, link targets or external resources.
 function Preview({ text }: { text: string }) {
@@ -92,14 +92,29 @@ export function Comparison({ before, after }: { before: string; after: string })
 }
 function Action({ action, controls, primary = false }: { action: ViewAction; controls: Controls; primary?: boolean }) {
   const submit = action.kind === 'submit';
+  const picker = useRef<HTMLInputElement>(null);
+  const upload = submit && controls.commands[action.command].upload;
   const denied = submit && controls.commands[action.command].disabled;
   return (
     <div className="min-w-0">
+      {upload && (
+        <input
+          type="file"
+          hidden
+          ref={picker}
+          onChange={event => {
+            const file = event.target.files?.[0];
+            event.target.value = '';
+            if (file) void controls.act(action, file);
+          }}
+        />
+      )}
       <Button
+        icon={upload ? <Upload className="size-4" /> : undefined}
         className="max-w-full !whitespace-normal !h-auto min-h-9 py-1"
         variant={primary ? 'primary' : 'secondary'}
         disabled={denied || (submit && controls.locked)}
-        onClick={() => controls.act(action)}
+        onClick={() => (upload ? picker.current?.click() : controls.act(action))}
       >
         {action.label}
       </Button>
@@ -107,6 +122,81 @@ function Action({ action, controls, primary = false }: { action: ViewAction; con
     </div>
   );
 }
+function Matrix({ form, controls: c }: { form: ViewForm; controls: Controls }) {
+  const prefix = useId();
+  const first = form.fields[0];
+  if (!form.matrix || first.type !== 'select') return null;
+  const columns = {
+    gridTemplateColumns: `minmax(0, 2fr) repeat(${first.options.length}, minmax(0, 1fr)) ${form.matrix.status ? 'minmax(0, 1fr)' : ''}`,
+  };
+  const labels = form.matrix;
+  return (
+    <div className="divide-y divide-zinc-200 dark:divide-zinc-800">
+      <div
+        aria-hidden
+        className={cx(
+          muted,
+          'hidden sm:grid items-center bg-zinc-50 dark:bg-zinc-800/60 px-3 py-2 font-medium text-center',
+        )}
+        style={columns}
+      >
+        <span className="text-left">{labels.subject}</span>
+        {first.options.map(o => (
+          <span key={o.value}>{o.label}</span>
+        ))}
+        {labels.status && <span>{labels.status}</span>}
+      </div>
+      {form.fields.map(
+        f =>
+          f.type === 'select' && (
+            <div
+              key={f.key}
+              role="radiogroup"
+              aria-labelledby={prefix + f.key}
+              className={cx(
+                'flex flex-wrap sm:grid items-center px-3 py-2 hover:bg-zinc-50 dark:hover:bg-zinc-800/50',
+                c.draft[f.key] !== f.value && 'bg-indigo-50 dark:bg-indigo-950/60',
+              )}
+              style={columns}
+            >
+              <div className="w-full font-medium" id={prefix + f.key}>
+                {f.label}
+                {f.description && <div className={cx(muted, 'font-normal')}>{f.description}</div>}
+              </div>
+              {f.options.map(o => (
+                <label
+                  key={o.value}
+                  className="flex flex-1 items-center justify-center gap-1.5 min-h-11 cursor-pointer text-[13px]"
+                >
+                  <input
+                    type="radio"
+                    name={prefix + f.key}
+                    value={o.value}
+                    checked={c.draft[f.key] === o.value}
+                    className="size-4 accent-indigo-600"
+                    onChange={() => c.update(f.key, o.value)}
+                  />
+                  <span className="sm:sr-only">{o.label}</span>
+                </label>
+              ))}
+              {labels.status && (
+                <div className="w-full sm:text-center text-[13px] font-medium">
+                  <span className="sm:sr-only">{labels.status} · </span>
+                  {f.status}
+                </div>
+              )}
+              {c.errors[f.key] && (
+                <p role="alert" className="col-span-full text-rose-700 dark:text-rose-300">
+                  {c.errors[f.key]}
+                </p>
+              )}
+            </div>
+          ),
+      )}
+    </div>
+  );
+}
+
 function Editor({ form, controls: c }: { form: ViewForm; controls: Controls }) {
   const prefix = useId();
   const [mode, setMode] = useState('edit');
@@ -137,6 +227,8 @@ function Editor({ form, controls: c }: { form: ViewForm; controls: Controls }) {
         ) : (
           <Comparison before={String(c.base[tool.field])} after={String(c.draft[tool.field])} />
         )
+      ) : form.matrix ? (
+        <Matrix form={form} controls={c} />
       ) : (
         form.fields.map(f => {
           const id = prefix + f.key,
@@ -247,18 +339,29 @@ function Collection({ list, controls: c, select }: { list: ViewCollection; contr
               r.id === list.selected && select ? select() : c.act({ kind: 'navigate', label: r.title, query: r.query })
             }
           >
-            <FileText className="mt-0.5 size-4 shrink-0" />
+            {r.icon === 'folder' ? (
+              <Folder className="mt-0.5 size-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
+            ) : r.icon === 'group' ? (
+              <Users className="mt-0.5 size-4 shrink-0" />
+            ) : (
+              <FileText className="mt-0.5 size-4 shrink-0" />
+            )}
             <span className="min-w-0">
               {r.title}
               {r.description && <span className={cx('block font-normal', muted)}>{r.description}</span>}
-              {r.status && <span className="block text-xs">{r.status}</span>}
+              {!r.icon && r.status && <span className="block text-xs">{r.status}</span>}
             </span>
+            {r.icon && r.status && (
+              <span className={cx(muted, 'ml-auto shrink-0 max-w-1/3 text-right')}>{r.status}</span>
+            )}
           </button>
         ))}
         {!rows.length && <p className={muted}>{term ? 'No matches' : (list.empty ?? 'No items')}</p>}
       </div>
       <div className="flex flex-wrap gap-2">
-        {list.previous && <Action controls={c} action={{ kind: 'navigate', label: 'Previous', query: list.previous }} />}
+        {list.previous && (
+          <Action controls={c} action={{ kind: 'navigate', label: 'Previous', query: list.previous }} />
+        )}
         {list.next && <Action controls={c} action={{ kind: 'navigate', label: 'Next', query: list.next }} />}
       </div>
     </div>
@@ -271,7 +374,10 @@ function Split({ node, controls }: Props & { node: Extract<ViewScreen, { kind: '
     <div className="grid min-w-0 md:grid-cols-[minmax(14rem,30%)_minmax(0,1fr)]">
       <aside
         ref={aside}
-        className={cx('min-w-0 p-3 md:border-r md:border-zinc-200 dark:md:border-zinc-800', !listing && 'hidden md:block')}
+        className={cx(
+          'min-w-0 p-3 md:border-r md:border-zinc-200 dark:md:border-zinc-800',
+          !listing && 'hidden md:block',
+        )}
       >
         <Collection list={node.list} controls={controls} select={() => setListing(false)} />
         {!node.list.selected && (
@@ -289,7 +395,8 @@ function Split({ node, controls }: Props & { node: Extract<ViewScreen, { kind: '
             setListing(true);
             requestAnimationFrame(() =>
               (
-                aside.current?.querySelector<HTMLElement>('[aria-current=true]') ?? aside.current?.querySelector('input')
+                aside.current?.querySelector<HTMLElement>('[aria-current=true]') ??
+                aside.current?.querySelector('input')
               )?.focus(),
             );
           }}
@@ -304,6 +411,22 @@ function Split({ node, controls }: Props & { node: Extract<ViewScreen, { kind: '
 function Node({ node, controls }: Props): ReactNode {
   const [tab, setTab] = useState(node.kind === 'tabs' ? node.tabs[0].key : '');
   switch (node.kind) {
+    case 'toolbar':
+      return (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          {(node.title || node.description) && (
+            <div className="min-w-0 space-y-1">
+              {node.title && <h2 className="text-base font-semibold">{node.title}</h2>}
+              {node.description && <p className={cx(muted, 'whitespace-pre-line')}>{node.description}</p>}
+            </div>
+          )}
+          <div className="flex flex-wrap gap-2">
+            {node.actions.map((a, i) => (
+              <Action key={i} action={a} controls={controls} primary={node.primary && i === 0} />
+            ))}
+          </div>
+        </div>
+      );
     case 'stack':
       return (
         <div className="space-y-4">
@@ -338,9 +461,9 @@ function Node({ node, controls }: Props): ReactNode {
       return (
         <dl className="space-y-2">
           {node.items.map((item, i) => (
-            <div key={i} className="grid grid-cols-[1fr_2fr] gap-3">
+            <div key={i} className="grid gap-1 sm:grid-cols-[1fr_2fr] sm:gap-3">
               <dt className={muted}>{item.label}</dt>
-              <dd>{item.value}</dd>
+              <dd className="whitespace-pre-wrap">{item.value}</dd>
             </div>
           ))}
         </dl>
