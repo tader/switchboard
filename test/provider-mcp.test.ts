@@ -10,12 +10,22 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 import { MCP_RESPONSE_LIMIT } from '../server/mcp-network.ts';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'switchboard-provider-mcp-'));
-process.env.SWITCHBOARD_DATA_DIR = dir;
+const dataDir = path.join(dir, 'data');
+const outputRoot = path.join(dir, 'outputs');
+fs.mkdirSync(dataDir);
+process.env.SWITCHBOARD_DATA_DIR = dataDir;
 process.env.SWITCHBOARD_WATCH_PLUGINS = 'false';
 process.env.SWITCHBOARD_PUBLIC_URL = 'https://switchboard.example';
+process.env.SWITCHBOARD_ACTIVITY_PREVIEW_ROOT = outputRoot;
+process.env.SWITCHBOARD_ACTIVITY_PREVIEW_RESTORE_SAFE = '1';
+process.env.SWITCHBOARD_ACTIVITY_PREVIEW_INSTANCE = 'synthetic-provider-mcp';
+process.env.SWITCHBOARD_ACTIVITY_PREVIEW_EPOCH = 'synthetic-epoch';
 const database = await import('../server/db.ts');
 const { initDb, one, all } = database;
 const { initKey, decrypt } = await import('../server/crypto.ts');
+const output = await import('../server/activity-output.ts');
+const { config } = await import('../server/config.ts');
+const { openPreviewStore } = await import('../shared/activity-preview-store.ts');
 const { plugins } = await import('../server/plugins/manager.ts');
 const { startConnect, completeRedirect, getConnectionRow, deleteConnection, markError } = await import('../server/connections.ts');
 const { createUser, createToken } = await import('../server/users.ts');
@@ -24,6 +34,10 @@ const { api } = await import('../server/routes/connections.ts');
 const { HttpError } = await import('../server/http.ts');
 const { connectionChanged } = await import('../server/connection-events.ts');
 initKey(); initDb();
+openPreviewStore(outputRoot, [dataDir, config.root], 'synthetic-provider-mcp');
+config.previewStoreId = JSON.parse(fs.readFileSync(path.join(outputRoot, 'store.json'), 'utf8')).storeId;
+output.initOutputStore();
+output.setOutputRetention(4);
 const owner = createUser('owner', 'admin');
 const other = createUser('other', 'user');
 const app = new Hono();
@@ -104,7 +118,7 @@ const server = http.createServer(async (req, res) => {
       if (msg.params.name === 'wait') { mutations++; return; }
       if (msg.params.name === 'huge') return reply({ content: [{ type: 'text', text: 'x'.repeat(MCP_RESPONSE_LIMIT + 1) }] });
       if (msg.params.name === 'protocol-error') return json(200, { jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'Invalid argument' } });
-      return reply({ content: [{ type: 'text', text: 'Echo' }, { type: 'image', mimeType: 'image/png', data: 'aGVsbG8=' }], structuredContent: msg.params.arguments ?? {}, isError: msg.params.name === 'failure' });
+      return reply({ content: [{ type: 'text', text: 'Echo' }, { type: 'image', mimeType: 'image/png', data: 'aGVsbG8=' }], structuredContent: { ...(msg.params.arguments ?? {}), ...(msg.params.name === 'failure' ? { echoed: 'private-token' } : {}) }, isError: msg.params.name === 'failure' });
     case 'resources/list': return reply({ ...cache, resources: [{ uri: 'file:///notes', name: 'notes', mimeType: 'text/plain' }] });
     case 'resources/templates/list': return reply({ ...cache, resourceTemplates: [{ uriTemplate: 'file:///notes/{id}', name: 'note' }] });
     case 'resources/read': return reply({ ...cache, contents: [{ uri: msg.params.uri, text: 'A note', mimeType: 'text/plain' }, { uri: msg.params.uri, blob: 'aGVsbG8=', mimeType: 'image/png' }] });
@@ -246,24 +260,70 @@ test('upstream MCP OAuth: discovery, encrypted state, PKCE, issuer and serialize
   await deleteConnection(owner.id, conn.id);
 });
 
-test('upstream MCP: audit redacts arguments, flags tool errors, and stores no result bodies', async () => {
+test('upstream MCP: audited results are retained safely; peer, protocol-error and unaudited calls are omitted', async () => {
   const conn = await connect('/modern', 'token', { token: 'private-token' });
   const secret = createToken(owner.id, 'audit-test', null).secret;
   const response = await app.request(`/api/connections/${conn.id}/mcp/tools/call`, {
     method: 'POST', headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ name: 'failure', arguments: { password: 'do-not-store', token: 'do-not-store', pageToken: 'visible' } }),
+    body: JSON.stringify({ name: 'failure', arguments: {
+      password: 'do-not-store', token: 'do-not-store', pageToken: 'visible',
+      nested: { result: 'useful nested result' },
+    } }),
   });
   assert.equal(response.status, 200);
-  assert.equal((await response.json()).isError, true);
-  const rows = all('SELECT * FROM audit_log WHERE connection_id = ?', conn.id);
-  assert.equal(rows[0].status, 502);
-  assert.equal(rows[0].mcp_operation, 'tools/call');
-  assert.equal(rows[0].mcp_target, 'failure');
-  assert.equal(rows[0].mcp_outcome, 'tool-error');
-  assert.ok(rows[0].request_body.includes('visible'));
-  assert.ok(!JSON.stringify(rows).includes('do-not-store'));
-  assert.ok(!JSON.stringify(rows).includes('private-token'));
-  assert.ok(!JSON.stringify(rows).includes('aGVsbG8='));
+  const returned = await response.json() as any;
+  assert.equal(returned.isError, true);
+  assert.equal(returned.structuredContent.echoed, 'private-token', 'capture must not alter the returned result');
+  const audited = one('SELECT * FROM audit_log WHERE connection_id = ? ORDER BY id DESC LIMIT 1', conn.id);
+  assert.equal(audited.status, 502);
+  assert.equal(audited.mcp_operation, 'tools/call');
+  assert.equal(audited.mcp_target, 'failure');
+  assert.equal(audited.mcp_outcome, 'tool-error');
+  assert.ok(audited.request_body.includes('visible'));
+  assert.ok(!audited.request_body.includes('do-not-store'));
+  assert.ok(!audited.request_body.includes('private-token'));
+  const preview = output.readOutput(owner.id, audited.id, true);
+  assert.equal(preview.state, 'retained');
+  assert.deepEqual((preview.preview as any).structuredContent, {
+    password: '••••••••', token: 'do-•••ore', pageToken: 'visible',
+    nested: { result: 'useful nested result' }, echoed: 'pri•••ken',
+  });
+  assert.ok(!JSON.stringify(preview.preview).includes('private-token'));
+  assert.ok(!JSON.stringify(preview.preview).includes('do-not-store'));
+
+  const protocolError = await app.request(`/api/connections/${conn.id}/mcp/tools/call`, {
+    method: 'POST', headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'protocol-error' }),
+  });
+  assert.equal(protocolError.status, 502);
+  const failedAudit = one('SELECT * FROM audit_log WHERE connection_id = ? ORDER BY id DESC LIMIT 1', conn.id);
+  assert.equal(failedAudit.mcp_outcome, 'protocol-error');
+  assert.notEqual(output.readOutput(owner.id, failedAudit.id, true).state, 'retained');
+  assert.equal(one('SELECT 1 FROM audit_outputs WHERE audit_id = ?', failedAudit.id), undefined);
+
+  const pendingAbort = new AbortController();
+  const pendingCall = executeMcp(owner, conn.id, { operation: 'tools/call', name: 'wait' }, pendingAbort.signal, {
+    source: 'mcp', tokenId: null, tokenName: null, ip: null, userAgent: null,
+  });
+  const mutationCount = mutations;
+  while (mutations === mutationCount) await new Promise(resolve => setTimeout(resolve, 10));
+  const pendingAudit = one('SELECT * FROM audit_log WHERE connection_id = ? ORDER BY id DESC LIMIT 1', conn.id);
+  assert.equal(pendingAudit.output_state, 'omitted');
+  assert.equal(one('SELECT 1 FROM audit_outputs WHERE audit_id = ?', pendingAudit.id), undefined);
+  pendingAbort.abort();
+  await assert.rejects(pendingCall, /cancelled/);
+  assert.equal(one('SELECT * FROM audit_log WHERE id = ?', pendingAudit.id).mcp_outcome, 'cancelled');
+
+  const countBefore = one('SELECT COUNT(*) AS count FROM audit_log WHERE connection_id = ?', conn.id).count;
+  await executeMcp(owner, conn.id, { operation: 'tools/call', name: 'echo', arguments: { nested: { result: 'unaudited' } } });
+  assert.equal(one('SELECT COUNT(*) AS count FROM audit_log WHERE connection_id = ?', conn.id).count, countBefore);
+
+  const peerCaller = { source: 'mcp' as const, tokenId: null, tokenName: null, ip: null, userAgent: null, peerId: 'synthetic-peer', peerUserId: 'synthetic-user' };
+  await executeMcp(owner, conn.id, { operation: 'tools/call', name: 'echo', arguments: { nested: { result: 'peer-owned' } } }, undefined, peerCaller);
+  const peerAudit = one('SELECT * FROM audit_log WHERE connection_id = ? ORDER BY id DESC LIMIT 1', conn.id);
+  assert.equal(peerAudit.peer_id, 'synthetic-peer');
+  assert.equal(output.readOutput(owner.id, peerAudit.id, true).state, 'omitted');
+  assert.equal(one('SELECT 1 FROM audit_outputs WHERE audit_id = ?', peerAudit.id), undefined);
 });
 
 

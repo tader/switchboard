@@ -76,7 +76,7 @@ export function openapiDocument() {
     security: [{ token: [] }],
     paths: {
       '/api/audit/{id}/output': { get: op('Activity', 'Reveal a retained redacted output preview', {
-        parameters: [id('Audit entry id')], description: 'Full-access owner only. No-store. Returns state; retained responses include preview, captureId, expiresAt, decisionAt and displayForMs (at most 15000). Never reruns the service request.',
+        parameters: [id('Audit entry id')], description: 'Full-access owner only. No-store. Returns state; retained responses include preview, truncated, captureId, expiresAt, decisionAt and displayForMs (at most 15000). Never reruns the service request.',
       }) },
       '/api/audit/{id}/output/status': { get: op('Activity', 'Renew output display without fetching its payload', {
         parameters: [id('Audit entry id')], description: 'Same owner authorization and deadline as reveal. No preview field. Anchor displayForMs to monotonic time at request send. Poll every 5 seconds; clear on failed checks or page hide.',

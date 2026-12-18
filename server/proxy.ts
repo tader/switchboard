@@ -1,8 +1,9 @@
 import { checkResponseTransport, canStream } from './public-transport.ts';
-import { observeOutput } from './activity-output.ts';
+import { observeOutput, type OutputSecret } from './activity-output.ts';
 import { authenticationFailed, authenticationRecovered } from './attention.ts';
 import { terminalAuthenticationError } from './auth-errors.ts';
 import { one } from './db.ts';
+import { getCredential, sourceConnection } from './credentials.ts';
 import { HttpError, badRequest } from './http.ts';
 import type { Connection, ServiceDefinition } from './plugins/api.ts';
 import { loadConnection, markError, resolveBaseUrl, saveCredentials, touch, trackConnectionHealth, withLock } from './connections.ts';
@@ -107,11 +108,16 @@ export interface SentRequest {
   retried: boolean;
 }
 
-const captureSecrets = new WeakMap<Response, string[]>();
-function secretStrings(value: unknown): string[] {
-  if (typeof value === 'string') return value ? [value] : [];
+const captureSecrets = new WeakMap<Response, OutputSecret[]>();
+function secretStrings(value: unknown, name = ''): OutputSecret[] {
+  if (typeof value === 'string') return value ? [{ value, kind: /token/i.test(name) && !/secret|password|private/i.test(name) ? 'token' : 'secret' }] : [];
+  if (typeof value === 'number' && Number.isFinite(value) && /pass|secret|token|key|^pin$|^otp$|^code$/i.test(name)) return [{ value: String(value), kind: 'secret' }];
   if (!value || typeof value !== 'object') return [];
-  return Object.values(value).flatMap(secretStrings);
+  return Object.entries(value).flatMap(([key, item]) => secretStrings(item, key));
+}
+function configSecrets(config: Record<string, unknown>, fields: { key: string; type?: string }[] | undefined): OutputSecret[] {
+  return Object.entries(config).flatMap(([key, value]) =>
+    fields?.some(field => field.key === key && field.type === 'secret') || /pass|secret|token|api[-_]?key|credential|^pin$|^otp$/i.test(key) ? secretStrings(value, key) : []);
 }
 const MASK = '••••••••';
 
@@ -192,10 +198,9 @@ export async function execute(user: User, connectionRef: string, input: CallInpu
     }
     if (ex.auditId && !caller?.peerId && caller?.source !== 'plugin' && !one('SELECT peer_shadow FROM users WHERE id = ?', user.id)?.peer_shadow) {
       try {
-        const rule = loaded.service.outputPreviews?.find(r => r.origin === ex.url.origin && r.path === ex.url.pathname && !ex.url.search && r.method === method && r.authMethods.includes(conn.methodId));
         const secrets = captureSecrets.get(ex.response);
-        ex.response = observeOutput(ex.response, ex.auditId, user.id, secrets ? rule : undefined, secrets ?? []);
-      } catch { /* Capture is optional; never fail delivery. */ }
+        if (secrets) ex.response = observeOutput(ex.response, ex.auditId, user.id, secrets);
+      } catch { console.warn('Activity output capture omitted: could not initialize capture'); }
     }
     return ex;
   } catch (e: any) {
@@ -292,6 +297,23 @@ async function executeLoaded(loaded: ReturnType<typeof loadConnection>, user: Us
 
   const baseHeaders = new Headers(serviceHeaders(input.headers));
   const body = method === 'GET' || method === 'HEAD' ? undefined : input.body ?? undefined;
+  const attemptSecrets: OutputSecret[] = [];
+  let secretInventoryAvailable = true;
+  const collectConnectionSecrets = () => {
+    try {
+      const current = loadConnection(user.id, conn.id).conn;
+      attemptSecrets.push(...secretStrings(current.credentials));
+      attemptSecrets.push(...configSecrets(current.config, auth.fields));
+      if (loaded.row.credential_id) {
+        const source = sourceConnection(getCredential(user.id, loaded.row.credential_id));
+        attemptSecrets.push(...secretStrings(source.conn.credentials));
+        attemptSecrets.push(...configSecrets(source.conn.config, source.method.fields));
+      }
+    } catch {
+      if (secretInventoryAvailable) console.warn('Activity output capture omitted: secret inventory unavailable');
+      secretInventoryAvailable = false;
+    }
+  };
 
   const attempt = async (force: boolean) => {
     const req = { method, url: new URL(url), headers: new Headers(baseHeaders) };
@@ -300,6 +322,7 @@ async function executeLoaded(loaded: ReturnType<typeof loadConnection>, user: Us
       beforeSend?.();
       // Re-read inside the lock: another request may just have refreshed the credentials.
       const fresh = loadConnection(user.id, conn.id).conn;
+      collectConnectionSecrets();
       try {
         const result = await auth.authorize(req, fresh, { force, signal });
         if (boundMode) beforeSend?.();
@@ -336,11 +359,20 @@ async function executeLoaded(loaded: ReturnType<typeof loadConnection>, user: Us
       if (e?.cause instanceof HttpError && e.cause.status === 503) throw e.cause;
       throw new HttpError(502, `Request to ${req.url.host} failed: ${e?.cause?.message ?? e?.message ?? e}`);
     }
-    if (service.outputPreviews?.length) try { captureSecrets.set(response, [
-      ...secretStrings(loadConnection(user.id, conn.id).conn.credentials),
-      ...[...req.headers].filter(([k, v]) => before.headers.get(k) !== v || /authorization|cookie|token|secret|api[-_]?key/i.test(k)).flatMap(([, v]) => [v, v.replace(/^[A-Za-z]+ +/, '')]),
-      ...[...req.url.searchParams].filter(([k, v]) => before.url.searchParams.get(k) !== v || /password|token|secret|api[-_]?key|authorization/i.test(k)).map(([, v]) => v),
-    ]); } catch { /* Missing secret inventory omits capture, never delivery. */ }
+    try {
+      collectConnectionSecrets();
+      for (const [k, v] of req.headers) if (before.headers.get(k) !== v || /authorization|cookie|token|secret|api[-_]?key/i.test(k)) {
+        const scheme = /^(?:Bearer|Basic)\s+(.+)$/i.exec(v);
+        attemptSecrets.push({ value: scheme ? scheme[1] : v, kind: /^Bearer$/i.test(v.split(' ')[0]) ? 'token' : 'secret' });
+      }
+      for (const [k, v] of req.url.searchParams) if (before.url.searchParams.getAll(k).join('\0') !== req.url.searchParams.getAll(k).join('\0') || /password|token|secret|api[-_]?key|authorization/i.test(k)) {
+        attemptSecrets.push(...secretStrings(v, k));
+      }
+      if (secretInventoryAvailable) captureSecrets.set(response, [...attemptSecrets]);
+    } catch {
+      if (secretInventoryAvailable) console.warn('Activity output capture omitted: secret inventory unavailable');
+      secretInventoryAvailable = false;
+    }
     return { response, url: req.url, durationMs: Math.round(performance.now() - started), sent: describeSent(method, before, req, body, force) };
   };
 

@@ -7,10 +7,12 @@ import { onAccessChange } from "../access-events.ts";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { callerFrom, record } from "../audit.ts";
+import { beginOutputCapture, outputCaptureFence, type OutputSecret } from "../activity-output.ts";
 import { streamSSE } from "hono/streaming";
 import { requireUser, type Env, assertConnectionAccess } from "../auth.ts";
 import { db } from "../db.ts";
-import { getConnectionRow, listConnections } from "../connections.ts";
+import { getConnectionRow, listConnections, loadConnection } from "../connections.ts";
+import { getCredential, sourceConnection } from "../credentials.ts";
 import { websocketAccess } from "../websocket-access.ts";
 import { HttpError, badRequest } from "../http.ts";
 import { ContractStore } from "./store.ts";
@@ -37,7 +39,36 @@ function owned(c: any, id: string) {
   for (const connection of s.connections) access.check(connection);
   return s;
 }
-export const contracts = new Hono<Env & { Variables: { contractOperation?: string } }>();
+function secretStrings(value: unknown, name = ""): OutputSecret[] {
+  if (typeof value === "string")
+    return value ? [{ value, kind: /token/i.test(name) && !/secret|password|private/i.test(name) ? "token" : "secret" }] : [];
+  if (typeof value === "number" && Number.isFinite(value) && /pass|secret|token|key|^pin$|^otp$|^code$/i.test(name))
+    return [{ value: String(value), kind: "secret" }];
+  if (!value || typeof value !== "object") return [];
+  return Object.entries(value).flatMap(([key, item]) => secretStrings(item, key));
+}
+function connectionSecrets(userId: string, id: string): OutputSecret[] {
+  const loaded = loadConnection(userId, id);
+  const from = (conn: typeof loaded.conn, fields: typeof loaded.method.fields) => [
+    ...secretStrings(conn.credentials),
+    ...Object.entries(conn.config).flatMap(([key, value]) =>
+      fields?.some(field => field.key === key && field.type === "secret") || /pass|secret|token|api[-_]?key|credential|^pin$|^otp$/i.test(key)
+        ? secretStrings(value, key) : []),
+  ];
+  const secrets = from(loaded.conn, loaded.method.fields);
+  if (loaded.row.credential_id) {
+    const source = sourceConnection(getCredential(userId, loaded.row.credential_id));
+    secrets.push(...from(source.conn, source.method.fields));
+  }
+  return secrets;
+}
+type ContractAudit = {
+  row: { id: string; name: string; service_id: string; peer_id?: string | null };
+  fence?: ReturnType<typeof outputCaptureFence>;
+  secrets?: OutputSecret[];
+  result?: { value: unknown };
+};
+export const contracts = new Hono<Env & { Variables: { contractOperation?: string; contractAudit?: ContractAudit } }>();
 contracts.use("*", requireUser);
 contracts.use(
   "*",
@@ -51,14 +82,26 @@ contracts.use("/connections/:ref/contracts/v1/call", async (c, next) => {
   try {
     await next();
   } finally {
-    record({
+    const audit = c.get("contractAudit");
+    const caller = callerFrom(c, "call");
+    if (audit?.row.peer_id) caller.peerId = audit.row.peer_id;
+    const id = record({
       userId: c.get("user").id,
-      caller: callerFrom(c, "call"),
+      caller,
+      ...(audit ? { connection: { id: audit.row.id, name: audit.row.name, serviceId: audit.row.service_id } } : {}),
       method: "CONTRACT",
       url: c.req.path,
       status: c.res.status,
       durationMs: Date.now() - started,
     });
+    if (audit?.result && audit.secrets && audit.fence) {
+      try {
+        const secrets = audit.row.peer_id ? audit.secrets : [...audit.secrets, ...connectionSecrets(c.get("user").id, audit.row.id)];
+        beginOutputCapture(id, c.get("user").id, secrets, audit.fence)?.capture(audit.result.value);
+      } catch {
+        console.warn("Activity output capture omitted: secret inventory unavailable");
+      }
+    }
   }
 });
 contracts.onError((error, c) => {
@@ -123,15 +166,27 @@ contracts.get("/connections/:ref/contracts/v1", async (c) => {
 contracts.post("/connections/:ref/contracts/v1/call", async (c) => {
   const input = await json(c);
   if (typeof input?.operation === "string") c.set("contractOperation", input.operation);
+  const row = getConnectionRow(c.get("user").id, c.req.param("ref"));
+  websocketAccess(c).check(row.id);
+  const audit: ContractAudit = { row };
+  c.set("contractAudit", audit);
+  try {
+    audit.fence = outputCaptureFence();
+    audit.secrets = row.peer_id ? [] : connectionSecrets(c.get("user").id, row.id);
+  } catch {
+    console.warn("Activity output capture omitted: secret inventory unavailable");
+  }
   const response = await callContract(
     websocketAccess(c),
-    c.req.param("ref"),
+    row.id,
     input,
     c.req.raw.signal,
     callerFrom(c, "call"),
     collectors(),
   );
-  return c.json(response.result, response.status);
+  const result = c.json(response.result, response.status);
+  audit.result = { value: response.result };
+  return result;
 });
 contracts.post("/contracts/v1/subscriptions", async (c) => {
   const b = await json(c);

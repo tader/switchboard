@@ -9,6 +9,7 @@ import type { OutputPreviewRule } from './plugins/api.ts';
 import { openPreviewStore, syncDirectory, previewGeneration, removePreviewFile, previewFilePattern, assertOwnedPreviewStore, readPreviewFile, writePreviewFile, listPreviewFiles, previewFileExists } from '../shared/activity-preview-store.ts';
 
 export const OUTPUT_LIMIT = 16 * 1024;
+export const OUTPUT_INPUT_LIMIT = 1024 * 1024;
 let store: { root: string; generation: string; excluded: string[]; instance: string; storeId: string } | undefined;
 const policyKey = 'activity-output-retention';
 export function outputPolicy(): { hours: number; revision: number } {
@@ -136,7 +137,7 @@ export function readOutput(userId: string, id: number, payload: boolean, time = 
     const checked = outputMetadata(userId, id, decisionAt);
     if (checked.state !== 'retained' || checked.captureId !== meta.captureId) return { ...checked, decisionAt };
     if (payload && (bound.owner !== userId || bound.auditId !== id || bound.captureId !== r.capture_id || bound.generation !== r.generation)) throw Error('Invalid preview binding');
-    return { ...checked, decisionAt, displayForMs: Math.min(15_000, r.expires_at - decisionAt), ...(payload ? { preview: bound.preview } : {}) };
+    return { ...checked, decisionAt, displayForMs: Math.min(15_000, r.expires_at - decisionAt), ...(payload ? { preview: bound.preview, truncated: bound.truncated === true } : {}) };
   } catch { return { state: 'unavailable', decisionAt: time }; }
 }
 
@@ -157,37 +158,205 @@ export function projectOutput(body: Buffer, rule: OutputPreviewRule, secrets: st
   return preview;
 }
 
-export function observeOutput(response: Response, id: number, owner: string, rule: OutputPreviewRule | undefined, secrets: string[]): Response {
-  if (one('SELECT 1 FROM audit_outputs WHERE audit_id = ?', id)) return response;
+export type OutputSecret = { value: string; kind: 'token' | 'secret' };
+const SECRET_NAME = /(pass(word|wd)?|secret|token|api[-_]?key|authorization|credential|cookie|session|signature|private[-_]?key|^key$|^sig$|^code$|^pin$|^otp$|^jwt$)/i;
+const PUBLIC_NAME = /^(next_?)?page_?token$|^sync_?token$|^token_?type$|^max_?tokens$/i;
+const TOKEN_NAME = /token|authorization/i;
+const FULL_MASK = '••••••••';
+
+function masked(value: string, token: boolean) {
+  return token && value.length >= 12 && /^[\x21-\x7e]+$/.test(value) ? `${value.slice(0, 3)}•••${value.slice(-3)}` : FULL_MASK;
+}
+
+/** Sanitizes complete JSON values before truncation; never stores a raw prefix. */
+export function sanitizeOutput(value: unknown, secrets: OutputSecret[]): unknown {
+  if (secrets.length > 2048) throw Error('Secret inventory too large');
+  const inventory = new Map<string, boolean>();
+  let secretBytes = 0;
+  for (const secret of secrets) {
+    if (typeof secret.value !== 'string' || !secret.value) continue;
+    secretBytes += Buffer.byteLength(secret.value);
+    if (secretBytes > OUTPUT_INPUT_LIMIT) throw Error('Secret inventory too large');
+    inventory.set(secret.value, (inventory.get(secret.value) ?? true) && secret.kind === 'token');
+    if (inventory.size > 1024) throw Error('Secret inventory too large');
+  }
+  const matches = [...inventory].sort((a, b) => b[0].length - a[0].length);
+  let nodes = 0, bytes = 0;
+  const seen = new Set<object>();
+  function cleanString(input: string): string {
+    bytes += Buffer.byteLength(input);
+    if (bytes > OUTPUT_INPUT_LIMIT) throw Error('Output exceeds capture limit');
+    const ranges: { start: number; end: number; token: boolean; value: string }[] = [];
+    for (const [secret, token] of matches) {
+      for (let at = input.indexOf(secret); at !== -1; at = input.indexOf(secret, at + 1)) {
+        if (ranges.length >= 50000) throw Error('Too many secret occurrences');
+        ranges.push({ start: at, end: at + secret.length, token, value: secret });
+      }
+    }
+    ranges.sort((a, b) => a.start - b.start || b.end - a.end);
+    let result = '', position = 0;
+    for (let i = 0; i < ranges.length; i++) {
+      const range = ranges[i];
+      let end = range.end, overlap = false;
+      while (i + 1 < ranges.length && ranges[i + 1].start < end) { overlap = true; end = Math.max(end, ranges[++i].end); }
+      let replacement = overlap ? FULL_MASK : masked(range.value, range.token);
+      if (matches.some(([secret]) => replacement.includes(secret))) replacement = FULL_MASK;
+      result += input.slice(position, range.start) + replacement;
+      position = end;
+    }
+    result += input.slice(position);
+    return result.replace(/\b(access[_-]?token|refresh[_-]?token|id[_-]?token|token|password|passwd|secret|api[_-]?key|authorization|cookie|private[_-]?key)(["']?\s*[:=]\s*["']?)([^"'\r\n,;&}]+)/gi,
+      (_match, name: string, separator: string, secret: string) => {
+        const candidate = masked(secret, /token/i.test(name) && !/password|secret|private|cookie/i.test(name));
+        return name + separator + (matches.some(([known]) => candidate.includes(known)) ? FULL_MASK : candidate);
+      });
+  }
+  function walk(input: unknown, depth: number): unknown {
+    if (++nodes > 50000 || depth > 64) throw Error('Output is too complex');
+    if (typeof input === 'string') return cleanString(input);
+    if (input === null || typeof input === 'boolean') return input;
+    if (typeof input === 'number' && Number.isFinite(input)) return inventory.has(String(input)) ? FULL_MASK : input;
+    if (typeof input !== 'object' || !input || seen.has(input)) throw Error('Output is not JSON');
+    if (!Array.isArray(input) && Object.getPrototypeOf(input) !== Object.prototype && Object.getPrototypeOf(input) !== null) throw Error('Output is not JSON');
+    seen.add(input);
+    const result: unknown[] | Record<string, unknown> = Array.isArray(input) ? [] : Object.create(null);
+    for (const key in input) {
+      if (!Object.hasOwn(input, key)) continue;
+      if (++nodes > 50000) throw Error('Output is too complex');
+      const descriptor = Object.getOwnPropertyDescriptor(input, key);
+      if (!descriptor || !('value' in descriptor)) throw Error('Output is not plain JSON');
+      if (Array.isArray(input) && (!/^(0|[1-9]\d*)$/.test(key) || Number(key) !== (result as unknown[]).length)) throw Error('Output is not a JSON array');
+      const safeKey = cleanString(key);
+      if (!Array.isArray(result) && Object.hasOwn(result, safeKey)) throw Error('Redacted keys collide');
+      const secretField = SECRET_NAME.test(key) && !PUBLIC_NAME.test(key);
+      let item: unknown;
+      if (secretField) {
+        item = FULL_MASK;
+        if (typeof descriptor.value === 'string') {
+          bytes += Buffer.byteLength(descriptor.value);
+          if (bytes > OUTPUT_INPUT_LIMIT) throw Error('Output exceeds capture limit');
+          const token = TOKEN_NAME.test(key) && !/pass|secret|private|cookie/i.test(key) && !matches.some(([secret, isToken]) => !isToken && descriptor.value.includes(secret));
+          const candidate = masked(descriptor.value, token);
+          if (!matches.some(([secret]) => candidate.includes(secret))) item = candidate;
+        }
+      } else item = walk(descriptor.value, depth + 1);
+      if (Array.isArray(result)) result.push(item); else result[safeKey] = item;
+    }
+    if (Array.isArray(input) && input.length !== (result as unknown[]).length) throw Error('Output is not a JSON array');
+    seen.delete(input);
+    return result;
+  }
+  return walk(value, 0);
+}
+
+function boundedOutput(value: unknown): unknown {
+  const text = JSON.stringify(value);
+  if (Buffer.byteLength(text) <= OUTPUT_LIMIT) return value;
+  const marker = '"[Truncated]"';
+  function encode(item: unknown, budget: number): string | undefined {
+    const complete = JSON.stringify(item);
+    if (Buffer.byteLength(complete) <= budget) return complete;
+    if (typeof item === 'string') {
+      const suffix = '[Truncated]';
+      if (Buffer.byteLength(JSON.stringify(suffix)) > budget) return;
+      const chars = Array.from(item);
+      let low = 0, high = chars.length;
+      while (low < high) {
+        const mid = Math.ceil((low + high) / 2);
+        if (Buffer.byteLength(JSON.stringify(chars.slice(0, mid).join('') + suffix)) <= budget) low = mid;
+        else high = mid - 1;
+      }
+      return JSON.stringify(chars.slice(0, low).join('') + suffix);
+    }
+    if (!item || typeof item !== 'object') return Buffer.byteLength(marker) <= budget ? marker : undefined;
+    const array = Array.isArray(item);
+    let markerKey = '[truncated]';
+    if (!array) while (Object.hasOwn(item, markerKey)) markerKey += '_';
+    const tail = array ? marker : JSON.stringify(markerKey) + ':true';
+    if (Buffer.byteLength(tail) + 2 > budget) return Buffer.byteLength(marker) <= budget ? marker : undefined;
+    let out = array ? '[' : '{';
+    const entries = array ? item.map((v, i) => [String(i), v] as const) : Object.entries(item);
+    for (const [key, child] of entries) {
+      const prefix = (out.length > 1 ? ',' : '') + (array ? '' : JSON.stringify(key) + ':');
+      const remaining = budget - Buffer.byteLength(out + prefix + ',' + tail) - 1;
+      const encoded = encode(child, remaining);
+      if (encoded === undefined) break;
+      out += prefix + encoded;
+    }
+    return out + (out.length > 1 ? ',' : '') + tail + (array ? ']' : '}');
+  }
+  return JSON.parse(encode(value, OUTPUT_LIMIT) ?? marker);
+}
+
+export function outputCaptureFence(): { revision: number; generation: string } | undefined {
   const policy = outputPolicy();
-  run('UPDATE audit_log SET output_state = ? WHERE id = ?', policy.hours ? 'omitted' : 'disabled', id);
-  if (!rule || !store || !policy.hours || !response.body || response.status !== 200 || !/^application\/(?:[\w.+-]+\+)?json(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '')) return response;
+  if (!store || !policy.hours) return;
+  try {
+    file('00000000-0000-0000-0000-000000000000');
+    return { revision: policy.revision, generation: store.generation };
+  } catch { return; }
+}
+
+/** Bind before work begins; capture only complete, JSON-compatible values. */
+export function beginOutputCapture(id: number, owner: string, secrets: OutputSecret[], fence?: ReturnType<typeof outputCaptureFence>): { capture(value: unknown): boolean } | undefined {
+  if (one('SELECT 1 FROM audit_outputs WHERE audit_id = ?', id)) return;
+  const policy = outputPolicy();
+  const parent = one('SELECT output_nonce FROM audit_log JOIN users ON users.id = audit_log.user_id WHERE audit_log.id = ? AND audit_log.user_id = ? AND audit_log.peer_id IS NULL AND audit_log.source != ? AND users.peer_shadow = 0', id, owner, 'plugin');
+  if (!parent || !store || !policy.hours || (fence && (fence.revision !== policy.revision || fence.generation !== store.generation))) return;
   const generation = store.generation;
-  const nonce = one('SELECT output_nonce FROM audit_log WHERE id = ? AND user_id = ?', id, owner)?.output_nonce;
+  const nonce = parent.output_nonce;
+  if (!nonce) return;
   const captureId = randomUUID();
+  let used = false;
+  return { capture(value) {
+    if (used) return false;
+    used = true;
+    let preview: unknown;
+    let truncated: boolean;
+    try {
+      const sanitized = sanitizeOutput(value, secrets);
+      truncated = Buffer.byteLength(JSON.stringify(sanitized)) > OUTPUT_LIMIT;
+      preview = boundedOutput(sanitized);
+    } catch { return false; }
+    try {
+      if (outputPolicy().revision !== policy.revision || !one('SELECT 1 FROM audit_log JOIN users ON users.id = audit_log.user_id WHERE audit_log.id = ? AND audit_log.user_id = ? AND audit_log.output_nonce = ? AND audit_log.peer_id IS NULL AND audit_log.source != ? AND users.peer_shadow = 0', id, owner, nonce, 'plugin') || store?.generation !== generation) return false;
+      const capturedAt = Date.now();
+      const destination = file(captureId);
+      writePreviewFile(store.root, path.basename(destination), encrypt({ preview, truncated, owner, auditId: id, captureId, generation }), store.excluded, store.instance, store.storeId);
+      return transaction(() => {
+        if (outputPolicy().revision !== policy.revision || !one('SELECT 1 FROM audit_log WHERE id = ? AND user_id = ? AND output_nonce = ?', id, owner, nonce)) return false;
+        run('INSERT INTO audit_outputs VALUES(?,?,?,?,?)', id, captureId, generation, capturedAt, capturedAt + policy.hours * 3600_000);
+        run("UPDATE audit_log SET output_state = 'captured' WHERE id = ? AND user_id = ?", id, owner);
+        return true;
+      });
+    } catch { console.warn('Activity output capture omitted: preview storage failed'); return false; }
+  } };
+}
+
+export function observeOutput(response: Response, id: number, owner: string, secrets: OutputSecret[]): Response {
+  const contentType = response.headers.get('content-type') ?? '';
+  const json = /^application\/(?:[\w.+-]+\+)?json(?:\s*;|$)/i.test(contentType);
+  const text = /^text\/plain(?:\s*;|$)/i.test(contentType);
+  if (!response.body || (!json && !text)) return response;
+  const charsets = contentType.split(';').slice(1).map(part => part.trim()).filter(part => /^charset\b/i.test(part));
+  if (charsets.length > 1 || charsets.some(part => !/^charset\s*=\s*(?:utf-?8|"utf-?8")$/i.test(part))) return response;
+  const capture = beginOutputCapture(id, owner, secrets);
+  if (!capture) return response;
   let size = 0;
   let chunks: Buffer[] = [];
   const stream = new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, ctrl) {
       size += chunk.byteLength;
-      if (size <= OUTPUT_LIMIT) chunks.push(Buffer.from(chunk)); else chunks = [];
+      if (size <= OUTPUT_INPUT_LIMIT) chunks.push(Buffer.from(chunk)); else chunks = [];
       ctrl.enqueue(chunk);
     },
     flush() {
       // No flush on cancellation, interrupted bodies or upstream stream errors.
-      if (size > OUTPUT_LIMIT) return;
+      if (size > OUTPUT_INPUT_LIMIT) return;
       try {
-        const preview = projectOutput(Buffer.concat(chunks), rule, secrets);
-        if (!preview || outputPolicy().revision !== policy.revision || !one('SELECT 1 FROM audit_log WHERE id = ? AND user_id = ? AND output_nonce = ?', id, owner, nonce) || store?.generation !== generation) return;
-        const capturedAt = Date.now();
-        const destination = file(captureId);
-        writePreviewFile(store.root, path.basename(destination), encrypt({ preview, owner, auditId: id, captureId, generation }), store.excluded, store.instance, store.storeId);
-        transaction(() => {
-          if (outputPolicy().revision !== policy.revision) return;
-          run('INSERT INTO audit_outputs VALUES(?,?,?,?,?)', id, captureId, generation, capturedAt, capturedAt + policy.hours * 3600_000);
-          run("UPDATE audit_log SET output_state = 'captured' WHERE id = ? AND user_id = ?", id, owner);
-        });
-      } catch { /* Preview failures must never affect response delivery. Orphans are swept. */ }
+        const body = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
+        capture.capture(json ? JSON.parse(body) : body);
+      } catch { /* Invalid JSON is omitted without affecting response delivery. */ }
       finally { chunks = []; }
     },
   });

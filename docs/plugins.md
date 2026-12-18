@@ -572,11 +572,11 @@ Integration-specific browser tests belong with their respective adapters. Synthe
 tests do not establish whether a particular identity provider will permit silent
 sign-in.
 
-## Reviewed Activity output projections
+## Activity output previews
 
-A service may declare optional `outputPreviews` rules. Each rule matches an exact `origin`, `path`, `method: 'GET'` and allowed `authMethods` IDs. Core accepts only final HTTP 200 JSON objects from audited local data calls, without query parameters. Declare `fields: { public_identifier: { maxBytes: 128 } }` for individually reviewed string fields. Unknown and nested fields are dropped; missing, empty, whitespace/control-containing, credential-echoing or oversized selected values cause omission. Do not declare secrets or private profile fields.
+Activity previews are core-managed, short-lived representations of eligible local responses, not a way to export complete response bodies. HTTP capture accepts complete UTF-8 JSON and plain-text responses up to 1 MiB. Local MCP results, WebSocket commands and event pages, and contract results can also produce previews. Core sanitizes known secrets and bounds each serialized preview to 16 KiB. The preview is returned in the `preview` property of the owner-only, no-store JSON output endpoint. Structured JSON stays structured; string values are rendered as text. Binary bodies, interrupted responses, peer calls and HTTP bodies over 1 MiB are not captured.
 
-Core bounds decoded input and serialized output at 16 KiB, captures only on clean stream completion and excludes sign-in, token exchanges, peer calls and native transports. Existing plugins omit this declaration and remain uncaptured. Document exact coverage and exclusions in the owning plugin, and use synthetic fixtures for sensitive fields, limits, errors and auth methods.
+Unknown secrets may remain, so previews can contain sensitive information and must be treated accordingly. Legacy selected-field `outputPreviews` declarations do not restrict capture.
 
 ## Signed contract packages
 
