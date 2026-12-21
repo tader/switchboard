@@ -39,6 +39,7 @@ export function Console() {
   const services = useResource(() => api<Service[]>('/services'));
   const saved = useResource(() => api<SavedCall[]>('/calls'));
 
+  const [connectionSearch, setConnectionSearch] = useState('');
   const usable = useMemo(() => (connections.data ?? []).filter((c) => c.status !== 'unavailable'), [connections.data]);
   // ?connection= takes an id or a name, like the rest of Switchboard; unknown ones fall back to the first.
   const wanted = params.get('connection');
@@ -239,7 +240,11 @@ export function Console() {
   const service = services.data?.find((s) => s.id === connection?.serviceId);
 
   const groups = new Map<string, Connection[]>();
-  for (const c of usable) groups.set(c.serviceName, [...(groups.get(c.serviceName) ?? []), c]);
+  const query = connectionSearch.trim().toLowerCase();
+  for (const c of usable) {
+    if (query && ![c.name, c.account?.label, c.serviceName].some(value => value?.toLowerCase().includes(query))) continue;
+    groups.set(c.serviceName, [...(groups.get(c.serviceName) ?? []), c]);
+  }
 
   const sidebar = (
     <div className="flex h-full min-h-0 flex-col">
@@ -249,6 +254,7 @@ export function Console() {
           block
           align="start"
           width={300}
+          search={{ placeholder: 'Search connections', value: connectionSearch, onChange: setConnectionSearch }}
           trigger={(p) => (
             <button
               {...p}
