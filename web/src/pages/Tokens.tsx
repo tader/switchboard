@@ -8,6 +8,15 @@ import { Alert, Badge, Button, Card, CopyField, Dialog, FormField, IconButton, I
 import { ago, useResource } from '../lib';
 import { AccessPicker, RoleDialog, useAccess } from '../components/AccessPicker';
 
+const authorizationExpiry = (t: ApiToken) => t.refreshExpiresAt ?? t.expiresAt;
+
+function expiryTitle(t: ApiToken) {
+  if (t.expiresAt == null) return undefined;
+  const access = new Date(t.expiresAt).toLocaleString();
+  if (t.refreshExpiresAt == null) return access;
+  return `Access token expiry — ${access} (${ago(t.expiresAt)})\nRefresh token expiry — ${new Date(t.refreshExpiresAt).toLocaleString()} (${ago(t.refreshExpiresAt)})\nEach renewal starts a new 90-day refresh period.`;
+}
+
 export function Tokens() {
   const toast = useToast();
   const confirm = useConfirm();
@@ -21,11 +30,13 @@ export function Tokens() {
   const [editing, setEditing] = useState<ApiToken | 'new' | null>(null);
   const [created, setCreated] = useState<{ token: ApiToken; secret: string } | null>(null);
 
+  const now = Date.now();
+  const isExpired = (t: ApiToken) => (authorizationExpiry(t) ?? Infinity) <= now;
   const list = useList('tokens', tokens.data ?? [], {
     search: t => [t.name, t.prefix, t.clientName, roleName(t)],
-    sorts: { used: t => t.lastUsedAt, name: t => t.name, created: t => t.createdAt, expiry: t => t.expiresAt },
+    sorts: { used: t => t.lastUsedAt, name: t => t.name, created: t => t.createdAt, expiry: authorizationExpiry },
     defaultSort: 'used', defaultOrder: 'desc', filters: { status: '', audience: '', access: '' },
-    filter: (t, f) => (!f.status || (t.expiresAt != null && t.expiresAt <= Date.now() ? 'expired' : 'active') === f.status)
+    filter: (t, f) => (!f.status || (isExpired(t) ? 'expired' : 'active') === f.status)
       && (!f.audience || (t.audience === 'mcp' ? 'mcp' : 'api') === f.audience) && (!f.access || (t.roleId ? 'role' : t.connectionIds ? 'selected' : 'all') === f.access),
   });
   const revoke = async (t: ApiToken) => {
@@ -100,11 +111,11 @@ export function Tokens() {
         {!!list.visible.length && <Table label="API tokens"><thead><tr>
           <SortHeader list={list} field="name">Token</SortHeader><th className="w-20">Status</th><th className="hidden w-24 sm:table-cell">Type</th><th className="hidden w-[22%] lg:table-cell">Access</th><SortHeader list={list} field="used" className="w-28">Last used</SortHeader><SortHeader list={list} field="expiry" className="hidden w-28 md:table-cell">Expires</SortHeader><th className="w-11"><span className="sr-only">Actions</span></th>
         </tr></thead><tbody>{list.visible.map(t => {
-          const expired = t.expiresAt != null && t.expiresAt <= Date.now();
+          const expired = isExpired(t);
           return <tr key={t.id}><td><div className="truncate font-medium" title={t.name}>{t.name}</div><code className="text-[11px] text-zinc-500">{t.prefix}…</code>{t.roleId && <div className="truncate text-xs lg:hidden">Role · {roleName(t)}</div>}<div className="sr-only">Created {new Date(t.createdAt).toLocaleString()}</div></td>
             <td><Badge tone={expired ? 'red' : 'green'}>{expired ? 'Expired' : 'Active'}</Badge></td><td className="hidden sm:table-cell"><Badge tone={t.audience === 'mcp' ? 'indigo' : 'neutral'}>{t.audience === 'mcp' ? 'MCP only' : 'API'}</Badge></td>
             <td className="hidden lg:table-cell"><span className="block truncate text-xs text-zinc-600 dark:text-zinc-400" title={t.connectionIds?.map(connName).join(', ')}>{t.roleId ? `Role · ${roleName(t) ?? 'Unavailable'}` : t.connectionIds ? t.connectionIds.map(connName).join(', ') || 'No connections' : 'All connections'}</span></td>
-            <td className="whitespace-nowrap text-xs tabular-nums text-zinc-500" title={t.lastUsedAt ? new Date(t.lastUsedAt).toLocaleString() : undefined}>{ago(t.lastUsedAt)}</td><td className="hidden text-xs tabular-nums text-zinc-500 md:table-cell" title={t.expiresAt ? new Date(t.expiresAt).toLocaleString() : undefined}>{t.expiresAt ? ago(t.expiresAt) : 'Never'}</td>
+            <td className="whitespace-nowrap text-xs tabular-nums text-zinc-500" title={t.lastUsedAt ? new Date(t.lastUsedAt).toLocaleString() : undefined}>{ago(t.lastUsedAt)}</td><td className="hidden text-xs tabular-nums text-zinc-500 md:table-cell" title={expiryTitle(t)}>{ago(authorizationExpiry(t))}</td>
             <td><Menu trigger={p => <IconButton label={`Actions for ${t.name}`} {...p}><MoreHorizontal className="size-4" /></IconButton>} items={[
               { label: 'Activity', icon: <History />, onSelect: () => navigate(`/activity?client=${t.id}`) }, { label: 'Edit', icon: <Pencil />, onSelect: () => setEditing(t) }, 'separator', { label: 'Revoke', icon: <Trash2 />, danger: true, onSelect: () => revoke(t) },
             ]} /></td></tr>;
