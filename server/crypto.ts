@@ -40,6 +40,11 @@ export const randomToken = (bytes = 32) => crypto.randomBytes(bytes).toString('b
 export const randomId = (prefix: string) => `${prefix}_${crypto.randomBytes(9).toString('base64url')}`;
 export const sha256 = (s: string) => crypto.createHash('sha256').update(s).digest('hex');
 
+/** Stable across database restores, including backups from before preview provisioning. */
+export function composePreviewInstance() {
+  return crypto.createHmac('sha256', key).update('switchboard:compose:activity-previews:v1').digest('hex');
+}
+
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16);
   const hash = crypto.scryptSync(password, salt, 64, { N: 16384, r: 8, p: 1 });

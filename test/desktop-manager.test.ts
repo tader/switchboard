@@ -25,14 +25,10 @@ test('prepared runtime archives reject links, traversal, metadata and truncation
   assert.throws(() => validateManifest(manifest, { version: '2.0.0', revision: manifest.revision }, 'arm64'));
   assert.throws(() => validateManifest(manifest, manifest, 'x64'));
 });
-test('container-only private appUrl opt-in preserves host HTTP restrictions and active image persistence', () => {
-  const s = { instance: 'synthetic', mode: 'compose' as const, dataDir: '/data', stateDir: root, appUrl: 'http://switchboard:8770', env: {}, compose: { project: 'synthetic', directory: root, service: 'switchboard', files: [path.join(root,'compose.yaml')], privateNetwork: true, dataVolume: 'synthetic-data', stateVolume: 'synthetic-state' } };
+test('host updater settings require HTTPS or loopback HTTP', () => {
+  const s = { instance: 'synthetic', mode: 'checkout' as const, dataDir: path.join(root, 'data'), stateDir: path.join(root, 'updater'), initialRelease: path.join(root, 'release'), appUrl: 'http://localhost:8770', env: {} };
   validateSettings(s);
-  assert.throws(() => validateSettings({ ...s, compose: { ...s.compose, privateNetwork: false } }), /HTTPS/);
   assert.throws(() => validateSettings({ ...s, appUrl: 'http://other-service:8770' }), /HTTPS/);
-  const c = new Controller(s); c.override('sha256:' + 'a'.repeat(64), false);
-  assert.ok(c.composeArgs().includes(path.join(root,'active-compose.json')));
-  assert.equal(JSON.parse(fs.readFileSync(path.join(root,'active-compose.json'),'utf8')).services.switchboard.environment.SWITCHBOARD_START_GATED, '0');
 });
 test('attention records only typed terminal authentication failures and clears on recovery', async () => {
   process.env.SWITCHBOARD_DATA_DIR = path.join(root,'data'); fs.mkdirSync(process.env.SWITCHBOARD_DATA_DIR);

@@ -13,7 +13,6 @@ const pages: Record<string, string> = {
   '/invite': 'Invitation',
   '/oauth/authorize': 'Authorization',
   '/admin/plugins': 'Plugins',
-  '/admin/updates': 'Server updates',
   '/admin/activity-retention': 'Activity retention',
   '/admin/certificates': 'Certificates',
   '/admin/users': 'Users',

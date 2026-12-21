@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 // Everything is redacted before it is written: credentials Switchboard added are already masked by the
 // proxy, and secret-looking values the caller sent are masked here.
 import { outputMetadata, outputPolicy } from './activity-output.ts';
+import { checkpointBatch, PreviewCheckpointError } from './compose-previews.ts';
 import type { Context } from 'hono';
 import { getConnInfo } from '@hono/node-server/conninfo';
 import type { Env } from './auth.ts';
@@ -299,7 +300,12 @@ export function auditFacets(userId: string, includePeerUsers = false) {
 
 export function prune() {
   if (!config.auditRetentionDays) return;
-  run('DELETE FROM audit_log WHERE created_at < ?', now() - config.auditRetentionDays * 86400_000);
+  try {
+    checkpointBatch(() => run('DELETE FROM audit_log WHERE created_at < ?', now() - config.auditRetentionDays * 86400_000));
+  } catch (error) {
+    if (!(error instanceof PreviewCheckpointError)) throw error;
+    console.warn('Audit cleanup deferred until preview storage recovers');
+  }
 }
 
 // --- histogram (activity over time) ---

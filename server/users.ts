@@ -4,6 +4,7 @@ import { accessChanged } from './access-events.ts';
 import { all, db, now, one, run } from './db.ts';
 import { hashPassword, randomId, randomToken, sha256, verifyPassword } from './crypto.ts';
 import { config } from './config.ts';
+import { checkpointBatch } from './compose-previews.ts';
 import { badRequest, notFound } from './http.ts';
 import { connectionChanged } from './connection-events.ts';
 
@@ -108,7 +109,7 @@ export async function deleteUser(id: string) {
   run('DELETE FROM connections WHERE user_id = ?', id);
   for (const row of all('SELECT id FROM browser_profiles WHERE user_id = ?', id)) await collectBrowserProfile(row.id);
   run('DELETE FROM credentials WHERE user_id = ?', id);
-  run('DELETE FROM users WHERE id = ?', id);
+  checkpointBatch(() => run('DELETE FROM users WHERE id = ?', id));
 }
 
 // --- passwords & sessions ---

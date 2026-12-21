@@ -1,4 +1,4 @@
-import { PreviewStoreSwitchError, provisionPreviews, hasRetiredPreviewStores, hasLivePreviewStores, localPreviewRoot, boundPreviewEnvironment, retirePreviewStores, verifyComposePreviewBacking } from './activity-previews.ts';
+import { PreviewStoreSwitchError, provisionPreviews, hasLivePreviewStores, localPreviewRoot, boundPreviewEnvironment, retirePreviewStores } from './activity-previews.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -14,11 +14,9 @@ import type { Target } from '../server/updates/releases.ts';
 
 const exec = promisify(execFile);
 const UPSTREAM = 'https://github.com/tader/switchboard.git';
-const IMAGE = 'ghcr.io/tader/switchboard@sha256:';
 export interface Settings {
-  instance: string; mode: 'checkout' | 'compose' | 'runtime'; dataDir: string; stateDir: string; appUrl: string;
+  instance: string; mode: 'checkout' | 'runtime'; dataDir: string; stateDir: string; appUrl: string;
   initialRelease?: string; runtimePreviewLifecycle?: boolean; env: Record<string, string>; token?: string;
-  compose?: { files: string[]; project: string; service: string; directory: string; sourceBuild?: boolean; dataVolume?: string; stateVolume?: string; privateNetwork?: boolean; previewVolume?: string };
 }
 export interface Journal {
   job: Job; phase: string; previous: string; target?: string; backup?: string; opened?: boolean; successReported?: boolean; backupDigest?: string; backupIdentity?: string;
@@ -38,18 +36,16 @@ export function atomic(file: string, value: unknown) {
   syncDirectory(path.dirname(file));
 }
 export function validateSettings(s: Settings) {
-  if (!/^[\w-]{1,80}$/.test(s.instance) || !['checkout', 'compose', 'runtime'].includes(s.mode)) throw Error('Invalid instance or mode');
+  if (!/^[\w-]{1,80}$/.test(s.instance) || !['checkout', 'runtime'].includes(s.mode)) throw Error('Invalid instance or mode');
   for (const p of [s.dataDir, s.stateDir]) if (!path.isAbsolute(p)) throw Error('Data and updater state paths must be absolute');
-  if (s.compose?.dataVolume && (s.dataDir !== '/data' || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(s.compose.dataVolume))) throw Error('Named-volume mode requires exact dataDir /data and an explicit volume name');
   const canonical = (p: string): string => fs.existsSync(p) ? fs.realpathSync(p) : path.join(canonical(path.dirname(p)), path.basename(p));
   const comparison = (p: string) => process.platform === 'win32' ? canonical(p).toLowerCase() : canonical(p);
   const data = comparison(s.dataDir), state = comparison(s.stateDir);
   if (s.initialRelease && (state === comparison(s.initialRelease) || state.startsWith(comparison(s.initialRelease) + path.sep))) throw Error('Updater state must be outside the application source tree');
   if (data === state || data.startsWith(state + path.sep) || state.startsWith(data + path.sep)) throw Error('Updater state must be outside data and backup');
   const url = new URL(s.appUrl);
-  if (url.username || url.password || url.pathname !== '/' || (url.protocol !== 'https:' && !(url.protocol === 'http:' && (['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) || s.mode === 'compose' && s.compose?.privateNetwork === true && url.hostname === s.compose.service || s.mode === 'runtime' && Object.values(os.networkInterfaces()).flat().some(i => i?.address === url.hostname.replace(/^\[|\]$/g, '')))))) throw Error('Use HTTPS or loopback HTTP for appUrl');
-  if (s.mode !== 'compose' && (!s.initialRelease || !path.isAbsolute(s.initialRelease))) throw Error('Set initialRelease to an absolute source directory');
-  if (s.mode === 'compose' && (!s.compose || !/^[a-z0-9][a-z0-9_-]*$/.test(s.compose.project) || !/^[a-zA-Z0-9_-]+$/.test(s.compose.service) || !path.isAbsolute(s.compose.directory) || !s.compose.files.length || s.compose.files.some(f => !path.isAbsolute(f)))) throw Error('Configure the fixed Compose project, service, directory and absolute files');
+  if (url.username || url.password || url.pathname !== '/' || (url.protocol !== 'https:' && !(url.protocol === 'http:' && (['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) || s.mode === 'runtime' && Object.values(os.networkInterfaces()).flat().some(i => i?.address === url.hostname.replace(/^\[|\]$/g, '')))))) throw Error('Use HTTPS or loopback HTTP for appUrl');
+  if (!s.initialRelease || !path.isAbsolute(s.initialRelease)) throw Error('Set initialRelease to an absolute source directory');
   for (const key of Object.keys(s.env ?? {})) if (!/^[A-Z_][A-Z0-9_]*$/.test(key)) throw Error('Invalid environment key');
 }
 export function acquireController(s: Settings) {
@@ -62,13 +58,12 @@ export function acquireController(s: Settings) {
   return () => { fs.rmSync(file, { force: true }); lease.close(); };
 }
 export async function command(file: string, args: string[], cwd?: string, env?: NodeJS.ProcessEnv) {
-  // Never forward subprocess output: npm/build/Compose output can contain credentials.
+  // Never forward subprocess output: package installation and builds can contain credentials.
   try { return (await exec(file, args, { cwd, env: env ?? process.env, timeout: 20 * 60_000, maxBuffer: 16 * 1024 * 1024 })).stdout.trim(); }
   catch (e: any) { throw Error(`${path.basename(file)} ${args[0] ?? ''} failed (exit ${typeof e.code === 'number' ? e.code : 'unavailable'}); inspect configuration locally. Output withheld to protect secrets.`); }
 }
 export function assertTarget(t: Target) {
   if (t.protocol !== 1 || !/^[a-f0-9]{40}$/.test(t.revision) || !/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(t.version) || !['stable', 'validated-main'].includes(t.channel)) throw Error('Invalid target');
-  if (t.image && !(t.image.startsWith(IMAGE) && /^[a-f0-9]{64}$/.test(t.image.slice(IMAGE.length)))) throw Error('Invalid pinned image');
 }
 export function readJson<T>(file: string): T | undefined { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e: any) { if (e.code === 'ENOENT') return; throw e; } }
 function assertNoExternalData(root: string, dir = root) {
@@ -559,62 +554,11 @@ export class Controller {
     if (failure?.jobId === job.id) { await this.api('report', { id: job.id, state: 'failed', reason: 'preflight' }); return; }
     if (job.id !== this.journal?.job.id) await this.execute(job);
   }
-  composeArgs(override?: string) { const c = this.s.compose!; return ['compose', '--project-directory', c.directory, '-p', c.project, ...c.files.flatMap(f => ['-f', f]), ...((override ?? (fs.existsSync(path.join(this.s.stateDir, 'active-compose.json')) ? path.join(this.s.stateDir, 'active-compose.json') : undefined)) ? ['-f', override ?? path.join(this.s.stateDir, 'active-compose.json')] : [])]; }
-  async compose(args: string[], override?: string) { return command('docker', [...this.composeArgs(override), ...args], this.s.compose!.directory); }
-  async composeInfo() {
-    if (this.s.compose!.files.some(file => !fs.existsSync(file))) throw Error('Compose configuration is unavailable inside the updater; mount the complete bundle at its configured absolute path');
-    const info = JSON.parse(await this.compose(['config', '--format', 'json']));
-    const service = info.services?.[this.s.compose!.service];
-    if (!service || (service.deploy?.replicas && service.deploy.replicas !== 1) || service.scale > 1) throw Error('Managed Compose requires one service replica');
-    const volumes = service.volumes ?? [];
-    if (service.entrypoint || service.post_start?.length || service.pre_stop?.length || service.lifecycle) throw Error('Managed Compose requires the standard image entrypoint without lifecycle hooks');
-    const standardCommand = ['node', '--disable-warning=ExperimentalWarning', 'server/main.ts'];
-    if (service.command && JSON.stringify(service.command) !== JSON.stringify(standardCommand)) throw Error('Adopt the standard image command before managed upgrades');
-    if (volumes.some((v: any) => v.target === '/app' || v.target?.startsWith('/app/') || v.target === '/usr/local/bin/docker-entrypoint.sh')) throw Error('Mounts must not replace managed image code or its entrypoint');
-    const dataMount = (v: any) => v.target === '/data' && (this.s.compose!.dataVolume
-      ? v.type === 'volume' && info.volumes?.[v.source]?.name === this.s.compose!.dataVolume
-      : v.type === 'bind' && path.resolve(v.source) === this.s.dataDir);
-    if (!volumes.some((v: any) => dataMount(v) && !v.read_only)) throw Error('Compose /data mount does not match the exact configured host path or named volume');
-    const offeredPreview = volumes.find((v: any) => v.target === '/activity-previews' && v.type === 'volume' && !v.read_only);
-    if (!this.s.compose!.previewVolume && offeredPreview && info.volumes?.[offeredPreview.source]?.name === this.s.compose!.project + '-activity-previews') {
-      this.s.compose!.previewVolume = info.volumes[offeredPreview.source].name;
-    }
-    const previewMount = (v: any) => !!this.s.compose!.previewVolume && v.target === '/activity-previews' && v.type === 'volume' && info.volumes?.[v.source]?.name === this.s.compose!.previewVolume && this.s.compose!.previewVolume !== this.s.compose!.dataVolume && this.s.compose!.previewVolume !== this.s.compose!.stateVolume;
-    if (this.s.compose!.previewVolume && (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(this.s.compose!.previewVolume) || !volumes.some((v: any) => previewMount(v) && !v.read_only))) throw Error('Exact isolated preview volume required');
-    if (volumes.some((v: any) => !v.read_only && !dataMount(v) && !previewMount(v))) throw Error('All writable persistent mounts must be inside the managed /data mount');
-    if (this.s.compose!.previewVolume) {
-      const definition = info.volumes?.[offeredPreview?.source];
-      if (!definition || definition.driver && definition.driver !== 'local' || Object.keys(definition.driver_opts ?? {}).length) throw Error('Preview isolation requires a default local volume');
-      const names = (await command('docker', ['volume', 'ls', '--format', '{{.Name}}'])).split('\n');
-      if (!names.includes(this.s.compose!.previewVolume)) await command('docker', ['volume', 'create', this.s.compose!.previewVolume]);
-      await verifyComposePreviewBacking(this.s, command);
-    }
-    if (service.privileged || volumes.some((v: any) => /docker\.sock/.test(v.source ?? '')) || service.use_api_socket) throw Error('Application must not have Docker control access');
-    return service;
-  }
-  override(image: string, gated: boolean, previewEnv: Record<string, string> = {}) {
-    const p = path.join(this.s.stateDir, 'active-compose.json');
-    atomic(p, { services: { [this.s.compose!.service]: { image, pull_policy: 'never', environment: { ...(readJson<any>(p)?.services?.[this.s.compose!.service]?.environment ?? {}), SWITCHBOARD_START_GATED: gated ? '1' : '0', SWITCHBOARD_INSTALL_MODE: 'compose', SWITCHBOARD_DATA_DIR: '/data', ...previewEnv } } } });
-    return p;
-  }
   current(): string { return readJson<{ release: string }>(path.join(this.s.stateDir, 'current.json'))?.release ?? this.s.initialRelease!; }
-  async identifyCurrent() {
-    if (this.s.mode !== 'compose') return this.current();
-    await this.composeInfo();
-    const ids = (await this.compose(['ps', '-q', this.s.compose!.service])).split(/\s+/).filter(Boolean);
-    if (ids.length !== 1) throw Error('Start exactly one configured Compose service before enrollment');
-    const rows = JSON.parse(await command('docker', ['inspect', ids[0]]));
-    const image = rows[0].Image;
-    if (!/^sha256:[a-f0-9]{64}$/.test(image)) throw Error('Cannot pin previous image');
-    return image;
-  }
+  async identifyCurrent() { return this.current(); }
   async prepare(t: Target) {
     assertTarget(t);
     const release = path.join(this.s.stateDir, 'releases', t.revision);
-    if (this.s.mode === 'compose' && !this.s.compose?.sourceBuild) {
-      if (!t.image) throw Error('No published immutable image is ready');
-      await command('docker', ['pull', t.image]); await this.verifyImage(t.image, t); return t.image;
-    }
     if (this.s.mode === 'runtime') return prepareRuntime(t, this.s.stateDir);
     fs.mkdirSync(path.dirname(release), { recursive: true, mode: 0o700 });
     // Incomplete preparations are disposable. Never modify the operator checkout.
@@ -628,81 +572,59 @@ export class Controller {
       const version = pkg.version;
       if (version !== t.version) throw Error('Source version mismatch');
       atomic(path.join(release, 'build-info.json'), { version, revision: t.revision });
-      if (this.s.mode === 'checkout') {
-        await command('npm', ['ci'], release); await command('npm', ['ci', '--prefix', 'web'], release); await command('npm', ['run', 'build', '--prefix', 'web'], release);
-      } else await command('docker', ['build', '--build-arg', `SWITCHBOARD_REVISION=${t.revision}`, '--tag', `switchboard-managed:${t.revision}`, release]);
+      await command('npm', ['ci'], release); await command('npm', ['ci', '--prefix', 'web'], release); await command('npm', ['run', 'build', '--prefix', 'web'], release);
       fs.writeFileSync(path.join(release, '.prepared'), '', { mode: 0o600 });
     }
-    if (this.s.mode === 'checkout') return release;
-    const rows = JSON.parse(await command('docker', ['image', 'inspect', `switchboard-managed:${t.revision}`])); await this.verifyImage(rows[0].Id, t); return rows[0].Id as string;
-  }
-  async verifyImage(image: string, t: Target) {
-    const script = "const fs=require('fs');const p=JSON.parse(fs.readFileSync('package.json'));const b=JSON.parse(fs.readFileSync('build-info.json'));if(p.managedUpgradeProtocol!==1||b.revision!==process.argv[1]||b.version!==process.argv[2])process.exit(1)";
-    await command('docker', ['run', '--rm', '--network=none', '--entrypoint', 'node', image, '-e', script, t.revision, t.version]);
+    return release;
   }
   async rehearse(target: string) {
     const dir = path.join(this.s.stateDir, 'rehearsal'); fs.rmSync(dir, { recursive: true, force: true }); fs.mkdirSync(dir, { mode: 0o700 });
-    if (this.s.mode === 'compose') await this.dataHelper('rehearse', dir, this.journal!.previous);
-    else {
-      const db = new DatabaseSync(path.join(this.s.dataDir, 'switchboard.db'), { readOnly: true });
-      try { await backup(db, path.join(dir, 'switchboard.db')); } finally { db.close(); }
-    }
+    const db = new DatabaseSync(path.join(this.s.dataDir, 'switchboard.db'), { readOnly: true });
+    try { await backup(db, path.join(dir, 'switchboard.db')); } finally { db.close(); }
     // Only migrations run: no main.ts, extension loading, networking or credential decryption.
     const script = "import('./server/db.ts').then(m=>{m.initDb();m.db.close()})";
     try {
-      if (this.s.mode !== 'compose') await command(this.s.mode === 'runtime' ? runtimeNode(target) : process.execPath, ['--input-type=module', '-e', script], target, { ...process.env, SWITCHBOARD_DATA_DIR: dir });
-      else await command('docker', ['run', '--rm', '--network=none', '--entrypoint', 'node', '--mount', this.s.compose?.stateVolume ? `type=volume,src=${this.s.compose.stateVolume},dst=/managed-state` : `type=bind,src=${fs.realpathSync(dir)},dst=/rehearsal`, '-e', this.s.compose?.stateVolume ? 'SWITCHBOARD_DATA_DIR=/managed-state/rehearsal' : 'SWITCHBOARD_DATA_DIR=/rehearsal', target, '--input-type=module', '-e', script]);
+      await command(this.s.mode === 'runtime' ? runtimeNode(target) : process.execPath, ['--input-type=module', '-e', script], target, { ...process.env, SWITCHBOARD_DATA_DIR: dir });
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   }
   async stop() {
-    if (this.s.mode === 'compose') {
-      const override = fs.existsSync(path.join(this.s.stateDir, 'active-compose.json')) ? path.join(this.s.stateDir, 'active-compose.json') : undefined;
-      await this.compose(['stop', '-t', '45', this.s.compose!.service], override);
-      const ids = await this.compose(['ps', '--status', 'running', '-q', this.s.compose!.service], override); if (ids) throw Error('Old service is still running');
-    } else {
-      const child = readJson<{ pid: number; started?: string }>(path.join(this.s.stateDir, 'child.json'));
-      let lock = readJson<{ host: string; pid: number }>(path.join(this.s.dataDir, '.server-lock'));
-      if (!lock && this.childAlive()) {
-        const until = Date.now() + 2000;
-        while (!lock && Date.now() < until) { await new Promise(r => setTimeout(r, 100)); lock = readJson(path.join(this.s.dataDir, '.server-lock')); }
-        if (!lock && this.childAlive()) throw Error('Managed child is alive without a data lock; refusing backup or concurrent start');
-      }
-      if (lock && !this.childAlive()) {
-        let alive = true; try { process.kill(lock.pid, 0); } catch (e: any) { if (e.code === 'ESRCH') alive = false; else throw e; }
-        if (!alive && lock.host === os.hostname()) { fs.rmSync(path.join(this.s.dataDir, '.server-lock'), { force: true }); lock = undefined; }
-      }
-      if (lock && process.platform === 'win32') {
-        const owned = this.child;
-        if (!owned?.connected || owned.pid !== lock.pid || owned.exitCode !== null) throw Error('Stop the unmanaged server manually before adoption');
-        const exited = new Promise<void>((resolve, reject) => {
-          const timeout = setTimeout(() => { owned.off('exit', done); reject(Error('Server did not stop; refusing backup')); }, 45000);
-          const done = () => { clearTimeout(timeout); resolve(); };
-          owned.once('exit', done);
-        });
-        owned.send({ kind: 'local-manager-shutdown' });
-        await exited;
-        lock = undefined;
-      }
-      if (lock) {
-        if (lock.host !== os.hostname() || !Number.isSafeInteger(lock.pid) || lock.pid < 2) throw Error('Cannot stop a foreign instance');
-        // Only the managed launcher's own child may be stopped.
-        if (child?.pid !== lock.pid) throw Error('Stop the unmanaged server manually before adoption');
-        if (this.childAlive()) {
-          const started = await command('ps', ['-p', String(lock.pid), '-o', 'lstart=']);
-          if (!child?.started || started !== child.started) throw Error('Managed process identity is uncertain; refusing to signal it');
-        }
-        try { process.kill(lock.pid, 'SIGTERM'); } catch (e: any) { if (e.code !== 'ESRCH') throw e; }
-        const end = Date.now() + 45_000;
-        while (Date.now() < end) { try { process.kill(lock.pid, 0); } catch (e: any) { if (e.code === 'ESRCH') break; throw e; } await new Promise(r => setTimeout(r, 100)); }
-        try { process.kill(lock.pid, 0); throw Error('Server did not stop; refusing backup or concurrent start'); } catch (e: any) { if (e.code !== 'ESRCH') throw e; }
-      }
+    const child = readJson<{ pid: number; started?: string }>(path.join(this.s.stateDir, 'child.json'));
+    let lock = readJson<{ host: string; pid: number }>(path.join(this.s.dataDir, '.server-lock'));
+    if (!lock && this.childAlive()) {
+      const until = Date.now() + 2000;
+      while (!lock && Date.now() < until) { await new Promise(r => setTimeout(r, 100)); lock = readJson(path.join(this.s.dataDir, '.server-lock')); }
+      if (!lock && this.childAlive()) throw Error('Managed child is alive without a data lock; refusing backup or concurrent start');
     }
-    if (this.s.mode === 'compose') await this.dataHelper('unlock', this.s.stateDir, this.journal?.previous ?? await this.identifyStoppedImage());
-    else fs.rmSync(path.join(this.s.dataDir, '.server-lock'), { force: true });
-  }
-  async identifyStoppedImage() {
-    const ids = await this.compose(['ps', '-a', '-q', this.s.compose!.service]);
-    const rows = JSON.parse(await command('docker', ['inspect', ids])); return rows[0].Image as string;
+    if (lock && !this.childAlive()) {
+      let alive = true; try { process.kill(lock.pid, 0); } catch (e: any) { if (e.code === 'ESRCH') alive = false; else throw e; }
+      if (!alive && lock.host === os.hostname()) { fs.rmSync(path.join(this.s.dataDir, '.server-lock'), { force: true }); lock = undefined; }
+    }
+    if (lock && process.platform === 'win32') {
+      const owned = this.child;
+      if (!owned?.connected || owned.pid !== lock.pid || owned.exitCode !== null) throw Error('Stop the unmanaged server manually before adoption');
+      const exited = new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(() => { owned.off('exit', done); reject(Error('Server did not stop; refusing backup')); }, 45000);
+        const done = () => { clearTimeout(timeout); resolve(); };
+        owned.once('exit', done);
+      });
+      owned.send({ kind: 'local-manager-shutdown' });
+      await exited;
+      lock = undefined;
+    }
+    if (lock) {
+      if (lock.host !== os.hostname() || !Number.isSafeInteger(lock.pid) || lock.pid < 2) throw Error('Cannot stop a foreign instance');
+      // Only the managed launcher's own child may be stopped.
+      if (child?.pid !== lock.pid) throw Error('Stop the unmanaged server manually before adoption');
+      if (this.childAlive()) {
+        const started = await command('ps', ['-p', String(lock.pid), '-o', 'lstart=']);
+        if (!child?.started || started !== child.started) throw Error('Managed process identity is uncertain; refusing to signal it');
+      }
+      try { process.kill(lock.pid, 'SIGTERM'); } catch (e: any) { if (e.code !== 'ESRCH') throw e; }
+      const end = Date.now() + 45_000;
+      while (Date.now() < end) { try { process.kill(lock.pid, 0); } catch (e: any) { if (e.code === 'ESRCH') break; throw e; } await new Promise(r => setTimeout(r, 100)); }
+      try { process.kill(lock.pid, 0); throw Error('Server did not stop; refusing backup or concurrent start'); } catch (e: any) { if (e.code !== 'ESRCH') throw e; }
+    }
+    fs.rmSync(path.join(this.s.dataDir, '.server-lock'), { force: true });
   }
   childAlive() {
     const child = readJson<{ pid: number }>(path.join(this.s.stateDir, 'child.json'));
@@ -713,87 +635,45 @@ export class Controller {
   previewExclusions(release = this.current()) {
     return [this.s.dataDir, this.s.stateDir, this.s.initialRelease!, release, this.current()];
   }
-  async invalidateOutputs(restoreImage?: string, excluded = this.previewExclusions()) {
-    await retirePreviewStores(this.s, this.s.mode === 'compose' ? restoreImage ?? this.journal?.previous ?? await this.identifyStoppedImage() : undefined,
-      this.s.mode === 'compose' ? ['/data', '/state', '/app'] : excluded, command, atomic);
+  async invalidateOutputs(excluded = this.previewExclusions()) {
+    await retirePreviewStores(this.s, excluded, atomic);
   }
   assertUngatedStartAllowed() {
     if (this.journal && !['succeeded', 'rolled-back', 'failed', 'cancelled'].includes(this.journal.phase)) throw Error('Journal recovery is required before opening the application');
   }
-  /** Caller holds the controller lease; the wrapper must never start the app before this decision. */
-  async activateCompose() {
-    if (this.s.mode !== 'compose') throw Error('Compose activation required');
-    if (this.journal?.phase === 'recovery-required') {
-      await this.stop();
-      throw Error('Owner recovery is required; the application remains stopped');
-    }
-    if (this.journal && !['succeeded', 'rolled-back', 'failed', 'cancelled'].includes(this.journal.phase)) {
-      if (this.journal.opened) await this.stop();
-      await this.recover();
-      if (this.journal.phase === 'recovery-required') {
-        await this.stop();
-        throw Error('Owner recovery is required; the application remains stopped');
-      }
-      if (this.journal.phase === 'rolled-back') return;
-    }
-    this.assertUngatedStartAllowed();
-    await this.compose(['stop', '-t', '45', this.s.compose!.service]);
-    const source = this.s.compose!.sourceBuild && !fs.existsSync(path.join(this.s.stateDir, 'active-compose.json'))
-      ? path.join(this.s.compose!.directory, 'compose.source.yaml') : undefined;
-    // Create volumes/containers without executing application code, including on first install.
-    await this.compose(['create', '--no-build', this.s.compose!.service], source);
-    await this.composeInfo();
-    const image = await this.identifyStoppedImage();
-    await this.stop();
-    await this.start(image, false);
-  }
   async start(release: string, gated = true) {
     if (!gated) this.assertUngatedStartAllowed();
-    if (this.s.mode === 'compose') {
-      await this.composeInfo();
-      let previewEnv: Record<string, string>;
-      try { previewEnv = await provisionPreviews(this.s, release, ['/data', '/state', '/app'], command, atomic); }
-      catch (error) { if (error instanceof PreviewStoreSwitchError) throw error; previewEnv = boundPreviewEnvironment(this.s, ['/data', '/state', '/app']); }
-      if (!this.s.compose!.previewVolume && hasRetiredPreviewStores(this.s)) {
-        // The writer is stopped and every recorded store has acknowledged physical deletion.
-        if (await this.compose(['ps', '--status', 'running', '-q', this.s.compose!.service])) throw Error('Stop the writer before acknowledging retired preview metadata');
-        await this.dataHelper('retired-outputs', this.s.stateDir, release);
-      }
-      await this.compose(['up', '-d', '--no-deps', '--no-build', '--pull', 'never', this.s.compose!.service], this.override(release, gated, { SWITCHBOARD_ACTIVITY_PREVIEW_RESTORE_SAFE: '0', ...previewEnv }));
+    if (fs.existsSync(path.join(this.s.dataDir, '.server-lock'))) throw Error('Server lock is still held');
+    if (this.s.mode === 'runtime') await assertListenAvailable(this.s.env.SWITCHBOARD_HOST ?? '127.0.0.1', Number(this.s.env.SWITCHBOARD_PORT ?? (new URL(this.s.appUrl).port || 8770)));
+    const env = { ...process.env, ...this.s.env };
+    for (const key of Object.keys(env)) {
+      if (/^(SWITCHBOARD|HUB)_ACTIVITY_PREVIEW_/i.test(key)) delete env[key];
     }
-    else {
-      if (fs.existsSync(path.join(this.s.dataDir, '.server-lock'))) throw Error('Server lock is still held');
-      if (this.s.mode === 'runtime') await assertListenAvailable(this.s.env.SWITCHBOARD_HOST ?? '127.0.0.1', Number(this.s.env.SWITCHBOARD_PORT ?? (new URL(this.s.appUrl).port || 8770)));
-      const env = { ...process.env, ...this.s.env };
-      for (const key of Object.keys(env)) {
-        if (/^(SWITCHBOARD|HUB)_ACTIVITY_PREVIEW_/i.test(key)) delete env[key];
-      }
-      const excluded = this.previewExclusions(release);
-      let previewEnv: Record<string, string> = { SWITCHBOARD_ACTIVITY_PREVIEW_RESTORE_SAFE: '0' };
-      if (this.s.mode === 'checkout') {
-        try { previewEnv = { ...previewEnv, ...await provisionPreviews(this.s, release, excluded, command, atomic) }; }
-        catch { previewEnv = boundPreviewEnvironment(this.s, excluded); }
-      } else {
-        const supportsPreviews = this.s.runtimePreviewLifecycle === true
-          && ['darwin', 'win32'].includes(process.platform) && runtimeSupportsPreviews(release);
-        if (supportsPreviews) {
-          try { previewEnv = { ...previewEnv, ...await provisionPreviews(this.s, release, excluded, command, atomic) }; }
-          catch (error) {
-            if (error instanceof PreviewStoreSwitchError || hasLivePreviewStores(this.s)) throw error;
-          }
-        } else if (hasLivePreviewStores(this.s)) {
-          // The current supervisor is still capable of retiring the store before
-          // an older release can be selected and run with an older supervisor.
-          await this.invalidateOutputs(undefined, excluded);
+    const excluded = this.previewExclusions(release);
+    let previewEnv: Record<string, string> = { SWITCHBOARD_ACTIVITY_PREVIEW_RESTORE_SAFE: '0' };
+    if (this.s.mode === 'checkout') {
+      try { previewEnv = { ...previewEnv, ...await provisionPreviews(this.s, excluded, atomic) }; }
+      catch { previewEnv = boundPreviewEnvironment(this.s, excluded); }
+    } else {
+      const supportsPreviews = this.s.runtimePreviewLifecycle === true
+        && ['darwin', 'win32'].includes(process.platform) && runtimeSupportsPreviews(release);
+      if (supportsPreviews) {
+        try { previewEnv = { ...previewEnv, ...await provisionPreviews(this.s, excluded, atomic) }; }
+        catch (error) {
+          if (error instanceof PreviewStoreSwitchError || hasLivePreviewStores(this.s)) throw error;
         }
+      } else if (hasLivePreviewStores(this.s)) {
+        // The current supervisor is still capable of retiring the store before
+        // an older release can be selected and run with an older supervisor.
+        await this.invalidateOutputs(excluded);
       }
-      const child = spawn(this.s.mode === 'runtime' ? runtimeNode(release) : process.execPath, ['--disable-warning=ExperimentalWarning', 'server/main.ts'], { cwd: release, env: { ...env, ...previewEnv, SWITCHBOARD_DATA_DIR: this.s.dataDir, SWITCHBOARD_START_GATED: gated ? '1' : '0', SWITCHBOARD_INSTALL_MODE: this.s.mode }, detached: this.s.mode !== 'runtime', stdio: this.s.mode === 'runtime' ? ['ignore', 'ignore', 'ignore', 'ipc'] : 'ignore' });
-      this.child = child; child.on('message', message => this.onMessage?.(message));
-      await new Promise<void>((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
-      atomic(path.join(this.s.stateDir, 'child.json'), { pid: child.pid }); child.unref();
-      const started = process.platform === 'win32' ? undefined : await command('ps', ['-p', String(child.pid), '-o', 'lstart=']);
-      atomic(path.join(this.s.stateDir, 'child.json'), { pid: child.pid, started });
     }
+    const child = spawn(this.s.mode === 'runtime' ? runtimeNode(release) : process.execPath, ['--disable-warning=ExperimentalWarning', 'server/main.ts'], { cwd: release, env: { ...env, ...previewEnv, SWITCHBOARD_DATA_DIR: this.s.dataDir, SWITCHBOARD_START_GATED: gated ? '1' : '0', SWITCHBOARD_INSTALL_MODE: this.s.mode }, detached: this.s.mode !== 'runtime', stdio: this.s.mode === 'runtime' ? ['ignore', 'ignore', 'ignore', 'ipc'] : 'ignore' });
+    this.child = child; child.on('message', message => this.onMessage?.(message));
+    await new Promise<void>((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
+    atomic(path.join(this.s.stateDir, 'child.json'), { pid: child.pid }); child.unref();
+    const started = process.platform === 'win32' ? undefined : await command('ps', ['-p', String(child.pid), '-o', 'lstart=']);
+    atomic(path.join(this.s.stateDir, 'child.json'), { pid: child.pid, started });
   }
   async ready(revision?: string) {
     const end = Date.now() + 90_000;
@@ -803,42 +683,11 @@ export class Controller {
     }
     throw Error('Server failed readiness before opening');
   }
-  async dataHelper(operation: 'rehearse' | 'snapshot' | 'restore' | 'unlock' | 'identity' | 'retired-outputs', directory: string, image: string) {
-    if (!/^sha256:[a-f0-9]{64}$/.test(image) && !/^ghcr\.io\/tader\/switchboard@sha256:[a-f0-9]{64}$/.test(image)) throw Error('Helper requires a fixed immutable image');
-    // Fixed code, paths and operations. No application env, networking, shell or Docker socket.
-    const script = `
-      const fs=require('node:fs'),path=require('node:path');
-      const [op,uid,gid,transfer]=process.argv.slice(1);
-      const check=(dir)=>{for(const e of fs.readdirSync(dir,{withFileTypes:true})){const p=path.join(dir,e.name);if(e.isSymbolicLink()&&/^Singleton/.test(e.name))continue;if(e.isSymbolicLink()){const r=fs.realpathSync(p);if(!r.startsWith('/managed-data/'))throw Error('External persistent link');}else if(e.isDirectory())check(p);}};
-      const copy=(src,dst)=>{
-        const st=fs.lstatSync(src);if(/^Singleton/.test(path.basename(src)))return;
-        if(st.isSymbolicLink()){fs.symlinkSync(fs.readlinkSync(src),dst);return;}
-        if(st.isDirectory()){fs.mkdirSync(dst,{recursive:true,mode:448});for(const n of fs.readdirSync(src))copy(path.join(src,n),path.join(dst,n));return;}
-        if(!st.isFile())throw Error('Unsupported persistent entry');
-        const input=fs.openSync(src,'r'),output=fs.openSync(dst,'w',384|(st.mode&64));
-        try{const b=Buffer.alloc(1048576);let count;while((count=fs.readSync(input,b,0,b.length,null))>0){let offset=0;while(offset<count)offset+=fs.writeSync(output,b,offset,count-offset);}fs.fsyncSync(output);}finally{fs.closeSync(input);fs.closeSync(output);}
-        fs.utimesSync(dst,st.atime,st.mtime);
-      };
-      const own=(p)=>{if(fs.lstatSync(p).isSymbolicLink())return;fs.chownSync(p,+uid,+gid);if(fs.statSync(p).isDirectory()){fs.chmodSync(p,448);for(const n of fs.readdirSync(p))own(path.join(p,n));}else fs.chmodSync(p,384|(fs.statSync(p).mode&64));};
-      (async()=>{
-        if(op==='identity')console.log(fs.readFileSync('/managed-data/update-instance-id','utf8'));
-        if(op==='retired-outputs'&&fs.existsSync('/managed-data/switchboard.db')){const {DatabaseSync}=require('node:sqlite');const db=new DatabaseSync('/managed-data/switchboard.db');try{if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit_outputs'").get()){db.exec("PRAGMA foreign_keys=ON; BEGIN IMMEDIATE; UPDATE audit_log SET output_state='expired' WHERE id IN (SELECT audit_id FROM audit_outputs); DELETE FROM audit_outputs; DELETE FROM audit_output_unlinks; COMMIT;");}}finally{db.close();}}
-        if(op==='unlock')fs.rmSync('/managed-data/.server-lock',{force:true});
-        if(op==='snapshot'){check('/managed-data');for(const n of fs.readdirSync('/managed-data'))copy('/managed-data/'+n,'/transfer/'+n);own('/transfer');}
-        if(op==='restore'){for(const n of fs.readdirSync('/managed-data'))fs.rmSync('/managed-data/'+n,{recursive:true,force:true});for(const n of fs.readdirSync('/transfer'))copy('/transfer/'+n,'/managed-data/'+n);fs.rmSync('/managed-data/.server-lock',{force:true});const p='/managed-data/update-control.json';if(fs.existsSync(p)){const s=JSON.parse(fs.readFileSync(p));if(s.job)s.job.state='rolled-back';fs.writeFileSync(p,JSON.stringify(s),{mode:384});}}
-        if(op==='rehearse'){const {DatabaseSync,backup}=require('node:sqlite');const db=new DatabaseSync('/managed-data/switchboard.db',{readOnly:true});try{await backup(db,'/transfer/switchboard.db');}finally{db.close();}own('/transfer');}
-      })().catch(error=>{console.error('Data helper failed',error.code??'unknown',error.syscall??'unknown');process.exit(1);});`;
-    const stateVolume = this.s.compose!.stateVolume;
-    const relative = path.relative(this.s.stateDir, directory);
-    if (stateVolume && (relative.startsWith('..') || path.isAbsolute(relative))) throw Error('Transfer must be inside updater state');
-    const helperScript = script.replaceAll("'/transfer/'", "(transfer+'/')").replaceAll("'/transfer/switchboard.db'", "(transfer+'/switchboard.db')").replaceAll("'/transfer'", 'transfer');
-    return command('docker', ['run', '--rm', '--network=none', '--read-only', '--user', '0:0', '--entrypoint', 'node', '--mount', `type=${this.s.compose!.dataVolume ? 'volume' : 'bind'},src=${this.s.compose!.dataVolume ?? fs.realpathSync(this.s.dataDir)},dst=/managed-data${['snapshot', 'rehearse', 'identity'].includes(operation) ? ',readonly' : ''}`, '--mount', stateVolume ? `type=volume,src=${stateVolume},dst=/state${operation === 'restore' ? ',readonly' : ''}` : `type=bind,src=${fs.realpathSync(directory)},dst=/transfer${operation === 'restore' ? ',readonly' : ''}`, image, '-e', helperScript, operation, String(process.getuid?.() ?? 0), String(process.getgid?.() ?? 0), stateVolume ? path.posix.join('/state', relative) : '/transfer']);
-  }
   async snapshot() {
-    if (this.s.mode !== 'compose') assertNoExternalData(this.s.dataDir);
+    assertNoExternalData(this.s.dataDir);
     const dir = path.join(this.s.stateDir, 'backups', this.journal!.job.id); fs.mkdirSync(path.dirname(dir), { recursive: true, mode: 0o700 });
-    fs.rmSync(dir, { recursive: true, force: true }); if (this.s.mode === 'compose') { fs.mkdirSync(dir, { mode: 0o700 }); await this.dataHelper('snapshot', dir, this.journal!.previous); }
-    else fs.cpSync(this.s.dataDir, dir, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true, filter: p => !/^Singleton/.test(path.basename(p)) && !(path.dirname(p) === this.s.dataDir && /^\.server-lease\.db(?:-|$)/.test(path.basename(p))) });
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.cpSync(this.s.dataDir, dir, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true, filter: p => !/^Singleton/.test(path.basename(p)) && !(path.dirname(p) === this.s.dataDir && /^\.server-lease\.db(?:-|$)/.test(path.basename(p))) });
     // Restrict every backup entry, even if original data had permissive modes.
     const restrict = (p: string) => { const st = fs.lstatSync(p); if (st.isSymbolicLink()) return; fs.chmodSync(p, st.isDirectory() ? 0o700 : 0o600 | (st.mode & 0o100)); if (st.isDirectory()) for (const name of fs.readdirSync(p)) restrict(path.join(p, name)); }; restrict(dir);
     fs.rmSync(path.join(dir, '.server-lock'), { force: true });
@@ -863,19 +712,13 @@ export class Controller {
         await this.invalidateOutputs();
         // Copy before replacing data; preserve failed candidate data for explicit recovery.
         const failed = path.join(this.s.stateDir, `failed-data-${j.job.id}`);
-        if (this.s.mode === 'compose') {
-          if (!fs.existsSync(failed)) { fs.mkdirSync(failed, { mode: 0o700 }); await this.dataHelper('snapshot', failed, j.previous); }
-          await this.dataHelper('restore', j.backup, j.previous);
-        } else {
-          const restore = path.join(this.s.stateDir, 'restore'); fs.rmSync(restore, { recursive: true, force: true }); fs.cpSync(j.backup, restore, { recursive: true, verbatimSymlinks: true });
-          if (fs.existsSync(this.s.dataDir)) { if (fs.existsSync(failed)) fs.rmSync(this.s.dataDir, { recursive: true }); else { fs.cpSync(this.s.dataDir, failed, { recursive: true, verbatimSymlinks: true }); fs.rmSync(this.s.dataDir, { recursive: true }); } }
-          fs.cpSync(restore, this.s.dataDir, { recursive: true, verbatimSymlinks: true }); fs.rmSync(restore, { recursive: true });
-        }
+        const restore = path.join(this.s.stateDir, 'restore'); fs.rmSync(restore, { recursive: true, force: true }); fs.cpSync(j.backup, restore, { recursive: true, verbatimSymlinks: true });
+        if (fs.existsSync(this.s.dataDir)) { if (fs.existsSync(failed)) fs.rmSync(this.s.dataDir, { recursive: true }); else { fs.cpSync(this.s.dataDir, failed, { recursive: true, verbatimSymlinks: true }); fs.rmSync(this.s.dataDir, { recursive: true }); } }
+        fs.cpSync(restore, this.s.dataDir, { recursive: true, verbatimSymlinks: true }); fs.rmSync(restore, { recursive: true });
       }
       await this.start(j.previous); await this.ready();
       // Rollback startup also crosses an external-side-effect boundary.
       j.opened = true; this.save(); await this.api('open', {});
-      if (this.s.mode === 'compose') this.override(j.previous, false);
       // A pre-open failure leaves any native Settings rollback metadata valid.
       if (!this.desktopRuntime() || this.current() !== j.previous) {
         atomic(path.join(this.s.stateDir, 'current.json'), { release: j.previous });
@@ -884,11 +727,9 @@ export class Controller {
       await this.report('rolled-back');
     } catch (error) { j.failure = { phase: 'rollback', reason: error instanceof Error ? error.message.slice(0, 500) : 'Rollback failed' }; this.save(); await this.report('recovery-required').catch(() => {}); }
   }
-  async verifyInstance(previous?: string) {
+  async verifyInstance() {
     const poll = await this.api('poll', {});
-    const expected = this.s.mode === 'compose'
-      ? await this.dataHelper('identity', this.s.stateDir, previous ?? await this.identifyCurrent())
-      : fs.readFileSync(path.join(this.s.dataDir, 'update-instance-id'), 'utf8').trim();
+    const expected = fs.readFileSync(path.join(this.s.dataDir, 'update-instance-id'), 'utf8').trim();
     if (poll.protocol !== 1 || poll.instance !== this.s.instance || poll.dataIdentity !== expected || poll.build?.mode !== this.s.mode) throw Error('Configured data directory, deployment mode or instance does not match the enrolled application');
     return poll;
   }
@@ -902,7 +743,7 @@ export class Controller {
     let previous: string;
     try {
       previous = await this.identifyCurrent();
-      const poll = await this.verifyInstance(previous);
+      const poll = await this.verifyInstance();
       if (handoff) {
         const { legacy, native } = handoff;
         const target = legacy.job.target;
@@ -944,7 +785,6 @@ export class Controller {
       // Persist BEFORE asking the candidate to load extensions or accept requests.
       this.journal.opened = true; this.journal.phase = 'opening'; this.save();
       await this.api('report', { id: job.id, state: 'opening' }); await this.api('open', {});
-      if (this.s.mode === 'compose') this.override(this.journal.target, false);
       atomic(path.join(this.s.stateDir, 'current.json'), { release: this.journal.target });
       this.journal.durations.outage = Date.now() - this.journal.outageAt;
       this.journal.durations.total = Date.now() - this.journal.startedAt;

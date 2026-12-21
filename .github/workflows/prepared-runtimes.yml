@@ -34,12 +34,6 @@ jobs:
           cp "$RUNNER_TEMP/prepared/updater/native-sweep.node" updater/native-sweep.node
           node --test test/native-retention.test.ts
           SWITCHBOARD_TEST_RUNTIME="$RUNNER_TEMP/prepared" node --test --test-name-pattern='desktop retention|restarted desktop controller' test/managed-updates.test.ts
-      - name: Package versioned Compose examples
-        run: |
-          version=$(node -p 'require("./package.json").version')
-          cp distribution/compose/.env.example distribution/compose/.env
-          sed -i '' "s/:latest/:$version/g" distribution/compose/.env
-          tar -czf "artifacts/switchboard-compose-$version-${{ matrix.arch }}.tar.gz" -C distribution compose
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with: {name: 'runtime-${{ matrix.arch }}', path: artifacts/}
       - if: inputs.publish
@@ -100,3 +94,25 @@ jobs:
       - if: inputs.publish
         env: {GH_TOKEN: '${{ github.token }}', REF: '${{ inputs.ref }}'}
         run: gh release upload "$env:REF" artifacts/* --clobber
+
+  compose-bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {ref: '${{ inputs.ref }}'}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with: {node-version: '24'}
+      - name: Package Compose files with a pinned image tag
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          mkdir -p artifacts/compose
+          cp distribution/compose/compose.yaml distribution/compose/README.md artifacts/compose/
+          printf 'COMPOSE_PROJECT_NAME=switchboard\nSWITCHBOARD_IMAGE=ghcr.io/tader/switchboard:%s\nSWITCHBOARD_PORT=8770\nSWITCHBOARD_PUBLIC_URL=http://127.0.0.1:8770\n' "$version" > artifacts/compose/.env
+          tar -czf "artifacts/switchboard-compose-$version.tar.gz" -C artifacts/compose .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: {name: compose-bundle, path: artifacts/switchboard-compose-*.tar.gz}
+      - if: inputs.publish
+        env: {GH_TOKEN: '${{ github.token }}', REF: '${{ inputs.ref }}'}
+        run: |
+          test "$REF" = "v$(node -p 'require("./package.json").version')"
+          gh release upload "$REF" artifacts/switchboard-compose-*.tar.gz --clobber

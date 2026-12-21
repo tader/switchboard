@@ -270,6 +270,9 @@ test('owned runtime advertises the versioned IPC, requires setup, and revokes in
     const remoteInfo = (await request(g, '/api/info')).json();
     assert.equal(remoteInfo.publicUrl, 'https://first.trycloudflare.com');
     assert.equal(remoteInfo.localManagement, false);
+    assert.equal(typeof remoteInfo.build.version, 'string');
+    assert.ok(['checkout', 'compose', 'runtime', 'unmanaged'].includes(remoteInfo.build.mode));
+    assert.equal(remoteInfo.build.platform, process.platform);
     assert.equal((await fetch(base + '/api/info').then(r => r.json()) as any).localManagement, true);
     assert.equal((await request(g, '/api/admin/updates', { headers: { cookie: localCookie } })).status, 404);
     assert.equal((await request(g, '/api/me', { headers: { cookie: localCookie } })).status, 401);

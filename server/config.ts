@@ -15,8 +15,9 @@ const publicUrl = (env.PUBLIC_URL ?? `http://localhost:${port}`).replace(/\/+$/,
 export const config = {
   /** Staged shared-contract implementation; disabled until adapters pass conformance. */
   sharedContracts: env.SHARED_CONTRACTS === '1',
-  /** Set only by a manager that invalidates previews before every restore. */
-  previewRoot: env.ACTIVITY_PREVIEW_ROOT,
+  compose: env.INSTALL_MODE === 'compose',
+  /** Compose prepares its named mount. Other installations require a manager's restore fence. */
+  previewRoot: env.INSTALL_MODE === 'compose' && env.ACTIVITY_PREVIEW_ROOT !== '/activity-previews' ? undefined : env.ACTIVITY_PREVIEW_ROOT,
   previewInstance: env.ACTIVITY_PREVIEW_INSTANCE,
   previewEpoch: env.ACTIVITY_PREVIEW_EPOCH,
   previewStoreId: env.ACTIVITY_PREVIEW_STORE_ID,

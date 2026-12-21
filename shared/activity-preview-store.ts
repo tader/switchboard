@@ -34,15 +34,28 @@ function owned<T>(root: string, excluded: string[], instance: string, operation:
 export function assertOwnedPreviewStore(root: string, excluded: string[], instance = canonical(excluded[0])): PreviewIdentity {
   return owned(root, excluded, instance, (_io, identity) => identity);
 }
-export function previewGeneration(root: string, excluded: string[], instance = canonical(excluded[0])) {
-  return owned(root, excluded, instance, (io, identity) => {
-    const state = JSON.parse(io.read('generation.json', 4096));
-    if (state.storeId !== identity.storeId || !/^[a-f0-9-]{36}$/.test(state.generation)) throw Error('Invalid preview generation');
-    return { ...state, identity } as { generation: string; retiring?: boolean; identity: PreviewIdentity };
-  });
+interface Generation { generation: string; retiring?: boolean; checkpoint?: string }
+function readGeneration(io: PreviewIO, identity: PreviewIdentity): Generation {
+  const state = JSON.parse(io.read('generation.json', 4096));
+  if (state.storeId !== identity.storeId || !/^[a-f0-9-]{36}$/.test(state.generation)) throw Error('Invalid preview generation');
+  return state;
 }
-function generationFile(io: PreviewIO, identity: PreviewIdentity, value: { generation: string; retiring?: boolean }) {
+export function previewGeneration(root: string, excluded: string[], instance = canonical(excluded[0])) {
+  return owned(root, excluded, instance, (io, identity) => ({ ...readGeneration(io, identity), identity }));
+}
+function generationFile(io: PreviewIO, identity: PreviewIdentity, value: Generation) {
   io.write('generation.tmp', 'generation.json', JSON.stringify({ ...value, storeId: identity.storeId }), true);
+}
+/** Advance only the verified, still active store. The rename and directory sync precede SQLite commit. */
+export function checkpointPreviews(root: string, excluded: string[], expected: ReturnType<typeof previewGeneration>) {
+  return owned(root, excluded, expected.identity.instance, (io, identity) => {
+    const state = readGeneration(io, identity);
+    if (identity.storeId !== expected.identity.storeId || state.retiring || state.generation !== expected.generation ||
+        state.checkpoint !== expected.checkpoint) throw Error('Preview checkpoint changed');
+    const checkpoint = randomUUID();
+    generationFile(io, identity, { generation: state.generation, checkpoint });
+    return checkpoint;
+  });
 }
 function recognized(name: string, identity: PreviewIdentity) {
   if (!(previewFilePattern.test(name) && name.startsWith('preview-' + identity.storeId + '-')) && name !== 'generation.tmp') throw Error('Unrecognized preview file');
@@ -107,8 +120,7 @@ export function openPreviewStore(root: string, excluded: string[], instance = ca
     const identity = identityIn(io, root, instance);
     if (creation.storeId && identity.storeId !== creation.storeId) throw Error('Preview creation binding changed');
     if (!io.exists('generation.json')) return retireIn(io, identity);
-    const state = JSON.parse(io.read('generation.json', 4096));
-    if (state.storeId !== identity.storeId || !/^[a-f0-9-]{36}$/.test(state.generation)) throw Error('Invalid preview generation');
+    const state = readGeneration(io, identity);
     return state.retiring ? retireIn(io, identity) : state.generation;
   });
 }
