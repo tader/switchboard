@@ -320,6 +320,7 @@ export interface ApiToken {
   createdAt: number;
   lastUsedAt: number | null;
   expiresAt: number | null;
+  refreshExpiresAt?: number | null;
   audience: string | null;
   clientName: string | null;
 }

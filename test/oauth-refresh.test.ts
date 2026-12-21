@@ -50,6 +50,10 @@ test('expiry and renewal preserve grant identity, current permissions and audien
   assert.ok(!JSON.stringify(stored).includes(issued.refresh_token));
   run('UPDATE api_tokens SET expires_at = 1 WHERE id = ?', issued.token_id);
   assert.equal(users.tokenUser(issued.access_token), undefined);
+  const [listed] = users.listTokens(issued.user.id);
+  assert.equal(listed.expiresAt, 1);
+  assert.equal(listed.refreshExpiresAt, stored.expires_at);
+  assert.ok(!JSON.stringify(listed).includes(stored.token_hash));
   users.updateToken(issued.user.id, issued.token_id, { connectionIds: [] });
   const next = await renew(issued, { resource });
   assert.equal(next.status, 200);
@@ -59,8 +63,11 @@ test('expiry and renewal preserve grant identity, current permissions and audien
   const authenticated = users.tokenUser(next.data.access_token)!;
   assert.equal(authenticated.token.audience, 'mcp');
   assert.deepEqual(authenticated.token.connectionIds, []);
-  assert.equal(users.listTokens(issued.user.id).length, 1);
   assert.equal((await renew(next.data)).status, 200);
+  run('UPDATE oauth_refresh_tokens SET expires_at = 123 WHERE token_id = ? AND consumed = 0', issued.token_id);
+  const tokens = users.listTokens(issued.user.id);
+  assert.equal(tokens.length, 1);
+  assert.equal(tokens[0].refreshExpiresAt, 123, 'show the expired replacement and ignore consumed tokens');
 });
 
 test('client, resource, scope and origin cannot be changed during refresh', async () => {
@@ -112,5 +119,6 @@ test('upgrade preserves existing non-expiring tokens and adds refresh storage', 
   initDb();
   assert.equal(one('PRAGMA user_version').user_version, version);
   assert.equal(users.tokenUser(legacy.secret)!.token.expiresAt, null);
+  assert.equal(users.listTokens(user.id)[0].refreshExpiresAt, null);
   assert.deepEqual(authorizationServerMetadata().grant_types_supported, ['authorization_code', 'refresh_token']);
 });

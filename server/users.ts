@@ -31,6 +31,7 @@ export interface ApiToken {
   createdAt: number;
   lastUsedAt: number | null;
   expiresAt: number | null;
+  refreshExpiresAt?: number | null;
   /** "mcp" for tokens an MCP client got through OAuth: only valid at /mcp. */
   audience: string | null;
   /** The app that got the token through OAuth, if any. */
@@ -244,12 +245,15 @@ const toToken = (r: any): ApiToken => ({
   createdAt: r.created_at,
   lastUsedAt: r.last_used_at,
   expiresAt: r.expires_at,
+  refreshExpiresAt: r.refresh_expires_at,
   audience: r.audience ?? null,
   clientName: r.client_name ?? null,
 });
 
 export function listTokens(userId: string): ApiToken[] {
-  return all('SELECT * FROM api_tokens WHERE user_id = ? ORDER BY created_at DESC', userId).map(toToken);
+  return all(`SELECT t.*, (SELECT MAX(r.expires_at) FROM oauth_refresh_tokens r
+    WHERE r.token_id = t.id AND r.consumed = 0) AS refresh_expires_at
+    FROM api_tokens t WHERE t.user_id = ? ORDER BY t.created_at DESC`, userId).map(toToken);
 }
 
 export function createToken(
