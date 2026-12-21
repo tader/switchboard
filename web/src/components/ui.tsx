@@ -6,7 +6,7 @@ import {
   useMemo, useSyncExternalStore, createContext, forwardRef, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { MessageSquarePlus, Check, ChevronDown, Copy, Eye, EyeOff, Loader2, X } from 'lucide-react';
+import { MessageSquarePlus, Check, ChevronDown, Copy, Eye, EyeOff, Loader2, Search, X } from 'lucide-react';
 import { copy, cx } from '../lib';
 
 export function Table({ children, label, layout = 'fixed' }: { children: ReactNode; label: string; layout?: 'fixed' | 'auto' }) {
@@ -403,7 +403,7 @@ export interface MenuItem {
 }
 
 export function Menu({
-  trigger, items, align = 'end', width = 208, block, footer,
+  trigger, items, align = 'end', width = 208, block, footer, search,
 }: {
   trigger: (props: { onClick: () => void; 'aria-expanded': boolean }) => ReactNode;
   items: (MenuItem | 'separator' | { heading: string })[];
@@ -413,6 +413,7 @@ export function Menu({
   block?: boolean;
   /** Read-only information below the menu actions. */
   footer?: ReactNode;
+  search?: { placeholder: string; value: string; onChange: (value: string) => void };
 }) {
   const [open, setOpen] = useState(false);
   const anchor = useRef<HTMLSpanElement>(null);
@@ -432,12 +433,15 @@ export function Menu({
 
   useEffect(() => {
     if (!open) return;
-    panel.current?.querySelector<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)')?.focus({ preventScroll: true });
+    const input = panel.current?.querySelector<HTMLInputElement>('input[type="search"]');
+    const first = panel.current?.querySelector<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)');
+    (input ?? first)?.focus({ preventScroll: true });
     const close = (e: MouseEvent) => {
       if (!panel.current?.contains(e.target as Node) && !anchor.current?.contains(e.target as Node)) setOpen(false);
     };
     const key = (e: KeyboardEvent) => {
       if (e.key === 'Escape') { setOpen(false); (anchor.current?.querySelector('button') as HTMLElement | null)?.focus(); return; }
+      if (input && e.target === input && !['ArrowDown', 'ArrowUp'].includes(e.key)) return;
       if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
       const buttons = Array.from(panel.current?.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)') ?? []);
       if (!buttons.length) return;
@@ -464,45 +468,68 @@ export function Menu({
   return (
     <>
       <span ref={anchor} className={block ? 'flex w-full' : 'inline-flex'}>
-        {trigger({ onClick: () => setOpen((o) => !o), 'aria-expanded': open })}
+        {trigger({ onClick: () => { if (!open) search?.onChange(''); setOpen((o) => !o); }, 'aria-expanded': open })}
       </span>
       {open &&
         createPortal(
           <div
             ref={panel}
-            role="menu"
             style={{ top: pos?.top ?? -9999, left: pos?.left ?? -9999, width }}
-            className="scrollbar-thin fixed z-50 max-h-[min(480px,70vh)] animate-pop overflow-y-auto rounded-xl bg-white p-1 shadow-lg ring-1 ring-zinc-200 dark:bg-zinc-900 dark:ring-zinc-800"
+            className="fixed z-50 flex max-h-[min(480px,70vh)] animate-pop flex-col rounded-xl bg-white p-1 shadow-lg ring-1 ring-zinc-200 dark:bg-zinc-900 dark:ring-zinc-800"
           >
-            {visible.map((item, i) =>
-              item === 'separator' ? (
-                <div key={i} className="my-1 h-px bg-zinc-100 dark:bg-zinc-800" />
-              ) : 'heading' in item ? (
-                <div key={i} className="px-2.5 pb-1 pt-2 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                  {item.heading}
-                </div>
-              ) : (
-                <button
-                  key={i}
-                  role="menuitem"
-                  type="button"
-                  disabled={item.disabled}
-                  onClick={() => {
-                    setOpen(false);
-                    item.onSelect();
+            {search && (
+              <div className="relative shrink-0 p-1">
+                <Search className="pointer-events-none absolute left-3.5 top-1/2 size-3.5 -translate-y-1/2 text-zinc-400" />
+                <Input
+                  type="search"
+                  aria-label={search.placeholder}
+                  placeholder={search.placeholder}
+                  className="h-8 pl-8 text-[13px]"
+                  value={search.value}
+                  onChange={(e) => {
+                    search.onChange(e.target.value);
+                    panel.current?.querySelector('[role="menu"]')?.scrollTo(0, 0);
                   }}
-                  className={cx(
-                    'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[13px] transition-colors disabled:opacity-50',
-                    item.danger
-                      ? 'text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-500/10'
-                      : 'text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-800',
-                  )}
-                >
-                  {item.icon && <span className="flex min-w-4 shrink-0 items-center justify-center [&>svg]:size-4 [&>svg]:opacity-70">{item.icon}</span>}
-                  <span className="min-w-0 flex-1 truncate">{item.label}</span>
-                </button>
-              ),
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                      panel.current?.querySelector<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)')?.click();
+                    }
+                  }}
+                />
+              </div>
             )}
+            {search && !visible.length && <div role="status" className="px-3 py-2 text-sm text-zinc-500">No matches</div>}
+            <div role="menu" className="scrollbar-thin overflow-y-auto">
+              {visible.map((item, i) =>
+                item === 'separator' ? (
+                  <div key={i} className="my-1 h-px bg-zinc-100 dark:bg-zinc-800" />
+                ) : 'heading' in item ? (
+                  <div key={i} className="px-2.5 pb-1 pt-2 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                    {item.heading}
+                  </div>
+                ) : (
+                  <button
+                    key={i}
+                    role="menuitem"
+                    type="button"
+                    disabled={item.disabled}
+                    onClick={() => {
+                      setOpen(false);
+                      item.onSelect();
+                    }}
+                    className={cx(
+                      'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[13px] transition-colors disabled:opacity-50',
+                      item.danger
+                        ? 'text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-500/10'
+                        : 'text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-800',
+                    )}
+                  >
+                    {item.icon && <span className="flex min-w-4 shrink-0 items-center justify-center [&>svg]:size-4 [&>svg]:opacity-70">{item.icon}</span>}
+                    <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                  </button>
+                ),
+              )}
+            </div>
             {footer && <div className="mt-1 border-t border-zinc-100 px-2.5 py-2 text-[11px] text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">{footer}</div>}
           </div>,
           document.body,
