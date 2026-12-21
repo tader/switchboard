@@ -384,6 +384,7 @@ export interface Info {
   localManagement?: boolean;
   publicUrl: string;
   callbackUrl: string;
+  build?: { version: string; mode: 'checkout' | 'compose' | 'runtime' | 'unmanaged'; platform: string };
 }
 
 export interface CatalogSource { name: string; repo: string; path: string; ref: string }

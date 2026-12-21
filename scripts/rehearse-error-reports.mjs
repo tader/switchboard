@@ -81,7 +81,6 @@ try {
         '/api/connect/recovery':
           mode === 'unmatched' ? null : { independent: mode === 'independent', connection: 'c', diagnostic: fixtures[mode] },
         '/api/admin/activity-retention': { hours: 4, capture: { available: true } },
-        '/api/admin/updates': { build: { mode: 'runtime', version: '1' }, job: { state: 'failed', error: 'CANARY' } },
         '/api/call': {
           status: 502,
           statusText: 'Bad gateway',
@@ -229,7 +228,6 @@ try {
     await check('pluginUpdate', '/admin/plugins', () => p.getByText('Check for updates', { exact: true }).click());
     await check('peerRow', '/peers?peers-navigation.peer=peer&peers-navigation.detail=received');
     await check('ca', '/admin/certificates');
-    await check('amber', '/admin/updates');
     await check('boundary', '/docs');
     await check('root', '/connections');
     await check('gateway', '/console', async () => {

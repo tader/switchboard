@@ -1,5 +1,7 @@
 # Activity output implementation and verification
 
+> Historical verification record. The Compose rehearsals below cover the former updater. The current app provisions its own preview volume and checks it against the database on startup.
+
 The shared Activity detail adds an on-demand selected-field JSON preview and an admin-only retention route. The default is four hours; request retention is independent. Read and status endpoints enforce full access, ownership, ready metadata, generation and deadline. Status returns no payload. A client renews every five seconds and anchors a maximum 15-second display grant to monotonic request-send time.
 
 Encrypted files and temporary files live in an isolated private root. Audit metadata, settings and transactional unlink queues remain in SQLite; database payloads never contain preview JSON or ciphertext. Each encrypted envelope binds owner, audit ID, capture ID and generation. In-flight capture also binds a per-request nonce and policy revision. A private marker binds each store to the installation, canonical location and random store ID. Cleanup removes only that store’s regular files and preserves unknown files. Updater state retains store history and an independent restore epoch, outside application backups. Restore advances that fence and retires previously bound stores before replacing data, even when current preview settings are missing or changed; interruption tombstones are reconciled before opening storage.
@@ -14,11 +16,11 @@ Encrypted files and temporary files live in an isolated private root. Audit meta
 - Checkout snapshot/rollback tests verify exclusion and retirement before restart. State-injection tests cover interrupted retirement and old metadata/ciphertext restoration across generation and numeric-ID reuse.
 - Headless system Chrome: real shared UI with synthetic data; reveal is on demand, client/connection-filtered Activity URLs, Enter/Space, Hide, Escape and focus return; legacy/omitted/expired states; failed load/Retry; close during a held reveal and late-response disposal; failed/hung status checks; page-hide clearing; two clients shorten and disable storage; Cancel-first confirmation and form validation. Inspected light desktop, dark 320 CSS px and 200% equivalent viewport/DPR captures. Measured new heading/helper text contrast against rendered dialog backgrounds.
 
-Reproducible helpers: scripts/rehearse-activity-output-ui.mjs (caller supplies Playwright and Chrome) and scripts/rehearse-activity-output-compose.py (requires local QA app/updater images). They create disposable synthetic instances and clean up their owned services.
+The UI helper remains reproducible with scripts/rehearse-activity-output-ui.mjs (caller supplies Playwright and Chrome). The Compose helper was removed with Compose updater support.
 
 ## Dependencies and limits
 
-Use a matching core, checkout launcher or Compose updater, and a plugin with an audited optional projection declaration. Reinstall checkout launchers so the shared storage module is present. Managed Compose requires the matching bundle/updater and distinct default-local named data, state and preview volumes. The distributed wrapper migrates retained settings, validates physical backing, provisions a bound private store and activates the application during normal up. Bind-mounted host Compose installations continue without capture.
+The original implementation used a matching core, checkout launcher or Compose updater, and a plugin with an audited optional projection declaration. Reinstall checkout launchers so the shared storage module is present.
 
 Native runtime capture is explicitly disabled: native installer backup/restore paths have not integrated generation retirement. No macOS or Windows installer source was changed, and native installer snapshots/embedded-host behavior were not runtime-verified. The shared UI was verified in macOS Chrome. Manual, unmanaged filesystem restores are outside the managed restore contract; keep capture disabled unless the writer is stopped and its isolated generation is retired before replacement.
 

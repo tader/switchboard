@@ -1,6 +1,7 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -22,17 +23,37 @@ const waitFor = async (fn: () => boolean | Promise<boolean>, ms = 12_000) => {
   throw new Error('timeout');
 };
 
-function launch(port: number, dataDir: string, extra: Record<string, string> = {}) {
+async function freePort() {
+  const probe = http.createServer();
+  probe.listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const port = (probe.address() as AddressInfo).port;
+  await new Promise<void>(resolve => probe.close(() => resolve()));
+  return port;
+}
+
+async function launch(dataDir: string, restartPort?: number) {
   installFixturePlugins(dataDir, ['shell-command']);
-  let output = '';
-  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'server/main.ts'], {
-    cwd: root,
-    env: { ...process.env, SWITCHBOARD_PORT: String(port), SWITCHBOARD_HOST: '127.0.0.1', SWITCHBOARD_PUBLIC_URL: `http://127.0.0.1:${port}`, SWITCHBOARD_DATA_DIR: dataDir, SWITCHBOARD_WATCH_PLUGINS: 'false', ...extra },
-  });
-  child.stdout!.on('data', (d) => output += d);
-  child.stderr!.on('data', (d) => output += d);
-  processes.push(child);
-  return { child, output: () => output };
+  for (let attempt = 1; ; attempt++) {
+    const port = restartPort ?? await freePort();
+    let output = '', closed = false;
+    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'server/main.ts'], {
+      cwd: root,
+      env: { ...process.env, SWITCHBOARD_PORT: String(port), SWITCHBOARD_HOST: '127.0.0.1', SWITCHBOARD_PUBLIC_URL: `http://127.0.0.1:${port}`, SWITCHBOARD_DATA_DIR: dataDir, SWITCHBOARD_WATCH_PLUGINS: 'false', SWITCHBOARD_UPDATE_CHECKS: 'false' },
+    });
+    processes.push(child);
+    child.stdout.on('data', d => output += d);
+    child.stderr.on('data', d => output += d);
+    child.once('close', () => { closed = true; });
+    await waitFor(() => closed || output.includes('Switchboard listening'));
+    if (!closed) return { child, port, invitation: output.match(/\/invite#(\S+)/)?.[1] };
+
+    // Another process can claim the port between probe and bind. Restarts must
+    // preserve the address stored by other peers. Never log the setup URL.
+    const code = output.match(/\bcode: '([A-Z0-9_]+)'/)?.[1];
+    if (!restartPort && code === 'EADDRINUSE' && attempt < 3) continue;
+    throw new Error(`${path.basename(dataDir)} exited before listening on port ${port} (${code ?? child.signalCode ?? child.exitCode})`);
+  }
 }
 
 after(() => {
@@ -70,13 +91,10 @@ test('a real peer keeps credentials local and executes a per-user connection', a
   await new Promise<void>((resolve) => provider!.listen(0, '127.0.0.1', resolve));
   const peerUrl = `http://127.0.0.1:${(provider.address() as AddressInfo).port}`;
 
-  const centralPort = 31000 + Math.floor(Math.random() * 2000);
-  const peerPort = centralPort + 3000;
-  const centralUrl = `http://127.0.0.1:${centralPort}`;
   const centralDir = path.join(scratch, 'central');
   const peerDir = path.join(scratch, 'peer');
-  const central = launch(centralPort, centralDir);
-  await waitFor(() => central.output().includes('Switchboard listening'));
+  const central = await launch(centralDir);
+  const centralUrl = `http://127.0.0.1:${central.port}`;
 
   let cookie = '';
   const request = async (method: string, pathname: string, body?: unknown) => {
@@ -91,8 +109,8 @@ test('a real peer keeps credentials local and executes a per-user connection', a
     return { status: response.status, data: text ? JSON.parse(text) : null };
   };
 
-  const invitation = central.output().match(/\/invite#(\S+)/)?.[1];
-  assert.ok(invitation, central.output());
+  const invitation = central.invitation;
+  assert.ok(invitation);
   assert.equal((await request('POST', '/api/auth/invite', { token: invitation, password: 'central password' })).status, 200);
   const me = (await request('GET', '/api/me')).data;
   // Shell commands work locally before any peer is configured.
@@ -107,8 +125,8 @@ test('a real peer keeps credentials local and executes a per-user connection', a
   const enrolled = await request('POST', '/api/admin/peers', { name: 'Test laptop', ownerUserId: me.id });
   assert.equal(enrolled.status, 201, JSON.stringify(enrolled.data));
 
-  const peer = launch(peerPort, peerDir);
-  await waitFor(() => peer.output().includes('Switchboard listening'));
+  const peer = await launch(peerDir);
+  const peerPort = peer.port;
   let peerCookie = '';
   const peerRequest = async (method: string, pathname: string, body?: unknown) => {
     const response = await fetch(`http://127.0.0.1:${peerPort}${pathname}`, {
@@ -121,8 +139,8 @@ test('a real peer keeps credentials local and executes a per-user connection', a
     const text = await response.text();
     return { status: response.status, data: text ? JSON.parse(text) : null };
   };
-  const peerInvitation = peer.output().match(/\/invite#(\S+)/)?.[1];
-  assert.ok(peerInvitation, peer.output());
+  const peerInvitation = peer.invitation;
+  assert.ok(peerInvitation);
   assert.equal((await peerRequest('POST', '/api/auth/invite', { token: peerInvitation, password: 'peer password' })).status, 200);
   assert.equal((await peerRequest('POST', '/api/admin/peers', { direction: 'outgoing', name: 'Peer Switchboard', url: centralUrl, token: enrolled.data.token })).status, 201);
   assert.equal((await peerRequest('PUT', '/api/admin/plugins/shell-command/settings', { enabled: true })).status, 200);
@@ -336,9 +354,8 @@ test('a real peer keeps credentials local and executes a per-user connection', a
   assert.equal(resharedHandle.canRemove, false);
 
   // A second peer receives a different selection, independently of the first.
-  const secondPort = centralPort + 6000;
-  const second = launch(secondPort, path.join(scratch, 'second-peer'));
-  await waitFor(() => second.output().includes('Switchboard listening'));
+  const second = await launch(path.join(scratch, 'second-peer'));
+  const secondPort = second.port;
   let secondCookie = '';
   const secondRequest = async (method: string, pathname: string, body?: unknown) => {
     const r = await fetch(`http://127.0.0.1:${secondPort}${pathname}`, { method,
@@ -347,7 +364,8 @@ test('a real peer keeps credentials local and executes a per-user connection', a
     if (r.headers.get('set-cookie')) secondCookie = r.headers.get('set-cookie')!.split(';')[0];
     return { status: r.status, data: await r.json() };
   };
-  const secondInvite = second.output().match(/\/invite#(\S+)/)?.[1];
+  const secondInvite = second.invitation;
+  assert.ok(secondInvite);
   assert.equal((await secondRequest('POST', '/api/auth/invite', { token: secondInvite, password: 'second password' })).status, 200);
   const secondMe = (await secondRequest('GET', '/api/me')).data;
   const secondDevice = (await secondRequest('POST', '/api/admin/peers', { name: 'Direct peer', ownerUserId: secondMe.id })).data;
@@ -422,12 +440,10 @@ test('a real peer keeps credentials local and executes a per-user connection', a
   assert.equal((await readHandle()).peer.connectionName, 'remote-renamed');
   assert.equal((await request('PATCH', `/api/connections/${handleId}`, { name: 'persisted-local' })).status, 200);
   await new Promise<void>(resolve => { central.child.once('exit', () => resolve()); central.child.kill(); });
-  const restarted = launch(centralPort, centralDir);
-  await waitFor(() => restarted.output().includes('Switchboard listening'));
+  await launch(centralDir, central.port);
   assert.equal((await readHandle()).name, 'persisted-local');
   assert.equal((await readHandle()).peer.connectionName, 'remote-renamed');
-  const restartedPeer = launch(peerPort, peerDir);
-  await waitFor(() => restartedPeer.output().includes('Switchboard listening'));
+  await launch(peerDir, peerPort);
   await waitFor(async () => (await readHandle()).peer.online, 35_000);
   assert.equal((await readHandle()).name, 'persisted-local');
   assert.equal((await request('POST', `/api/calls/${savedRemote.data.id}/run`, {})).data.contents[0].text, 'Peer note');

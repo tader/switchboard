@@ -11,13 +11,11 @@ import { Controller, atomic, type Settings } from '../updater/engine.ts';
 const target = { version: '1.1.0', baseRevision: 'a'.repeat(40), revision: 'b'.repeat(40), protocol: 1, channel: 'stable', notes: '', url: 'https://example.com/release' };
 
 // Run the production polling entry point, not a direct execute() invocation.
-async function fixture(t: any, options: { cancel?: boolean; missingFile?: boolean; rejectFirstReport?: boolean } = {}) {
+async function fixture(t: any, options: { cancel?: boolean; rejectFirstReport?: boolean } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'updater-loop-'));
-  const stateDir = path.join(dir, 'state'); fs.mkdirSync(stateDir);
-  const file = path.join(dir, 'compose.yaml');
-  if (!options.missingFile) fs.writeFileSync(file, 'services: {}');
-  const trace = path.join(dir, 'docker-calls');
-  fs.writeFileSync(path.join(dir, 'docker'), `#!/bin/sh\necho called >> '${trace}'\necho synthetic-subprocess-secret >&2\nexit 1\n`, { mode: 0o700 });
+  const stateDir = path.join(dir, 'state'), dataDir = path.join(dir, 'data'); fs.mkdirSync(stateDir); fs.mkdirSync(dataDir);
+  const trace = path.join(dir, 'host-calls');
+  for (const name of ['git', 'npm']) fs.writeFileSync(path.join(dir, name), `#!/bin/sh\necho called >> '${trace}'\necho synthetic-subprocess-secret >&2\nexit 1\n`, { mode: 0o700 });
   const reports: any[] = []; let rejected = false;
   const job = { id: 'synthetic-job', state: 'queued', target, cancel: options.cancel, createdAt: Date.now() };
   const server = http.createServer(async (req, res) => {
@@ -31,7 +29,7 @@ async function fixture(t: any, options: { cancel?: boolean; missingFile?: boolea
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   const port = (server.address() as any).port;
-  const settings: Settings = { instance: 'synthetic', mode: 'compose', dataDir: path.join(dir, 'data'), stateDir, appUrl: `http://127.0.0.1:${port}`, token: 'synthetic-updater-token', env: {}, compose: { directory: dir, files: [file], project: 'synthetic', service: 'app' } };
+  const settings: Settings = { instance: 'synthetic', mode: 'checkout', dataDir, stateDir, initialRelease: path.join(dir, 'release'), appUrl: `http://127.0.0.1:${port}`, token: 'synthetic-updater-token', env: {} };
   const config = path.join(dir, 'settings.json'); atomic(config, settings);
   const child = spawn(process.execPath, ['updater/main.ts', 'run', config], { cwd: path.resolve('.'), env: { ...process.env, PATH: `${dir}${path.delimiter}${process.env.PATH}` }, stdio: ['ignore', 'pipe', 'pipe'] });
   let output = ''; child.stdout.on('data', b => { output += b; }); child.stderr.on('data', b => { output += b; });
@@ -44,10 +42,10 @@ async function fixture(t: any, options: { cancel?: boolean; missingFile?: boolea
   return { dir, stateDir, reports, trace, job, until, output: () => output };
 }
 
-test('real updater loop reports failed Compose preflight without deployment or subprocess disclosure', async t => {
+test('real updater loop reports failed identity preflight without deployment or subprocess disclosure', async t => {
   const f = await fixture(t); await f.until(() => f.job.state === 'failed');
   assert.deepEqual(f.reports.map(r => [r.state, r.reason]), [['failed', 'preflight']]);
-  assert.equal(fs.readFileSync(f.trace, 'utf8').trim(), 'called');
+  assert.ok(!fs.existsSync(f.trace));
   assert.ok(!fs.existsSync(path.join(f.stateDir, 'journal.json')));
   const diagnostic = path.join(f.stateDir, 'last-preflight-error.json');
   assert.equal(fs.statSync(diagnostic).mode & 0o777, 0o600);
@@ -55,17 +53,17 @@ test('real updater loop reports failed Compose preflight without deployment or s
   assert.ok(!f.output().includes('synthetic-subprocess-secret'));
   assert.ok(!fs.readFileSync(diagnostic, 'utf8').includes('synthetic-subprocess-secret'));
 });
-test('real updater acknowledges queued cancellation without accessing Docker or Compose files', async t => {
-  const f = await fixture(t, { cancel: true, missingFile: true }); await f.until(() => f.job.state === 'cancelled');
+test('real updater acknowledges queued cancellation without running deployment commands', async t => {
+  const f = await fixture(t, { cancel: true }); await f.until(() => f.job.state === 'cancelled');
   assert.deepEqual(f.reports.map(r => r.state), ['cancelled']);
   assert.ok(!fs.existsSync(f.trace)); assert.ok(!fs.existsSync(path.join(f.stateDir, 'journal.json')));
 });
-test('real updater records missing bundle mount and retries only failure reporting after API outage', async t => {
-  const f = await fixture(t, { missingFile: true, rejectFirstReport: true }); await f.until(() => f.job.state === 'failed');
+test('real updater records missing data identity and retries only failure reporting after API outage', async t => {
+  const f = await fixture(t, { rejectFirstReport: true }); await f.until(() => f.job.state === 'failed');
   assert.deepEqual(f.reports.map(r => r.state), ['failed', 'failed']);
   assert.ok(!fs.existsSync(f.trace));
   const diagnostic = JSON.parse(fs.readFileSync(path.join(f.stateDir, 'last-preflight-error.json'), 'utf8'));
-  assert.match(diagnostic.reason, /mount the complete bundle/);
+  assert.match(diagnostic.reason, /update-instance-id/);
   assert.equal(f.output().split('Updater preflight failed').length - 1, 1);
 });
 test('idle polling with no journal and no job succeeds', async () => {

@@ -17,7 +17,7 @@ export const lifecycle = { state: process.env.SWITCHBOARD_START_GATED === '1' ? 
 const file = () => path.join(config.dataDir, 'update-control.json');
 const hash = (s: string) => createHash('sha256').update(s).digest('hex');
 export interface Job { id: string; target: Target; state: string; createdAt: number; cancel?: boolean; error?: string; durations?: Record<string, number> }
-interface State { channel?: Channel; enrollment?: { hash: string; expires: number }; tokenHash?: string; paired?: { instance: string; mode: string; protocol: number; seen: number; sourceBuild?: boolean }; checkedAt?: number; attemptedAt?: number; target?: Target; error?: string; job?: Job }
+interface State { channel?: Channel; enrollment?: { hash: string; expires: number }; tokenHash?: string; paired?: { instance: string; mode: string; protocol: number; seen: number }; checkedAt?: number; attemptedAt?: number; target?: Target; error?: string; job?: Job }
 function channelFor(build: Build, saved?: Channel): Channel {
   if (build.mode === 'runtime') return 'stable';
   return saved ?? (isDevelopmentVersion(build.version) ? 'development' : 'stable');
@@ -62,7 +62,7 @@ async function check(force = false) {
     const build = runningBuild();
     const channel = channelFor(build, s.channel);
     try {
-      const selected = await selectTarget(channel, build.mode, fetch, s.paired?.sourceBuild);
+      const selected = await selectTarget(channel, build.mode, fetch);
       const target = await bindTarget(build, selected);
       const now = Date.now();
       write({ ...read(), channel, target, checkedAt: now, attemptedAt: now, error: undefined });
@@ -77,7 +77,7 @@ export const updates = new Hono<Env>();
 updates.use('*', requireUser, requireAdmin);
 updates.get('/', c => {
   const s = read(), build = runningBuild();
-  return c.json({ build, channel: channelFor(build, s.channel), checkedAt: s.checkedAt, error: s.error, target: s.target, eligible: !!s.target && eligible(build, s.target), paired: !!s.paired && s.paired.protocol === protocol && Date.now() - s.paired.seen < 30_000 && s.paired.mode === build.mode, job: s.job });
+  return c.json({ build, channel: channelFor(build, s.channel), checkedAt: s.checkedAt, error: s.error, target: s.target, eligible: !!s.target && eligible(build, s.target), paired: build.mode !== 'compose' && !!s.paired && s.paired.protocol === protocol && Date.now() - s.paired.seen < 30_000 && s.paired.mode === build.mode, job: build.mode === 'compose' ? undefined : s.job });
 });
 updates.post('/check', async c => { await check(true); return c.json({ ok: true }); });
 updates.put('/channel', async c => {
@@ -93,28 +93,35 @@ updates.put('/channel', async c => {
   return c.json({ ok: true });
 });
 updates.post('/enrollment', c => {
+  if (runningBuild().mode === 'compose') throw new HttpError(409, 'Update the Docker image tag in your .env file instead');
   const s = read(); if (s.job && !terminal(s.job.state)) throw new HttpError(409, 'An upgrade is active');
   const code = randomBytes(32).toString('base64url'); write({ ...s, enrollment: { hash: hash(code), expires: Date.now() + 600_000 } }); return c.json({ code, expiresAt: Date.now() + 600_000 });
 });
-updates.delete('/enrollment', c => { const s = read(); if (s.job && !terminal(s.job.state)) throw new HttpError(409, 'An upgrade is active'); delete s.tokenHash; delete s.paired; delete s.enrollment; write(s); return c.json({ ok: true }); });
+updates.delete('/enrollment', c => { if (runningBuild().mode === 'compose') throw new HttpError(409, 'Docker Compose installations do not use an updater'); const s = read(); if (s.job && !terminal(s.job.state)) throw new HttpError(409, 'An upgrade is active'); delete s.tokenHash; delete s.paired; delete s.enrollment; write(s); return c.json({ ok: true }); });
 export function terminal(state: string) { return ['succeeded', 'rolled-back', 'failed', 'recovery-required', 'cancelled'].includes(state); }
 updates.post('/jobs', c => {
   const s = read(), build = runningBuild();
+  if (build.mode === 'compose') throw new HttpError(409, 'Update the Docker image tag in your .env file instead');
+  if (build.mode === 'runtime') throw new HttpError(409, 'Use the desktop helper to install server updates');
   if (s.job && !terminal(s.job.state)) throw new HttpError(409, 'An upgrade is already active');
   if (!s.paired || s.paired.protocol !== protocol || s.paired.mode !== build.mode || Date.now() - s.paired.seen > 30_000) throw new HttpError(409, 'A compatible updater must be online');
   if (s.job?.state === 'recovery-required') throw new HttpError(409, 'Owner recovery is required before another upgrade');
   if (!s.target || !s.checkedAt || Date.now() - s.checkedAt > 86400_000 || !eligible(build, s.target)) throw new HttpError(409, 'No verified upgrade is available for this build');
   s.job = queue(s.target); write(s); return c.json(s.job, 202);
 });
-updates.post('/jobs/cancel', c => { const s = read(); if (!s.job || !['queued', 'preparing'].includes(s.job.state)) throw new HttpError(409, 'Cutover has started; cancellation is unavailable'); s.job.cancel = true; if (s.job.state === 'queued') s.job.state = 'cancelled'; write(s); return c.json({ ok: true }); });
+updates.post('/jobs/cancel', c => { const mode = runningBuild().mode; if (mode === 'compose') throw new HttpError(409, 'Docker Compose installations do not use managed updates'); if (mode === 'runtime') throw new HttpError(409, 'Use the desktop helper to manage server updates'); const s = read(); if (!s.job || !['queued', 'preparing'].includes(s.job.state)) throw new HttpError(409, 'Cutover has started; cancellation is unavailable'); s.job.cancel = true; if (s.job.state === 'queued') s.job.state = 'cancelled'; write(s); return c.json({ ok: true }); });
 
 // Dedicated credentials are never accepted by normal application authentication.
 export const updaterApi = new Hono();
+updaterApi.use('*', async (c, next) => {
+  if (runningBuild().mode === 'compose') throw new HttpError(410, 'Docker Compose installations do not support managed updates');
+  await next();
+});
 updaterApi.post('/enroll', async c => {
-  const { code, instance, mode, sourceBuild, protocol: version } = await c.req.json(); const s = read();
+  const { code, instance, mode, protocol: version } = await c.req.json(); const s = read();
   if (typeof code !== 'string' || !s.enrollment || s.enrollment.expires < Date.now() || hash(code) !== s.enrollment.hash) throw new HttpError(401, 'Invalid or expired enrollment');
-  if (version !== protocol || typeof instance !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(instance) || !['checkout', 'compose', 'runtime'].includes(mode)) throw new HttpError(400, 'Incompatible updater');
-  const token = `swbu_${randomBytes(32).toString('base64url')}`; delete s.enrollment; s.tokenHash = hash(token); s.paired = { instance, mode, protocol, sourceBuild: sourceBuild === true, seen: Date.now() }; write(s); return c.json({ token });
+  if (version !== protocol || typeof instance !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(instance) || !['checkout', 'runtime'].includes(mode)) throw new HttpError(400, 'Incompatible updater');
+  const token = `swbu_${randomBytes(32).toString('base64url')}`; delete s.enrollment; s.tokenHash = hash(token); s.paired = { instance, mode, protocol, seen: Date.now() }; write(s); return c.json({ token });
 });
 updaterApi.use('*', async (c, next) => {
   const token = c.req.header('authorization')?.replace(/^Bearer /, ''), s = read();

@@ -61,7 +61,9 @@ export function withPreviewIO<T>(root: string, create: boolean, operation: (io: 
       const dir = fs.openSync(root, 'r'); try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
     },
     write(temp, target, value, replace = false) {
-      const fd = fs.openSync(location(temp), fs.constants.O_WRONLY | fs.constants.O_CREAT | (replace ? fs.constants.O_TRUNC : fs.constants.O_EXCL) | fs.constants.O_NOFOLLOW, 0o600);
+      // Discard a stale staging file by name. Truncating it could alter a hard-linked file.
+      if (replace) io.remove(temp);
+      const fd = fs.openSync(location(temp), fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
       try { fs.writeFileSync(fd, value); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
       fs.renameSync(location(temp), location(target));
       const dir = fs.openSync(root, 'r'); try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { config } from './config.ts';
+import { checkpointBatch, openComposePreviews } from './compose-previews.ts';
 import { all, db, one, run } from './db.ts';
 import { encrypt, decrypt } from './crypto.ts';
 import { badRequest, notFound, HttpError } from './http.ts';
@@ -10,19 +11,25 @@ import { openPreviewStore, syncDirectory, previewGeneration, removePreviewFile, 
 
 export const OUTPUT_LIMIT = 16 * 1024;
 export const OUTPUT_INPUT_LIMIT = 1024 * 1024;
-let store: { root: string; generation: string; excluded: string[]; instance: string; storeId: string } | undefined;
+let store: { root: string; generation: string; excluded: string[]; instance: string; storeId: string;
+  verify?: (current: ReturnType<typeof previewGeneration>) => void } | undefined;
 const policyKey = 'activity-output-retention';
 export function outputPolicy(): { hours: number; revision: number } {
   return JSON.parse(one('SELECT value FROM instance_settings WHERE key = ?', policyKey)?.value ?? '{"hours":4,"revision":0}');
 }
 function transaction<T>(f: () => T): T {
   db.exec('BEGIN IMMEDIATE');
-  try { const r = f(); db.exec('COMMIT'); return r; } catch (e) { db.exec('ROLLBACK'); throw e; }
+  try { const r = checkpointBatch(f); db.exec('COMMIT'); return r; } catch (e) { db.exec('ROLLBACK'); throw e; }
 }
 export function initOutputStore() {
   store = undefined;
-  if (!config.previewRoot || !config.previewRestoreSafe || !config.previewInstance || !config.previewEpoch || !config.previewStoreId) return;
   try {
+    if (config.compose) {
+      store = openComposePreviews(config.previewRoot, [config.dataDir, config.root]);
+      if (store) sweepOutputs();
+      return;
+    }
+    if (!config.previewRoot || !config.previewRestoreSafe || !config.previewInstance || !config.previewEpoch || !config.previewStoreId) return;
     const excluded = [config.dataDir, config.root, ...JSON.parse(config.previewExcludedRoots ?? '[]')];
     if (assertOwnedPreviewStore(config.previewRoot, excluded, config.previewInstance).storeId !== config.previewStoreId) throw Error('Preview store binding changed');
     openPreviewStore(config.previewRoot, excluded, config.previewInstance);
@@ -38,15 +45,20 @@ function fencedGeneration(generation: string) {
 function file(capture: string) {
   if (!store || !/^[a-f0-9-]{36}$/.test(capture)) throw Error('Preview storage unavailable');
   const state = previewGeneration(store.root, store.excluded, store.instance);
-  if (state.retiring || fencedGeneration(state.generation) !== store.generation || state.identity.storeId !== store.storeId) throw Error('Preview generation retired');
+  if (store.verify) store.verify(state);
+  else if (state.retiring || fencedGeneration(state.generation) !== store.generation || state.identity.storeId !== store.storeId) throw Error('Preview generation retired');
   return path.join(store.root, 'preview-' + store.storeId + '-' + capture + '.enc');
 }
 /** The startup and minute-timer path share recovery: no process restart is needed. */
 export function maintainOutputs() {
   if (!store) { initOutputStore(); if (!store) sweepOutputs(); return; }
-  try { sweepOutputs(); } catch { store = undefined; }
+  try { sweepOutputs(); } catch {
+    store = undefined;
+    if (config.compose) initOutputStore();
+  }
 }
 export function sweepOutputs(time = Date.now()) {
+  if (store?.verify) store.verify(previewGeneration(store.root, store.excluded, store.instance));
   transaction(() => {
     run("UPDATE audit_log SET output_state = 'expired' WHERE id IN (SELECT audit_id FROM audit_outputs WHERE expires_at <= ?)", time);
     run('DELETE FROM audit_outputs WHERE expires_at <= ?', time);
@@ -76,7 +88,7 @@ export function sweepOutputs(time = Date.now()) {
   syncDirectory(store.root);
 }
 export function outputCaptureAvailability(): { available: boolean; reason: 'ready' | 'restore-unsupported' | 'not-provisioned' | 'storage-unavailable' } {
-  if (!config.previewRestoreSafe || !config.previewInstance || !config.previewEpoch || !config.previewStoreId) return { available: false, reason: 'restore-unsupported' };
+  if (!config.compose && (!config.previewRestoreSafe || !config.previewInstance || !config.previewEpoch || !config.previewStoreId)) return { available: false, reason: 'restore-unsupported' };
   if (!config.previewRoot) return { available: false, reason: 'not-provisioned' };
   if (!store) return { available: false, reason: 'storage-unavailable' };
   try {
@@ -87,7 +99,7 @@ export function outputCaptureAvailability(): { available: boolean; reason: 'read
 }
 function retentionRevision(policy: ReturnType<typeof outputPolicy>) {
   // Include value and the external restore epoch: a restored numeric revision is not a fresh approval.
-  return createHash('sha256').update(JSON.stringify({ ...policy, epoch: config.previewEpoch })).digest('hex');
+  return createHash('sha256').update(JSON.stringify({ ...policy, epoch: config.compose ? store?.generation : config.previewEpoch })).digest('hex');
 }
 export function outputRetentionSettings() {
   const policy = outputPolicy();
@@ -326,6 +338,7 @@ export function beginOutputCapture(id: number, owner: string, secrets: OutputSec
       return transaction(() => {
         if (outputPolicy().revision !== policy.revision || !one('SELECT 1 FROM audit_log WHERE id = ? AND user_id = ? AND output_nonce = ?', id, owner, nonce)) return false;
         run('INSERT INTO audit_outputs VALUES(?,?,?,?,?)', id, captureId, generation, capturedAt, capturedAt + policy.hours * 3600_000);
+        if (store?.verify) store.verify(previewGeneration(store.root, store.excluded, store.instance));
         run("UPDATE audit_log SET output_state = 'captured' WHERE id = ? AND user_id = ?", id, owner);
         return true;
       });

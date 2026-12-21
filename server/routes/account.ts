@@ -9,10 +9,19 @@ import { verifyPassword } from '../crypto.ts';
 import { one } from '../db.ts';
 import { type AccessInput, checkAccess, deleteClientRole, listClientRoles, saveClientRole } from '../client-roles.ts';
 import { callbackUrl, config } from '../config.ts';
+import { runningBuild } from '../updates/releases.ts';
 
 export const account = new Hono<Env>();
 
-account.get('/info', (c) => c.json({ publicUrl: config.publicUrl, callbackUrl: callbackUrl(), localManagement: !requestOrigin.getStore() }));
+account.get('/info', (c) => {
+  const build = runningBuild();
+  return c.json({
+    publicUrl: config.publicUrl,
+    callbackUrl: callbackUrl(),
+    localManagement: !requestOrigin.getStore(),
+    build: { version: build.version, mode: build.mode, platform: process.platform },
+  });
+});
 
 account.post('/auth/login', requireBrowserOrigin, async (c) => {
   const { username, password } = await c.req.json<{ username?: string; password?: string }>();

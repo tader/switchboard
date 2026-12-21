@@ -68,7 +68,6 @@ jobs:
       - if: matrix.arch == 'amd64' && !inputs.validated
         run: npm run typecheck && npm test
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        id: builder
       - name: Choose immutable revision and release tags
         id: meta
         env:
@@ -91,41 +90,9 @@ jobs:
             org.opencontainers.image.version=${{ steps.meta.outputs.version }}
           cache-from: type=gha,scope=app-${{ matrix.arch }}
           cache-to: type=gha,scope=app-${{ matrix.arch }},mode=max
-      - name: Build updater once for the native architecture
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
-        with:
-          context: .
-          file: updater/Dockerfile
-          platforms: linux/${{ matrix.arch }}
-          load: true
-          tags: switchboard-updater:desktop-test
-          cache-from: type=gha,scope=updater-${{ matrix.arch }}
-          cache-to: type=gha,scope=updater-${{ matrix.arch }},mode=max
-      - name: Check application persistence and updater on both architectures
+      - name: Check application persistence on both architectures
         run: |
           bash .github/scripts/docker-smoke.sh
-          docker run --rm --entrypoint node switchboard-updater:desktop-test --input-type=module -e "await import('./updater/engine.ts')"
-          docker run --rm --entrypoint docker switchboard-updater:desktop-test --version
-          docker run --rm --entrypoint docker switchboard-updater:desktop-test compose version
-      - name: Rehearse both managed Compose variants using the same build cache
-        if: matrix.arch == 'amd64'
-        env:
-          BUILDX_BUILDER: ${{ steps.builder.outputs.name }}
-        run: |
-          docker tag switchboard:smoke switchboard:desktop-test
-          docker build --load --build-arg SWITCHBOARD_REVISION=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb -t switchboard:desktop-candidate .
-          python3 scripts/rehearse-compose-manager.py --variant image > "$RUNNER_TEMP/compose-image.log" 2>&1 &
-          image_pid=$!
-          python3 scripts/rehearse-compose-manager.py --variant source > "$RUNNER_TEMP/compose-source.log" 2>&1 &
-          source_pid=$!
-          docker tag switchboard:smoke switchboard:polling-test
-          docker tag switchboard-updater:desktop-test switchboard-updater:polling-test
-          python3 scripts/rehearse-updater-polling.py > "$RUNNER_TEMP/updater-polling.log" 2>&1 &
-          polling_pid=$!
-          result=0
-          for child in "$image_pid" "$source_pid" "$polling_pid"; do wait "$child" || result=1; done
-          cat "$RUNNER_TEMP/compose-image.log" "$RUNNER_TEMP/compose-source.log" "$RUNNER_TEMP/updater-polling.log"
-          exit "$result"
       - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         if: inputs.publish != false
         with:
@@ -147,26 +114,14 @@ jobs:
             org.opencontainers.image.revision=${{ steps.meta.outputs.sha }}
             org.opencontainers.image.version=${{ steps.meta.outputs.version }}
           outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
-      - name: Push tested updater by digest
-        if: inputs.publish != false
-        id: updater
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
-        with:
-          context: .
-          file: updater/Dockerfile
-          platforms: linux/${{ matrix.arch }}
-          outputs: type=image,name=ghcr.io/${{ github.repository }}-updater,push-by-digest=true,name-canonical=true,push=true
       - name: Record matching image digests
         if: inputs.publish != false
         env:
           APP_DIGEST: ${{ steps.app.outputs.digest }}
-          UPDATER_DIGEST: ${{ steps.updater.outputs.digest }}
         run: |
-          mkdir -p "$RUNNER_TEMP/digests/app" "$RUNNER_TEMP/digests/updater"
+          mkdir -p "$RUNNER_TEMP/digests/app"
           [[ "$APP_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
-          [[ "$UPDATER_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
           touch "$RUNNER_TEMP/digests/app/${APP_DIGEST#sha256:}"
-          touch "$RUNNER_TEMP/digests/updater/${UPDATER_DIGEST#sha256:}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: inputs.publish != false
         with:
@@ -174,8 +129,7 @@ jobs:
           path: ${{ runner.temp }}/digests
           retention-days: 1
           overwrite: true
-  # Preserve the required "image / build" check. It cannot pass when either
-  # architecture, smoke check, Compose rehearsal or publication fails.
+  # Preserve the required "image / build" check for both architectures and smoke tests.
   build:
     needs: [source, native]
     if: always()
@@ -223,7 +177,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: Assemble tested multi-platform application and updater manifests
+      - name: Assemble tested multi-platform application manifest
         if: inputs.publish != false
         env:
           GH_TOKEN: ${{ github.token }}

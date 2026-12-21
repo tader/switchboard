@@ -3,7 +3,6 @@ import { PageBoundary } from './components/PageBoundary';
 import { ActivityRetention } from './pages/ActivityRetention';
 import { ConnectionPolicies } from './pages/ConnectionPolicies';
 import { Certificates } from './pages/Certificates';
-import { Updates } from './pages/Updates';
 import { Credentials } from './pages/Credentials';
 import { Suspense, lazy, useEffect, useState } from 'react';
 
@@ -100,7 +99,6 @@ export function App() {
           <Route path="/admin/peers" element={<Navigate to={`/peers${loc.search}`} replace />} />
           {admin && <Route path="/admin/plugins" element={<Plugins />} />}
           {admin && <Route path="/admin/plugins/:pluginId/connections/:serviceId/policies" element={<ConnectionPolicies />} />}
-          {admin && info.localManagement !== false && <Route path="/admin/updates" element={<Updates />} />}
           {admin && <Route path="/admin/certificates" element={<Certificates />} />}
           {admin && <Route path="/admin/activity-retention" element={<ActivityRetention />} />}
           {admin && <Route path="/admin/users" element={<Users />} />}

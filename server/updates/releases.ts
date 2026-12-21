@@ -5,10 +5,9 @@ import semver from 'semver';
 import { config } from '../config.ts';
 
 export const UPSTREAM = 'tader/switchboard';
-export const IMAGE = `ghcr.io/${UPSTREAM}`;
 export type Channel = 'stable' | 'development';
 export interface Build { version: string; revision: string | null; mode: 'checkout' | 'compose' | 'runtime' | 'unmanaged'; custom: boolean }
-export interface Target { version: string; revision: string; channel: Channel | 'validated-main'; notes: string; url: string; baseRevision?: string; protocol: 1; image?: string; runtime?: { origin: string; version: string; revision: string; protocol: number; platform: string; arch: string; archive: string; sha256: string } }
+export interface Target { version: string; revision: string; channel: Channel | 'validated-main'; notes: string; url: string; baseRevision?: string; protocol: 1; runtime?: { origin: string; version: string; revision: string; protocol: number; platform: string; arch: string; archive: string; sha256: string } }
 function detectBuild(): Build {
   const version = JSON.parse(fs.readFileSync(path.join(config.root, 'package.json'), 'utf8')).version;
   try {
@@ -44,16 +43,6 @@ export async function github(endpoint: string, fetcher: typeof fetch = fetch): P
   if (!r.ok) throw Error('Release service unavailable. Try again later.');
   return r.json();
 }
-export async function imageDigest(revision: string, fetcher: typeof fetch = fetch): Promise<string> {
-  if (!/^[a-f0-9]{40}$/.test(revision)) throw Error('Invalid revision');
-  const auth = await fetcher(`https://ghcr.io/token?service=ghcr.io&scope=repository:${UPSTREAM}:pull`, { signal: AbortSignal.timeout(20_000) });
-  if (!auth.ok) throw Error('Image is not ready');
-  const { token } = await auth.json() as { token: string };
-  const r = await fetcher(`https://ghcr.io/v2/${UPSTREAM}/manifests/sha-${revision}`, { headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json' }, signal: AbortSignal.timeout(20_000), redirect: 'error' });
-  const digest = r.headers.get('docker-content-digest');
-  if (!r.ok || !digest || !/^sha256:[a-f0-9]{64}$/.test(digest)) throw Error('Published release image is not ready yet');
-  return `${IMAGE}@${digest}`;
-}
 export function isDevelopmentVersion(version: string): boolean {
   return /^\d+\.\d+\.\d+-alpha\.\d+$/.test(version) && semver.valid(version) === version;
 }
@@ -79,7 +68,7 @@ async function developmentRelease(fetcher: typeof fetch): Promise<Release> {
   throw Error('No development release is ready');
 }
 
-export async function selectTarget(channel: Channel, mode: Build['mode'], fetcher: typeof fetch = fetch, sourceBuild = false): Promise<Target> {
+export async function selectTarget(channel: Channel, mode: Build['mode'], fetcher: typeof fetch = fetch): Promise<Target> {
   if (channel !== 'development' && channel !== 'stable') throw Error('Invalid release channel');
   if (mode === 'runtime' && channel !== 'stable') throw Error('Prepared runtimes require stable releases');
   const release: Release = channel === 'development' ? await developmentRelease(fetcher) : await github('releases/latest', fetcher);
@@ -101,7 +90,6 @@ export async function selectTarget(channel: Channel, mode: Build['mode'], fetche
     if (m.origin !== UPSTREAM || m.version !== target.version || m.revision !== target.revision || m.protocol !== 1 || m.platform !== process.platform || m.arch !== process.arch || !['arm64', 'x64'].includes(m.arch) || m.archive !== `switchboard-runtime-${process.platform}-${m.arch}.tar.gz` || !/^[a-f0-9]{64}$/.test(m.sha256)) throw Error('Incompatible prepared runtime');
     target.runtime = m;
   }
-  if (mode === 'compose' && !sourceBuild) target.image = await imageDigest(revision, fetcher);
   return target;
 }
 

@@ -4,6 +4,10 @@ networks:
     name: traefik
     external: true
 
+volumes:
+  activity-previews:
+    name: ${COMPOSE_PROJECT_NAME:-switchboard}-activity-previews
+
 services:
   switchboard:
     build: .
@@ -14,10 +18,12 @@ services:
       - traefik
     environment:
       SWITCHBOARD_PUBLIC_URL: https://switchboard.example.com
+      SWITCHBOARD_ACTIVITY_PREVIEW_ROOT: /activity-previews
       SWITCHBOARD_ADMIN_USERNAME: "${SWITCHBOARD_ADMIN_USERNAME:-admin}"
       SWITCHBOARD_GITSWITCHBOARD_TOKEN: "${SWITCHBOARD_GITSWITCHBOARD_TOKEN:-}"
     volumes:
       - ./.data:/data
+      - activity-previews:/activity-previews
     labels:
       traefik.enable: true
       traefik.docker.network: traefik

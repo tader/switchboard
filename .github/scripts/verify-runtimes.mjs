@@ -29,9 +29,9 @@ if (process.argv[1] === import.meta.filename) {
   const dir = mkdtempSync(join(tmpdir(), 'verify-runtimes-'));
   try {
     gh('release', 'download', tag, '--pattern', 'runtime-*.json', '--dir', dir);
+    if (!assets.some(a => a.name === `switchboard-compose-${tag.slice(1)}.tar.gz` && a.size > 0))
+      throw Error('Missing Compose bundle');
     for (const arch of ['arm64', 'x64']) {
-      if (!assets.some(a => a.name === `switchboard-compose-${tag.slice(1)}-${arch}.tar.gz` && a.size > 0))
-        throw Error('Missing Compose bundle for ' + arch);
       for (const platform of ['darwin', 'win32']) {
         const manifest = JSON.parse(readFileSync(join(dir, `runtime-${platform}-${arch}.json`), 'utf8'));
         verifyRuntime(manifest, assets, repo, tag.slice(1), revision, platform, arch);

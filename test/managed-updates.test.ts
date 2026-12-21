@@ -9,7 +9,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { desktopSweep, sweepIdentity, type Sweep } from '../updater/retention-sweep.ts';
 import { Hono } from 'hono';
-import { runningBuild, eligible, selectTarget, bindTarget, imageDigest, type Target } from '../server/updates/releases.ts';
+import { runningBuild, eligible, selectTarget, bindTarget, type Target } from '../server/updates/releases.ts';
 import { Controller, acquireController, assertTarget, atomic, snapshotDigest, validateSettings, type Settings, type Journal } from '../updater/engine.ts';
 import { lockInstance } from '../server/updates/instance-lock.ts';
 
@@ -71,34 +71,23 @@ const alphaRoutes = {
   [`commits/${alpha.tag_name}`]: { sha: revision },
 };
 
-test('development selects the highest published alpha and pins its exact Compose image', async () => {
+test('development selects the highest published alpha and preserves release metadata', async () => {
   const github = fetcher(alphaPackage, alphaRoutes);
-  const registry: typeof fetch = async input => {
-    if (String(input).startsWith('https://ghcr.io/token?')) return Response.json({ token: 'synthetic' });
-    if (String(input) === `https://ghcr.io/v2/tader/switchboard/manifests/sha-${revision}`)
-      return new Response('{}', { headers: { 'docker-content-digest': 'sha256:' + 'c'.repeat(64) } });
-    return github(input);
-  };
-  const found = await selectTarget('development', 'compose', registry);
+  const found = await selectTarget('development', 'checkout', github);
   assert.equal(found.version, alphaPackage.version);
   assert.equal(found.channel, 'development');
   assert.equal(found.notes, alpha.body);
   assert.equal(found.url, 'https://github.com/tader/switchboard/releases/tag/' + alpha.tag_name);
-  assert.equal(found.image, 'ghcr.io/tader/switchboard@sha256:' + 'c'.repeat(64));
   assert.equal(eligible(build, await bindTarget(build, found, github)), true);
   assert.equal(eligible({ ...build, version: found.version }, { ...found, baseRevision }), false);
   assert.equal(eligible(build, { ...found, baseRevision, channel: 'stable' }), false);
-  // Source builds never need a registry, even when the first page contains no alphas.
-  const source = await selectTarget('development', 'compose', fetcher(alphaPackage, {
+  const paged = await selectTarget('development', 'checkout', fetcher(alphaPackage, {
     ...alphaRoutes, [releasePage]: Array(100).fill({ ...alpha, draft: true }), 'releases?per_page=100&page=2': [alpha],
-  }), true);
-  assert.equal(source.image, undefined);
-  assert.equal(source.revision, revision);
+  }));
+  assert.equal(paged.version, alphaPackage.version);
   await assert.rejects(selectTarget('development', 'runtime', github), /stable/);
   await assert.rejects(selectTarget('development', 'checkout', fetcher(alphaPackage, { [releasePage]: [] })), /No development/);
   await assert.rejects(selectTarget('development', 'checkout', fetcher(undefined, alphaRoutes)), /version/);
-  await assert.rejects(selectTarget('development', 'compose', github), /Unexpected external/);
-  await assert.rejects(selectTarget('stable', 'compose', fetcher()), /Unexpected external/);
 });
 
 test('alpha updates verify the installed tag and its source history while retaining the real base revision', async () => {
@@ -129,12 +118,6 @@ test('alpha updates verify the installed tag and its source history while retain
   const older = await bindTarget(installed, { ...target, version: '1.0.0' }, fetcher());
   assert.equal(eligible(installed, older), false);
 });
-test('published image must exist and is pinned to digest', async () => {
-  let n = 0;
-  const f = (async () => ++n === 1 ? Response.json({ token: 'synthetic-registry-token' }) : new Response('{}', { headers: { 'docker-content-digest': `sha256:${'c'.repeat(64)}` } })) as typeof fetch;
-  assert.equal(await imageDigest(revision, f), `ghcr.io/tader/switchboard@sha256:${'c'.repeat(64)}`);
-  await assert.rejects(imageDigest(revision, (async () => Response.json({ token: 'synthetic' })) as typeof fetch), /not ready/);
-});
 function settings(name: string): Settings {
   const stateDir = path.join(tmp, name), dataDir = `${stateDir}-data`; fs.mkdirSync(stateDir); fs.mkdirSync(dataDir);
   return { instance: name, stateDir, dataDir, initialRelease: '/synthetic/previous', mode: 'checkout', appUrl: 'http://127.0.0.1:8770', env: {} };
@@ -144,7 +127,7 @@ test('settings and target reject browser-controlled commands and overlapping sta
   assert.throws(() => validateSettings({ ...s, stateDir: path.join(s.dataDir, 'journal') }), /outside/);
   assert.throws(() => validateSettings({ ...s, appUrl: 'http://example.com' }), /HTTPS/);
   assert.throws(() => assertTarget({ ...target, revision: '--upload-pack=evil' }), /Invalid/);
-  assert.throws(() => assertTarget({ ...target, image: 'example.com/arbitrary:latest' }), /image/);
+  assert.throws(() => assertTarget({ ...target, channel: 'development' }), /Invalid/);
 });
 test('one controller and one server hold independently released process locks', () => {
   const s = settings('locking'); const unlock = acquireController(s);
@@ -1051,6 +1034,41 @@ test('admin-only jobs and one-time narrow enrollment reject scoped, MCP, peer an
     assert.equal((await req('/admin/channel', full, { channel: 'unknown' }, 'PUT')).status, 400);
   } finally { globalThis.fetch = originalFetch; }
 
+  const previousInstallMode = process.env.SWITCHBOARD_INSTALL_MODE;
+  const composeRoot = path.join(dir, 'compose-build'); fs.mkdirSync(composeRoot);
+  fs.writeFileSync(path.join(composeRoot, 'package.json'), JSON.stringify({ version: build.version }));
+  fs.writeFileSync(path.join(composeRoot, 'build-info.json'), JSON.stringify({ version: build.version, revision: baseRevision }));
+  currentConfig.root = composeRoot;
+  process.env.SWITCHBOARD_INSTALL_MODE = 'compose';
+  try {
+    assert.equal((await req('/admin/enrollment', full)).status, 409);
+    assert.equal((await req('/admin/jobs', full)).status, 409);
+    assert.equal((await req('/admin/jobs/cancel', full)).status, 409);
+    assert.equal((await req('/updater/enroll', undefined, { code: 'legacy', instance: 'legacy', mode: 'compose', protocol: 1 })).status, 410);
+    const composeStatus = await req('/admin', full, undefined, 'GET');
+    assert.equal(((await composeStatus.json()) as any).paired, false);
+  } finally {
+    currentConfig.root = dir;
+    if (previousInstallMode === undefined) delete process.env.SWITCHBOARD_INSTALL_MODE;
+    else process.env.SWITCHBOARD_INSTALL_MODE = previousInstallMode;
+  }
+
+  const runtimeRoot = path.join(dir, 'runtime-build'); fs.mkdirSync(runtimeRoot);
+  fs.writeFileSync(path.join(runtimeRoot, 'package.json'), JSON.stringify({ version: build.version }));
+  fs.writeFileSync(path.join(runtimeRoot, 'build-info.json'), JSON.stringify({ version: build.version, revision: baseRevision }));
+  currentConfig.root = runtimeRoot;
+  process.env.SWITCHBOARD_INSTALL_MODE = 'runtime';
+  try {
+    assert.equal((await req('/admin/jobs', full)).status, 409);
+    const deniedCancel = await req('/admin/jobs/cancel', full);
+    assert.equal(deniedCancel.status, 409);
+    assert.match((await deniedCancel.json() as any).error, /desktop helper/);
+  } finally {
+    currentConfig.root = dir;
+    if (previousInstallMode === undefined) delete process.env.SWITCHBOARD_INSTALL_MODE;
+    else process.env.SWITCHBOARD_INSTALL_MODE = previousInstallMode;
+  }
+
   const frozen = runningBuild();
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ version: '9.0.0' }));
   assert.equal(runningBuild().version, frozen.version); assert.equal(runningBuild().custom, true);
@@ -1070,7 +1088,7 @@ test('old server rejects a future database schema before any normal startup', ()
 test('checkout backup excludes preview files and rollback retires generation before restart', async () => {
   const { provisionPreviews } = await import('../updater/activity-previews.ts');
   const c = new FakeController(settings('preview-rollback')); c.failReady = true;
-  const env = await provisionPreviews(c.s, c.current(), c.previewExclusions(), async () => '', atomic);
+  const env = await provisionPreviews(c.s, c.previewExclusions(), atomic);
   const ownedFile = 'preview-' + env.SWITCHBOARD_ACTIVITY_PREVIEW_STORE_ID + '-12345678-1234-1234-1234-123456789abc.enc';
   const generation = JSON.parse(fs.readFileSync(path.join(c.previewRoot(), 'generation.json'), 'utf8')).generation;
   fs.writeFileSync(path.join(c.previewRoot(), ownedFile), 'synthetic-ciphertext', { mode: 0o600 });
@@ -1088,42 +1106,4 @@ test('checkout backup excludes preview files and rollback retires generation bef
   assert.ok(c.events.indexOf('invalidate-previews') < c.events.indexOf('start:/synthetic/previous'));
   assert.equal(fs.readFileSync(path.join(c.previewRoot(), 'unrelated-sentinel'), 'utf8'), 'must survive');
   fs.rmSync(c.previewRoot(), { recursive: true, force: true });
-});
-
-class ActivationController extends Controller {
-  events: string[] = [];
-  override async compose(args: string[]) { this.events.push('compose:' + args[0]); return ''; }
-  override async composeInfo() { this.events.push('validate'); return {}; }
-  override async identifyStoppedImage() { return 'sha256:' + 'a'.repeat(64); }
-  override async stop() { this.events.push('stop'); }
-  override async start(_release: string, gated = true) { if (!gated) this.assertUngatedStartAllowed(); this.events.push('start:' + gated); }
-  override async api(endpoint: string) { this.events.push('api:' + endpoint); return {}; }
-  override async rollback() { this.events.push('recover-rollback'); this.journal!.phase = 'rolled-back'; this.save(); }
-}
-function activation(name: string) {
-  const s = settings(name); s.mode = 'compose';
-  s.compose = { files: ['/fixture/compose.yaml'], directory: '/fixture', project: 'fixture', service: 'app' };
-  return new ActivationController(s);
-}
-test('healthy activation creates without opening first and validates before ungated start', async () => {
-  const c = activation('activate-healthy');
-  await c.activateCompose();
-  assert.deepEqual(c.events, ['compose:stop', 'compose:create', 'validate', 'stop', 'start:false']);
-});
-test('pre-open wrapper activation follows journal recovery rather than opening the candidate', async () => {
-  const c = activation('activate-recover');
-  c.journal = { job: job(), phase: 'starting', previous: '/previous', target: '/candidate', startedAt: Date.now(), durations: {} };
-  await c.activateCompose();
-  assert.deepEqual(c.events, ['recover-rollback']);
-  assert.equal(c.journal.phase, 'rolled-back');
-});
-test('recovery-required and uncertain opening keep activation stopped', async () => {
-  for (const [phase, opened] of [['recovery-required', true], ['opening', true]] as const) {
-    const c = activation('activate-' + phase);
-    c.journal = { job: job(), phase, opened, previous: '/previous', target: '/candidate', startedAt: Date.now(), durations: {} };
-    await assert.rejects(c.activateCompose(), /Owner recovery/);
-    assert.equal(c.journal.phase, 'recovery-required');
-    assert.ok(!c.events.some(event => event.startsWith('start:') || event === 'compose:create'));
-    await assert.rejects(Controller.prototype.start.call(c, '/candidate', false), /Journal recovery/);
-  }
 });
