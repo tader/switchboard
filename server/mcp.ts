@@ -1,3 +1,4 @@
+import { executeLocal, localCatalog } from './routes/local-operations.ts';
 import { executeWebSocket, isWebSocketTaskEligible, type WebSocketAction } from './websocket.ts';
 import { cancelMcpTask, createMcpTask, ownedMcpTask, readMcpTask, TASK_EXTENSIONS, taskCreationEnabled } from './mcp-tasks.ts';
 import { websocketAccess } from './websocket-access.ts';
@@ -82,7 +83,7 @@ const tools = [
   {
     name: 'search_operations',
     title: 'Search API operations',
-    description: "Search a connection's API reference (OpenAPI) using one or two API nouns, e.g. 'messages', 'issue' or 'comment'. All words must match; multiword queries without all-word hits return labeled partial matches. Returns method, path, supported parameters, and pagination metadata. Follow with get_operation before call.",
+    description: "Search a connection's local operations or API reference (OpenAPI) using one or two API nouns, e.g. 'messages', 'issue' or 'comment'. All words must match; multiword queries without all-word hits return labeled partial matches. Returns method, path, supported parameters, and pagination metadata. Follow with get_operation before call.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -136,7 +137,7 @@ const tools = [
   {
     name: 'call_operation',
     title: 'Call an API operation',
-    description: 'Call a documented OpenAPI operation by operationId. Switchboard validates and maps its path, query, header, and body inputs automatically. Prefer this over call after get_operation.',
+    description: 'Call a local or OpenAPI operation by operationId. Local operations take input in body only. Switchboard validates and maps its path, query, header, and body inputs automatically. Prefer this over call after get_operation.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -390,7 +391,8 @@ async function callTool(ctx: Ctx, name: string, args: Json, allowTask = false) {
         service: c.serviceName,
         account: c.account?.label ?? null,
         baseUrl: c.baseUrl,
-        hasApiReference: c.hasOpenapi,
+        hasApiReference: c.hasOpenapi || (!c.peer && !!localCatalog(c.serviceId)),
+        ...(!c.peer && localCatalog(c.serviceId) ? { localOperations: true, baseUrl: null } : {}),
         hasWebSocket: c.hasWebSocket,
         status: c.status,
         location: c.peer ? { type: 'peer', name: c.peer.name, online: c.peer.online } : { type: 'local' },
@@ -401,6 +403,18 @@ async function callTool(ctx: Ctx, name: string, args: Json, allowTask = false) {
     case 'search_operations':
     case 'get_operation': {
       const row = connectionFor(ctx, args.connection);
+      const local = !row.peer_id && localCatalog(row.service_id);
+      if (local) {
+        if (name === 'search_operations') {
+          const words = String(args.query ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+          const hits = local.filter(op => words.every(w => (op.operationId+' '+op.summary).toLowerCase().includes(w)));
+          return json({ total: hits.length, operations: hits.slice(0, Math.min(100, Math.max(1, Number(args.limit)||20)))
+            .map(({operationId, summary, readOnly}) => ({operationId, summary, readOnly})) });
+        }
+        const op = local.find(op => op.operationId === args.operationId);
+        if (!op) throw new ToolError('Operation not found; use search_operations');
+        return json({ ...op, requestBody: op.inputSchema, callMapping: { requestBody: 'call_operation.body' } });
+      }
       let api: Awaited<ReturnType<typeof apiDescription>>;
       try {
         api = await apiDescription(ctx, row);
@@ -447,6 +461,14 @@ async function callTool(ctx: Ctx, name: string, args: Json, allowTask = false) {
     }
     case 'call_operation': {
       const row = connectionFor(ctx, args.connection);
+      if (!row.peer_id && localCatalog(row.service_id)) {
+        if (Object.keys(args).some(key => !['connection','operationId','body','parameters'].includes(key)) ||
+          (args.parameters !== undefined && (!args.parameters || typeof args.parameters !== 'object' ||
+            Array.isArray(args.parameters) || Object.keys(args.parameters).length)))
+          throw new ToolError('Use body for local operation inputs');
+        const result = await executeLocal(ctx.c, row.id, args.operationId, args.body === undefined ? {} : args.body, 'mcp');
+        return 'data' in result ? json(result.data) : {...json(result), isError: true};
+      }
       let api: Awaited<ReturnType<typeof apiDescription>>;
       try {
         api = await apiDescription(ctx, row);

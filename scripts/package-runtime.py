@@ -45,6 +45,19 @@ with tempfile.TemporaryDirectory(prefix='switchboard-runtime-') as tmp:
     shutil.copy2(node_license, license_dir / 'Node-LICENSE')
     preview_capability = {'activityPreviewStore': 1}
     (stage / 'build-info.json').write_text(json.dumps({'version': version, 'revision': a.revision, 'protocol': 1, 'platform': a.platform, 'arch': a.arch, **preview_capability}))
+    node = str(stage / ('bin/node.exe' if a.platform == 'win32' else 'bin/node'))
+    subprocess.run([node, '-e', "const b = require('./build-info.json'); if (b.platform !== process.platform || b.arch !== process.arch) throw Error('Wrong runtime target')"], cwd=stage, check=True)
+    subprocess.run([node, 'server/plugins/sandbox/check-runtime.ts'], cwd=stage, check=True)
+    # Exercise the staged runtime and its production dependencies in isolation.
+    # This directory is removed before the release archive is assembled.
+    with tempfile.TemporaryDirectory(dir=stage, prefix='probe-') as probe:
+        tests = []
+        for feature in ['isolation', 'permissions', 'host-api', 'resources']:
+            filename = f'plugin-{feature}.test.ts'
+            shutil.copy2(root / 'test' / filename, pathlib.Path(probe) / filename)
+            tests.append(str(pathlib.Path(probe).relative_to(stage) / filename))
+        subprocess.run([node, '--test', '--test-concurrency=1', '--test-timeout=60000', *tests],
+                       cwd=stage, check=True, env={**os.environ, 'SWITCHBOARD_DATA_DIR': str(pathlib.Path(tmp) / 'probe-data')})
     # Actual independent dependency-resolution/startup check on the matching runner.
     subprocess.run([str(stage / ('bin/node.exe' if a.platform == 'win32' else 'bin/node')), '--input-type=module', '-e', "await import('./updater/engine.ts');await import('hono');console.log('Independent runtime imports passed')"], cwd=stage, check=True)
     if a.platform == 'darwin':

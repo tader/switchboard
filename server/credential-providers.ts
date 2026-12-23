@@ -6,6 +6,8 @@ import { record } from './audit.ts';
 import { HttpError, badRequest } from './http.ts';
 import type { AuthMethod, Connection, CredentialBundle } from './plugins/api.ts';
 
+export const SOURCE_SIGN_IN_REQUIRED = 'Sign in to the authentication source on its device';
+
 const context = new AsyncLocalStorage<{ userId: string; method: AuthMethod; config: Record<string, any> }>();
 export function credentialCall<T>(userId: string, method: AuthMethod, config: Record<string, any>, fn: () => T): T {
   return context.run({ userId, method, config }, fn);
@@ -54,9 +56,12 @@ export async function provideCredentials(userId: string, connectionId: string, f
       record({ userId, connection: { id: row.id, name: conn.name, serviceId: conn.serviceId }, caller: { source: 'plugin', tokenId: null, tokenName: null, ip: null, userAgent: null }, method: 'CREDENTIAL', url: 'Provided authentication credentials', status: 200, durationMs: Date.now() - started });
       return value;
     } catch (error: any) {
-      if (error?.code === 'signin_required') markError(row.id, 'Sign in to this authentication connection on its device');
+      const signinRequired = ['signin_required', 'authentication_required'].includes(error?.code);
+      if (signinRequired) markError(row.id, 'Sign in to this authentication connection on its device');
       record({ userId, connection: { id: row.id, name: conn.name, serviceId: conn.serviceId }, caller: { source: 'plugin', tokenId: null, tokenName: null, ip: null, userAgent: null }, method: 'CREDENTIAL', url: 'Authentication source requires attention', status: 503, durationMs: Date.now() - started });
-      throw new HttpError(503, error?.code === 'signin_required' ? 'Sign in to the authentication source on its device' : 'The authentication source could not supply credentials');
+      const wrapped = new HttpError(503, signinRequired ? SOURCE_SIGN_IN_REQUIRED : 'The authentication source could not supply credentials');
+      if (signinRequired) Object.assign(wrapped, { code: 'authentication_required' });
+      throw wrapped;
     }
   });
 }

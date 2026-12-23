@@ -1,3 +1,9 @@
+import { hostFields } from './sandbox/host-api.ts';
+import { oauthPrefix, oauthSetting } from './sandbox/shared-oauth.ts';
+import { cancelIsolated, isolatedInstance, localDispatch } from './sandbox/instance.ts';
+import { reviewRevision, approve, isolatedPackage, legacyPackage, unrestrictedDecision, saveDecision, readDecision } from './sandbox/approval.ts';
+import { permissionSchema } from './sandbox/permissions.ts';
+import { validateViews } from '../view-schema.ts';
 import { admitContract, fenceContracts, retainUploadBinding } from '../contracts/admission.ts';
 import { browserProfileOwner, pluginBrowserProfiles, registerServiceProfiles, stopBrowserProfiles } from '../browser-profiles.ts';
 import { pluginConnectionPolicies } from '../connection-policies.ts';
@@ -94,9 +100,9 @@ class PluginManager {
 
   // --- discovery ---
 
-  private readManifest(dir: string): PluginManifest {
+  private readManifest(dir: string, origin: 'builtin' | 'installed'): PluginManifest {
     const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'plugin.json'), 'utf8')) as PluginManifest;
-    validateManifest(manifest);
+    validateManifest(manifest, origin === 'builtin');
     if (manifest.kind === 'contract') throw badRequest('Install contract packages through the signed plugin installer');
     return manifest;
   }
@@ -109,9 +115,10 @@ class PluginManager {
       const dir = path.join(root, entry.name);
       if (!fs.existsSync(path.join(dir, 'plugin.json'))) continue;
       try {
-        const manifest = this.readManifest(dir);
+        const manifest = this.readManifest(dir, origin);
         found.set(manifest.id, { dir, manifest });
       } catch (e: any) {
+        if (origin === 'installed' && reservedIds.has(entry.name)) continue;
         found.set(entry.name, { dir, error: `${origin} plugin.json: ${e.message}` });
       }
     }
@@ -136,7 +143,7 @@ class PluginManager {
       const prev = this.plugins.get(id);
       if (prev && refresh && !refresh.has(id)) continue;
       if (!prev) added.push(id);
-      const inst = installed.get(id);
+      const inst = builtin.has(id) ? undefined : installed.get(id);
       const found = inst ?? builtin.get(id)!;
       const row = rows.get(id);
       this.plugins.set(id, {
@@ -145,7 +152,7 @@ class PluginManager {
         manifestError: found.error,
         dir: found.dir,
         origin: inst ? 'installed' : 'builtin',
-        overridesBuiltin: !!inst && builtin.has(id),
+        overridesBuiltin: false,
         source: inst && row?.source ? JSON.parse(row.source) : undefined,
         enabled: row ? !!row.enabled : true,
         status: prev?.status ?? 'disabled',
@@ -198,7 +205,10 @@ class PluginManager {
   }
 
   private async unloadMany(ids: Iterable<string>) {
-    for (const id of this.order(ids).reverse()) await this.unload(id);
+    const order=this.order(ids).reverse();
+    // Cancel all workers before waiting for a dependent or browser to finish cleanup.
+    for (const id of order) cancelIsolated(this.plugins.get(id)?.instance);
+    for (const id of order) await this.unload(id);
   }
 
   private async unload(id: string) {
@@ -240,6 +250,18 @@ class PluginManager {
       p.status = 'disabled';
       return;
     }
+    // Never pass a permission-bearing package to the unrestricted legacy importer.
+    const isolated = Object.hasOwn(p.manifest, 'permissions');
+    if (p.origin === 'installed' && isolated && !readDecision(p.id)) {
+      return this.block(p, 'This plugin requires isolated execution and permission approval.');
+    }
+    if (p.origin === 'installed' && !isolated) {
+      try {
+        if (!legacyPackage(p.dir,p.manifest,p.source).current) return this.block(p,'Review and approve unrestricted access before loading this plugin.');
+      } catch {
+        return this.block(p,'Cannot verify installed plugin files.');
+      }
+    }
     for (const dep of p.manifest.dependencies ?? []) {
       const d = this.plugins.get(dep);
       if (!d) return this.block(p, `Requires plugin "${dep}", which is not installed`);
@@ -266,17 +288,23 @@ class PluginManager {
       catch (error: any) { this.log(p, 'error', `dispose failed after rejected setup: ${error.message}`); }
     };
     try {
-      const entry = this.entryFile(p);
-      // ESM modules cannot be unloaded, so every load imports a fresh copy of the plugin
-      // directory. Relative imports inside the plugin then resolve to fresh modules too.
-      const copy = path.join(runtimeDir(), `${id}-${++this.loadCounter}`);
-      fs.cpSync(p.dir, copy, { recursive: true, filter: (src) => !src.split(path.sep).includes('.git') });
-      const mod = await import(pathToFileURL(path.join(copy, path.relative(p.dir, entry))).href);
-      const setup = typeof mod.default === 'function' ? mod.default : mod.default?.setup ?? mod.setup;
-      if (typeof setup !== 'function') throw new Error('The entry module must export a setup function as default');
+      const legacy = async () => {
+        const entry = this.entryFile(p);
+        // ESM modules cannot be unloaded, so every load imports a fresh copy of the plugin
+        // directory. Relative imports inside the plugin then resolve to fresh modules too.
+        const copy = path.join(runtimeDir(), `${id}-${++this.loadCounter}`);
+        fs.cpSync(p.dir, copy, { recursive: true, filter: (src) => !src.split(path.sep).includes('.git') });
+        if (p.origin === 'installed' && !legacyPackage(copy,p.manifest,p.source).current) {
+          throw badRequest('Review and approve unrestricted access before loading this plugin.');
+        }
+        const mod = await import(pathToFileURL(path.join(copy, path.relative(p.dir, entry))).href);
+        const setup = typeof mod.default === 'function' ? mod.default : mod.default?.setup ?? mod.setup;
+        if (typeof setup !== 'function') throw new Error('The entry module must export a setup function as default');
 
-      const ctx = this.context(p);
-      const pending = Promise.resolve(setup(ctx)).then((value) => {
+        const ctx = this.context(p);
+        return setup(ctx);
+      };
+      const pending = Promise.resolve(isolated ? isolatedInstance(p,kind=>this.log(p,'warn','Denied isolated operation: '+kind),dep=>this.plugins.get(dep)?.instance,this.oauthSecret(p),this.hostSetting(p,0)) : legacy()).then((value) => {
         candidate = value ?? {};
         // A timeout does not cancel the factory. Dispose a late result instead
         // of leaving its helpers, listeners and locks outside manager ownership.
@@ -287,6 +315,11 @@ class PluginManager {
       const services = instance.services ?? [];
       for (const s of services) {
         validateService(s);
+        if (p.origin === 'installed' && reservedIds.has(s.id)) throw new Error('Reserved built-in service id');
+        if (s.views !== undefined) {
+          validateViews(s);
+          for (const view of s.views) if (view.version !== 1) this.log(p, 'warn', 'Unsupported connection view version');
+        }
         if(s.contracts)validateDefinition(s.contracts);
         const taken = this.services.get(s.id);
         if (taken && taken.pluginId !== id) throw new Error(`Service id "${s.id}" is already provided by plugin "${taken.pluginId}"`);
@@ -348,7 +381,7 @@ class PluginManager {
       dir: p.dir,
       dataDir,
       peer: hasConfiguredPeers(),
-      capabilities: { deviceQr: true, deviceUpdates: true, deviceBrowser: true, browserProfiles: true, freshLocalBrowserProfiles: true, ownerBootstrapPreflight: true, dedicatedWebSocketCommands: true },
+      capabilities: { connectionViews: 1, deviceQr: true, deviceUpdates: true, deviceBrowser: true, browserProfiles: true, freshLocalBrowserProfiles: true, ownerBootstrapPreflight: true, dedicatedWebSocketCommands: true },
       browserProfiles: pluginBrowserProfiles(p.id),
       connectionPolicies: pluginConnectionPolicies(p.id),
       mcp: { oauth: mcpOAuth },
@@ -391,7 +424,7 @@ class PluginManager {
     });
   }
 
-  fenceLifecycle<T>(ids: Iterable<string>, fn: () => Promise<T>) {
+  fenceLifecycle<T>(ids: Iterable<string>, fn: () => Promise<T>, reason: 'lifecycle' | 'permissions' = 'lifecycle') {
     const affected = new Set(ids);
     for (const id of affected) for (const dependant of this.dependents(id)) affected.add(dependant);
     return fenceContracts(affected, async () => {
@@ -404,17 +437,31 @@ class PluginManager {
       }
       try { return await fn(); }
       finally { for (const id of added) this.fencedServices.delete(id); }
-    });
+    }, reason);
   }
 
   captureServiceContract(serviceId: string, cancel?: () => void) {
     const owner = this.fencedServices.get(serviceId) ?? this.services.get(serviceId)?.pluginId;
-    const release = owner ? admitContract(owner, cancel) : () => {};
     const service = this.service(serviceId);
+    // Only host-managed isolated calls can be fenced synchronously. Ordinary
+    // upgrades still wait for foreground calls. Permission changes interrupt
+    // them, and all later checks on the retired binding must fail.
+    let retired = false;
+    const interrupt = service && localDispatch.has(service) ? (reason: 'lifecycle' | 'permissions') => {
+      if (!cancel && reason !== 'permissions') return;
+      cancel?.();
+      release();
+    } : cancel && (() => cancel());
+    const leave = owner ? admitContract(owner, interrupt) : () => {};
+    function release() {
+      if (retired) return;
+      retired = true;
+      leave();
+    }
     return {
       release,
       check: () => {
-        if (!service || this.service(serviceId) !== service)
+        if (retired || !service || this.service(serviceId) !== service)
           throw Object.assign(new HttpError(403, 'contract_binding_unavailable'), { code: 'contract_binding_unavailable' });
       },
     };
@@ -455,6 +502,37 @@ class PluginManager {
       ...[...this.plugins.values()].filter(plugin => !packageIds.has(plugin.id)),
       ...inventory.map(pkg => this.packageRecord(pkg)),
     ];
+  }
+
+  reviewAccess(p:PluginRecord) {
+    if (p.origin !== 'installed' || p.manifest.kind === 'contract' || p.manifestError) return;
+    if ('permissions' in p.manifest) {
+      const pkg = isolatedPackage(p.dir,p.manifest,p.source);
+      return { revision:reviewRevision(p.id,pkg.identity,pkg.digest), digest:pkg.digest, permissions:pkg.declaration, features:pkg.review.candidate.features,
+        approved:pkg.previous?.digest === pkg.digest && !pkg.review.requiresReview };
+    }
+    const pkg = legacyPackage(p.dir,p.manifest,p.source);
+    return { revision:reviewRevision(p.id,pkg.identity,pkg.digest), digest:pkg.digest, approved:pkg.current };
+  }
+
+  changeAccess(id:string, actor:string, input:{revision:string; action:'revoke'|'isolated'|'unrestricted'; features:string[]}) {
+    return this.mutate(async reload => {
+      const p = this.get(id);
+      const review = this.reviewAccess(p);
+      if (!review || review.revision !== input.revision) throw badRequest('Plugin changed. Review access again.');
+      let decision: ReturnType<typeof readDecision>;
+      if (input.action === 'isolated' && review.permissions) {
+        decision = approve(isolatedPackage(p.dir,p.manifest,p.source),actor,input.features);
+      } else if (input.action === 'unrestricted' && !review.permissions) {
+        decision = unrestrictedDecision(legacyPackage(p.dir,p.manifest,p.source),actor);
+      } else if (input.action !== 'revoke') throw badRequest('Invalid approval mode');
+      if (decision && decision.digest !== review.digest) throw badRequest('Plugin changed');
+      await this.fenceLifecycle([id], async () => {
+        saveDecision(id,decision);
+        cancelIsolated(p.instance);
+        await reload([id]);
+      }, 'permissions');
+    });
   }
 
   setEnabled(id: string, enabled: boolean) {
@@ -505,18 +583,40 @@ class PluginManager {
     visit(id);
   }
 
+  private hostSetting(p: PluginRecord, index: number): string | undefined {
+    const field = hostFields(p)[index];
+    if (!field) return;
+    const value = this.storedSettings(p.id)[field.key];
+    return typeof value === 'string' && value ? value : undefined;
+  }
+
+  private oauthSecret(p: PluginRecord): string | undefined {
+    const field = oauthSetting(p);
+    if (!field) return this.hostSetting(p,1);
+    const value = this.storedSettings(p.id)[field.key];
+    return typeof value === 'string' ? value : undefined;
+  }
+
+  settingsFields(p: PluginRecord): Field[] {
+    const field = oauthSetting(p);
+    if (field) return [field];
+    const host = hostFields(p);
+    if (host.length) return host;
+    return Array.isArray(p.manifest.settings) ? p.manifest.settings.filter(f => typeof f?.key === 'string' && !f.key.startsWith(oauthPrefix)) : [];
+  }
+
   /** Settings for the admin UI: secrets are never returned, only whether they are set. */
   settingsForAdmin(id: string) {
     const p = this.get(id);
     const stored = this.storedSettings(id);
     const values: Record<string, any> = {};
     const secretsSet: string[] = [];
-    for (const f of p.manifest.settings ?? []) {
+    for (const f of this.settingsFields(p)) {
       if (f.type === 'secret') {
         if (stored[f.key]) secretsSet.push(f.key);
       } else if (stored[f.key] !== undefined) values[f.key] = stored[f.key];
     }
-    return { fields: p.manifest.settings ?? [], values, secretsSet };
+    return { fields: this.settingsFields(p), values, secretsSet };
   }
 
   /** Secret fields that are missing from `values` keep their stored value. */
@@ -529,7 +629,18 @@ class PluginManager {
     if (p.manifest.kind === 'contract') throw badRequest('Contract packages have no settings');
     const stored = this.storedSettings(id);
     const next: Record<string, any> = {};
-    for (const f of p.manifest.settings ?? []) {
+    const field = oauthSetting(p);
+    const host = hostFields(p);
+    for (const f of host) {
+      const value = values[f.key];
+      if (value != null && (typeof value !== 'string' || value.length > 4096 ||
+          (f.type !== 'secret' && value && !/^[a-zA-Z0-9._~-]{1,256}$/.test(value)))) throw badRequest('Invalid OAuth setting');
+    }
+    if (Object.keys(values).some(key => key.startsWith(oauthPrefix) && key !== field?.key && !host.some(f=>f.key===key)))
+      throw badRequest('OAuth settings changed. Reopen plugin settings.');
+    if (field && values[field.key] != null && (typeof values[field.key] !== 'string' || values[field.key].length > 4096))
+      throw badRequest('Invalid OAuth client secret');
+    for (const f of this.settingsFields(p)) {
       const v = values[f.key];
       if (f.type === 'secret' && (v === undefined || v === null)) {
         if (stored[f.key] !== undefined) next[f.key] = stored[f.key];
@@ -551,6 +662,7 @@ class PluginManager {
     const stored = this.storedSettings(p.id);
     const out: Record<string, any> = {};
     for (const f of p.manifest.settings ?? []) {
+      if (typeof f.key !== 'string' || f.key.startsWith(oauthPrefix)) continue;
       if (stored[f.key] !== undefined) out[f.key] = stored[f.key];
       else if (f.default !== undefined) out[f.key] = f.default;
     }
@@ -652,11 +764,19 @@ export function upsertRow(id: string) {
   run('INSERT INTO plugins (id, enabled) VALUES (?, 1) ON CONFLICT (id) DO NOTHING', id);
 }
 
-export function validateManifest(m: PluginManifest) {
+// Reserve both plugin and service identities even if a bundled plugin is disabled.
+const reservedIds = new Set(['api-key', 'http', 'oauth2', 'mcp']);
+
+export function validateManifest(m: PluginManifest, builtin = false) {
   if (!m || typeof m !== 'object') throw new Error('not an object');
-  if (!ID.test(m.id ?? '')) throw new Error('"id" must be lowercase letters, digits and dashes');
+  if (!builtin && reservedIds.has(m.id)) throw badRequest('Reserved built-in plugin id');
+  if (typeof m.id !== 'string' || !ID.test(m.id)) throw new Error('"id" must be lowercase letters, digits and dashes');
   if (!m.name) throw new Error('"name" is required');
   if (!m.version) throw new Error('"version" is required');
+  if ('modules' in m && !('permissions' in m)) throw badRequest('Plugin modules require a permission declaration');
+  if ('permissions' in m && (m.kind === 'contract' || !permissionSchema.safeParse(m.permissions).success)) {
+    throw badRequest('Invalid plugin permission declaration');
+  }
   validateRequirements(m.contractDependencies);
   if (m.kind !== undefined && m.kind !== 'contract') throw badRequest('Unknown plugin kind');
   if (m.connectionPolicyUpgrade) {
@@ -670,7 +790,16 @@ export function validateManifest(m: PluginManifest) {
       if (!m.dependencies?.includes(id) || typeof range !== 'string' || !range.trim() || !validRange(range)) throw new Error(`Invalid dependency version requirement for "${id}"`);
     }
   }
-  if (m.settings) validateFields(m.settings, 'settings');
+  if (m.permissions?.required.some(g => g.type === 'network.http' && g.rules.some(r => r.hostApi)) &&
+      (m.settings?.length || m.dependencies?.length || m.apiReference || m.contractDependencies?.length))
+    throw badRequest('Host APIs use only host-managed settings and references');
+  if (m.settings) {
+    validateFields(m.settings, 'settings');
+    if (m.settings.some(field => typeof field.key !== 'string' || field.key.startsWith(oauthPrefix)))
+      throw badRequest('Invalid or reserved plugin setting');
+    if (m.settings.length && m.permissions?.required.some(g => g.type === 'network.http' && g.rules.some(r => r.oauth?.confidential)))
+      throw badRequest('Confidential OAuth settings are managed by Switchboard');
+  }
 }
 
 function validateFields(fields: Field[], where: string) {

@@ -4,6 +4,9 @@
   "type": "module",
   "version": "0.20.0",
   "scripts": {
+    "prepare:programs": "node server/plugins/prepare-programs.ts",
+    "migrate:local": "node server/plugins/migrate-local.ts",
+    "review:plugins": "node server/plugins/review.ts",
     "start": "node --disable-warning=ExperimentalWarning server/main.ts",
     "dev": "node --disable-warning=ExperimentalWarning --watch-path=server server/main.ts",
     "typecheck": "tsc --noEmit -p .",
@@ -13,11 +16,13 @@
     "@hono/node-server": "^1.14.0",
     "@modelcontextprotocol/client": "2.3.1",
     "ajv": "^8.20.0",
+    "deno": "2.9.9",
     "hono": "^4.7.0",
     "semver": "^7.8.5",
     "tar": "^7.4.0",
     "ws": "^8.22.0",
-    "yaml": "^2.7.0"
+    "yaml": "^2.7.0",
+    "zod": "^4.6.5"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

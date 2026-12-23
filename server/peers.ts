@@ -7,7 +7,8 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { encrypt, randomId, randomToken, sha256 } from './crypto.ts';
 import { all, db, now, one, run } from './db.ts';
 import { HttpError, badRequest, notFound } from './http.ts';
-import { connectionChanged, credentialsChanged, onConnectionChange } from './connection-events.ts';
+import { recoverSourceSignInErrors } from './connections.ts';
+import { connectionChanged, credentialsChanged, onConnectionChange, onConnectionHealthChange } from './connection-events.ts';
 import { acceptRoute, peerRoute, instanceId, forwardingRoute, PEER_PROTOCOL, PEER_MAX_MESSAGE, PEER_OPERATIONS, MAX_PEER_HOPS } from './peer-protocol.ts';
 
 const PROTOCOL = PEER_PROTOCOL;
@@ -65,6 +66,11 @@ function catalog(r: any): { connections: PeerConnection[] } {
   catch { return { connections: [] }; }
 }
 
+// Both error and ok permit credential requests. Neither status revokes the grant.
+function providerHealthChange(before: string, entry: PeerConnection) {
+  return entry.credentialProvider && before !== 'unavailable' && entry.status !== 'unavailable' ? 'provider-health' : undefined;
+}
+
 /** Materialized per-user handles retain existing ids and saved calls, without provider secrets. */
 export function syncPeerConnections(userId: string) {
   const peers = all(`SELECT s.* FROM peers s JOIN peer_users su ON su.peer_id = s.id
@@ -73,7 +79,8 @@ export function syncPeerConnections(userId: string) {
     const existing = one('SELECT * FROM connections WHERE user_id = ? AND peer_id = ? AND remote_connection_id = ?', userId, peer.id, c.id);
     const t = now();
     if (existing) {
-      if (existing.kind !== c.kind || existing.status !== c.status) connectionChanged(existing.id);
+      if (existing.kind !== c.kind) connectionChanged(existing.id);
+      else if (existing.status !== c.status) connectionChanged(existing.id, providerHealthChange(existing.status, c));
       run('UPDATE connections SET kind = ?, status = ?, config_enc = NULL, credentials_enc = NULL, account_id = NULL, account_label = NULL, account_avatar = NULL WHERE id = ?', c.kind, c.status, existing.id);
       continue;
     }
@@ -271,6 +278,7 @@ function registerSession(socket: WebSocket, peerId: string, remote?: string, fea
     for (const active of session.inFlight.values()) if (!id || active.connection === id) active.controller.abort();
     void refresh();
   });
+  const unlistenHealth = onConnectionHealthChange(() => { void refresh(); });
   const unshare = onPeersChanged(() => {
     const row = one('SELECT * FROM peers WHERE id = ?', peerId);
     if (!row || row.disabled || row.removed) { closeSession(peerId, 4001, 'Peer disabled or removed'); return; }
@@ -281,7 +289,7 @@ function registerSession(socket: WebSocket, peerId: string, remote?: string, fea
     if (session.lastHeartbeat < now() - 70_000) { closeSession(peerId, 4000, 'Heartbeat expired'); return; }
     send({ type: 'heartbeat' }); void refresh();
   }, 20_000); timer.unref();
-  session.dispose = () => { clearInterval(timer); unlisten(); unshare(); };
+  session.dispose = () => { clearInterval(timer); unlisten(); unlistenHealth(); unshare(); };
   socket.on('message', async raw => {
     let message: any;
     try { message = JSON.parse(String(raw)); } catch { socket.close(1007, 'Invalid JSON'); return; }
@@ -290,20 +298,28 @@ function registerSession(socket: WebSocket, peerId: string, remote?: string, fea
     if (message.type === 'heartbeat') return;
     if (message.type === 'catalog') {
       try {
+        if (sessions.get(peerId) !== session) return;
         const value = validatePeerCatalog(message.catalog);
         session.remoteInstance = bindIdentity(peerId, value.instanceId);
         session.features = value.features;
         session.contractCatalog = new Map(value.connections.map(c => [c.id, c]));
         const previous = one('SELECT * FROM peers WHERE id = ?', peerId);
-        if (JSON.stringify(catalog(previous)) !== JSON.stringify({ connections: value.connections })) {
-          for (const row of all('SELECT id FROM connections WHERE peer_id = ?', peerId)) connectionChanged(row.id);
-        }
         run('UPDATE peers SET catalog_json = ?, catalog_version = ?, updated_at = ? WHERE id = ?', JSON.stringify(value), String(message.version ?? '').slice(0, 100) || null, now(), peerId);
+        const healthySources = new Map<string, string>();
+        const prior = new Map(catalog(previous).connections.map(c => [c.id, c]));
         for (const row of all('SELECT id,remote_connection_id FROM connections WHERE peer_id = ?', peerId)) {
-          const before = catalog(previous).connections.find(c => c.id === row.remote_connection_id)?.contractAuthRevision;
-          const after = value.connections.find(c => c.id === row.remote_connection_id)?.contractAuthRevision;
-          if (after && after !== before) credentialsChanged(row.id);
+          const entry = session.contractCatalog.get(row.remote_connection_id);
+          const before = prior.get(row.remote_connection_id);
+          // A health update for one source must not cancel calls to unrelated handles.
+          if (JSON.stringify(before) !== JSON.stringify(entry)) {
+            const statusOnly = before && entry && JSON.stringify({ ...before, status: entry.status }) === JSON.stringify(entry);
+            connectionChanged(row.id, statusOnly ? providerHealthChange(before.status, entry) : undefined);
+          }
+          if (entry?.contractAuthRevision && entry.contractAuthRevision !== before?.contractAuthRevision) credentialsChanged(row.id);
+          // Validation retains credential grants only for direct shares.
+          if (entry?.status === 'ok' && entry.credentialProvider) healthySources.set(row.id, entry.credentialProvider.format);
         }
+        recoverSourceSignInErrors(healthySources);
         send({ type: 'catalog.accepted', version: message.version ?? null }); void refresh();
       } catch (error: any) { send({ type: 'catalog.rejected', error: String(error.message).slice(0, 500) }); socket.close(1008, 'Invalid peer catalogue or identity'); }
       return;
@@ -457,7 +473,10 @@ export async function requestPeer<T>(peerId: string, userId: string, operation: 
       resolve: value => { cleanup(); resolve(value); },
       reject: error => { cleanup(); reject(error); }, timer,
     });
-    unsubscribe = onConnectionChange(id => { if (!id || handles.has(id)) abort(); });
+    unsubscribe = onConnectionChange((id, reason) => {
+      if (operation === 'credentials' && reason === 'provider-health') return;
+      if (!id || handles.has(id)) abort();
+    });
     signal?.addEventListener('abort', abort, { once: true });
     session.socket.send(frame);
   });

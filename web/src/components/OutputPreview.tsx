@@ -4,7 +4,7 @@ import { ApiError, api } from '../api';
 import { Button, Spinner } from './ui';
 
 export interface OutputMetadata { state: string; captureId?: string; expiresAt?: number }
-interface OutputReply extends OutputMetadata { preview?: unknown; decisionAt: number; displayForMs?: number }
+interface OutputReply extends OutputMetadata { preview?: unknown; decisionAt: number; displayForMs?: number; truncated?: boolean }
 
 const explanations: Record<string, string> = {
   legacy: 'This request was logged before output previews were available.',
@@ -91,6 +91,7 @@ export function OutputPreview({ id, metadata }: { id: number; metadata: OutputMe
   const reveal = () => { const fromRetry = document.activeElement === retry.current; if (fromRetry) requestAnimationFrame(() => button.current?.focus()); setState('retained'); setExpanded(true); setAttempt(n => n + 1); };
   const hide = () => { setExpanded(false); setData(undefined); setLoading(false); };
   const eligible = state === 'retained' || state === 'captured';
+  const truncated = data?.truncated === true;
   return (
     <section className="min-w-0 space-y-2" aria-labelledby={panel + '-heading'}>
       <div className="flex flex-col items-start gap-2 sm:flex-row sm:items-center sm:justify-between">
@@ -98,14 +99,16 @@ export function OutputPreview({ id, metadata }: { id: number; metadata: OutputMe
         {(eligible || expanded) && <Button ref={button} size="sm" className="focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 dark:focus-visible:outline-indigo-400" aria-expanded={expanded} aria-controls={panel} onClick={expanded ? hide : reveal}>{expanded ? 'Hide output' : 'View output'}</Button>}
       </div>
       <div role="status" aria-live="polite" className={data ? 'sr-only' : 'text-xs text-zinc-500 dark:text-zinc-400'}>
-        {loading ? <span className="inline-flex items-center gap-2"><Spinner className="size-3" />Loading output preview…</span> : data ? 'Output preview loaded.' : explanations[state] ?? 'Previews are available for selected operations.'}
+        {loading ? <span className="inline-flex items-center gap-2"><Spinner className="size-3" />Loading output preview…</span> : data ? 'Output preview loaded.' : explanations[state] ?? 'A preview is not available for this response.'}
       </div>
       {state === 'failed' && <Button ref={retry} size="sm" onClick={reveal}>Retry</Button>}
       <div id={panel} hidden={!expanded}>
         {data && <div className="space-y-2">
-          <p className="text-xs text-zinc-500 dark:text-zinc-400">Redacted JSON · Only selected fields are shown.</p>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400">{typeof data.preview === 'string' ? 'Text preview' : 'JSON preview'}</p>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400">Known secrets are masked, but unknown secrets may remain. Output may contain sensitive information. Previews may be truncated.</p>
+          {truncated && <p role="note" className="text-xs text-amber-700 dark:text-amber-300">Some output was truncated.</p>}
           <p className="text-xs text-zinc-500 dark:text-zinc-400">Available until {new Date(data.expiresAt!).toLocaleString(undefined, { ...(new Date(data.expiresAt!).toDateString() !== new Date().toDateString() ? { dateStyle: 'medium' as const } : {}), timeStyle: 'short' })}</p>
-          <pre className="whitespace-pre-wrap break-all rounded-lg bg-zinc-50 p-3 font-mono text-[12.5px] text-zinc-800 dark:bg-zinc-950 dark:text-zinc-200">{JSON.stringify(data.preview, null, 2)}</pre>
+          <pre className="whitespace-pre-wrap break-all rounded-lg bg-zinc-50 p-3 font-mono text-[12.5px] text-zinc-800 dark:bg-zinc-950 dark:text-zinc-200">{typeof data.preview === 'string' ? data.preview : JSON.stringify(data.preview, null, 2) ?? '(No preview content)'}</pre>
         </div>}
       </div>
     </section>

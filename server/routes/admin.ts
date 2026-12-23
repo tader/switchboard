@@ -1,6 +1,7 @@
 import { outputRetentionSettings, setOutputRetention } from '../activity-output.ts';
 import { adminConnectionPolicies, setConnectionPolicy } from '../connection-policies.ts';
 import { acknowledgeConnectionPolicyNotice, connectionPolicyNotice } from '../connection-policy-upgrades.ts';
+import { z } from 'zod';
 import { Hono, type Context } from 'hono';
 import { type Env, requireAdmin, requireUser } from '../auth.ts';
 import { badRequest } from '../http.ts';
@@ -37,6 +38,7 @@ admin.put('/activity-retention', async c => {
 });
 
 const view = (p: PluginRecord) => ({
+  access: (() => { try { return plugins.reviewAccess(p); } catch { return undefined; } })(),
   connectionPolicyNotice: connectionPolicyNotice(p.manifest),
   id: p.id,
   kind: p.manifest.kind,
@@ -52,7 +54,7 @@ const view = (p: PluginRecord) => ({
   enabled: p.enabled,
   status: p.status,
   error: p.error,
-  hasSettings: !!p.manifest.settings?.length,
+  hasSettings: !!plugins.settingsFields(p).length,
   services: p.services.map((s) => ({ id: s.id, name: s.name, connectionPolicies: s.connectionPolicies, methods: s.authMethods.filter((m) => !m.hidden).map((m) => ({ id: m.id, name: m.name, unavailable: m.unavailable })) })),
   icon: pluginIcon(p),
   loadedAt: p.loadedAt,
@@ -99,8 +101,8 @@ admin.post('/plugins/update/plan', async (c) => {
 });
 
 admin.post('/plugins/apply', async (c) => {
-  const { planId } = await pluginRequest(c);
-  const result = await applyPlan(planId, githubContext(c));
+  const { planId, approvals } = await pluginRequest(c);
+  const result = await applyPlan(planId, githubContext(c), approvals);
   return c.json({ ...result, plugins: result.ids.map((id) => view(plugins.get(id))) });
 });
 
@@ -132,6 +134,13 @@ admin.post('/plugins/:id/rollback', async (c) => {
   const id = c.req.param('id');
   await rollbackContract(id, githubContext(c));
   return c.json(view(plugins.get(id)));
+});
+
+admin.post('/plugins/:id/access', async c => {
+  const input = z.strictObject({revision:z.string().length(64),action:z.enum(['revoke','unrestricted','isolated']),features:z.array(z.string()).max(64).default([])}).safeParse(await c.req.json());
+  if (!input.success) throw badRequest('Invalid access decision');
+  await plugins.changeAccess(c.req.param('id'),c.get('user').id,input.data);
+  return c.json(view(plugins.get(c.req.param('id'))));
 });
 
 admin.post('/plugins/:id/reload', async (c) => {

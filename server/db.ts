@@ -9,6 +9,11 @@ import { config } from './config.ts';
 
 export let db: DatabaseSync;
 
+export const pluginApprovalSchema = `CREATE TABLE IF NOT EXISTS plugin_approvals (
+     plugin_id TEXT PRIMARY KEY,
+     decision TEXT NOT NULL
+   );`;
+
 const migrations: string[] = [
   `
   CREATE TABLE users (
@@ -377,7 +382,57 @@ const migrations: string[] = [
    );
    INSERT INTO contract_generations VALUES (0, '[]');
    INSERT INTO active_contract_generation VALUES (1, 0);`,
+  `CREATE TABLE client_roles (
+     id TEXT PRIMARY KEY,
+     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     name TEXT NOT NULL COLLATE NOCASE,
+     UNIQUE(user_id, name)
+   );
+   CREATE TABLE client_role_connections (
+     role_id TEXT NOT NULL REFERENCES client_roles(id) ON DELETE CASCADE,
+     connection_id TEXT NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
+     PRIMARY KEY(role_id, connection_id)
+   );
+   ALTER TABLE api_tokens ADD COLUMN role_id TEXT REFERENCES client_roles(id);
+   ALTER TABLE oauth_codes ADD COLUMN role_id TEXT REFERENCES client_roles(id) ON DELETE CASCADE;`,
+  pluginApprovalSchema,
+  `CREATE TABLE local_caller_epochs (
+     token_id TEXT NOT NULL REFERENCES api_tokens(id) ON DELETE CASCADE,
+     connection_id TEXT NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
+     epoch TEXT NOT NULL, PRIMARY KEY(token_id,connection_id)
+   );
+   CREATE TRIGGER local_caller_revocation AFTER UPDATE OF connection_ids,role_id ON api_tokens BEGIN
+     INSERT OR REPLACE INTO local_caller_epochs(token_id,connection_id,epoch)
+     SELECT NEW.id,c.id,hex(randomblob(16)) FROM connections c
+     WHERE c.user_id=NEW.user_id
+       AND CASE WHEN OLD.role_id IS NULL THEN OLD.connection_ids IS NULL OR c.id IN (SELECT value FROM json_each(OLD.connection_ids))
+           ELSE EXISTS(SELECT 1 FROM client_role_connections WHERE role_id=OLD.role_id AND connection_id=c.id) END
+       AND NOT CASE WHEN NEW.role_id IS NULL THEN NEW.connection_ids IS NULL OR c.id IN (SELECT value FROM json_each(NEW.connection_ids))
+           ELSE EXISTS(SELECT 1 FROM client_role_connections WHERE role_id=NEW.role_id AND connection_id=c.id) END;
+   END;
+   CREATE TRIGGER local_role_revocation BEFORE DELETE ON client_role_connections BEGIN
+     INSERT OR REPLACE INTO local_caller_epochs(token_id,connection_id,epoch)
+     SELECT id,OLD.connection_id,hex(randomblob(16)) FROM api_tokens WHERE role_id=OLD.role_id
+       AND EXISTS(SELECT 1 FROM connections WHERE id=OLD.connection_id);
+   END;`,
 ];
+
+// Offline maintenance must never create a database or upgrade its schema.
+export function openCurrentDb(readOnly: boolean) {
+  const file = path.join(config.dataDir, 'switchboard.db');
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile() || stat.nlink !== 1) throw Error('Invalid database');
+  const existing = new DatabaseSync(file, { readOnly });
+  try {
+    existing.exec('PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON');
+    if (existing.prepare('PRAGMA user_version').get()?.user_version !== migrations.length)
+      throw Error('Start the matching server to upgrade the database first');
+    db = existing;
+  } catch (error) {
+    existing.close();
+    throw error;
+  }
+}
 
 export function initDb() {
   // Data from before the rename to Switchboard is moved over once.

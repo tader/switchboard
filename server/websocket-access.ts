@@ -1,3 +1,4 @@
+import { tokenConnectionIds } from './client-roles.ts';
 import { peerConnection } from './peers.ts';
 import type { Context } from 'hono';
 import type { Env } from './auth.ts';
@@ -27,7 +28,7 @@ export function websocketAccess(c: Context<Env>): WebSocketAccess {
     if (tokenId) {
       const row = one('SELECT * FROM api_tokens WHERE id = ? AND user_id = ?', tokenId, user.id);
       if (!row || (row.expires_at && row.expires_at <= Date.now()) || (row.audience === 'mcp' && !mcpEndpoint)) throw new HttpError(403, 'Access revoked or expired');
-      if (row.connection_ids && !JSON.parse(row.connection_ids).includes(id)) throw new HttpError(403, 'This token cannot use that connection');
+      if (tokenConnectionIds(row)?.includes(id) === false) throw new HttpError(403, 'This token cannot use that connection');
     } else if (!sessionHash || !one('SELECT 1 FROM sessions WHERE token_hash = ? AND user_id = ? AND expires_at > ?', sessionHash, user.id, Date.now())) throw new HttpError(403, 'Session expired');
   } };
 }

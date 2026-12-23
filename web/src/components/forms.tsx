@@ -1,3 +1,4 @@
+import { FolderInput, type FolderFieldSource } from './FolderInput';
 import { useEffect, useState } from 'react';
 import { ChevronRight, X } from 'lucide-react';
 import { api } from '../api';
@@ -31,8 +32,8 @@ function AuthenticationSource({ id, format, value, required, onChange }: { id: s
  * they are shown empty, and left empty they keep that value.
  */
 export function FieldsForm({
-  fields, values, onChange, secretsSet = [], idPrefix = 'f',
-}: { fields: Field[]; values: Record<string, any>; onChange: (v: Record<string, any>) => void; secretsSet?: string[]; idPrefix?: string }) {
+  fields, values, onChange, secretsSet = [], idPrefix = 'f', fieldSource,
+}: { fields: Field[]; values: Record<string, any>; onChange: (v: Record<string, any>) => void; secretsSet?: string[]; idPrefix?: string; fieldSource?: FolderFieldSource }) {
   const basic = fields.filter((f) => !f.advanced);
   const advanced = fields.filter((f) => f.advanced);
   const hasAdvancedValue = advanced.some((f) => values[f.key] && values[f.key] !== f.default);
@@ -45,6 +46,9 @@ export function FieldsForm({
     const keep = f.type === 'secret' && secretsSet.includes(f.key);
     let control;
     switch (f.type) {
+      case 'folder':
+        control = <FolderInput id={id} fieldKey={f.key} source={fieldSource} value={value} required={f.required} onChange={v => set(f.key, v)} />;
+        break;
       case 'credential-source':
         control = <AuthenticationSource id={id} format={f.credentialFormat ?? ''} value={value} required={f.required} onChange={v => set(f.key, v)} />;
         break;

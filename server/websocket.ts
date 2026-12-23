@@ -12,6 +12,8 @@ import { acquireWebSocket, abortable, type ManagedWebSocket } from './websocket-
 import { WS_LIMITS, jsonSize, validateWebSocketValue } from './websocket-schema.ts';
 import { HttpError, badRequest, notFound } from './http.ts';
 import { randomId, sha256 } from './crypto.ts';
+import { beginOutputCapture, outputCaptureFence, type OutputSecret } from './activity-output.ts';
+import { getCredential, sourceConnection } from './credentials.ts';
 
 export type WebSocketAction = 'operations' | 'operation' | 'call' | 'subscriptions' | 'subscribe' | 'read' | 'unsubscribe';
 export interface WebSocketInput {
@@ -31,7 +33,7 @@ interface Subscription {
   status: 'active' | 'stopped' | 'interrupted' | 'expired'; reason?: string;
   expiresAt: number; events: Event[]; bytes: number; sequence: number; droppedThrough: number;
   controller: AbortController; stop?: () => void | Promise<void>; session?: ManagedWebSocket;
-  wakes: Set<() => void>; caller?: Caller;
+  wakes: Set<() => void>; caller?: Caller; outputSecrets?: OutputSecret[];
 }
 const subscriptions = new Map<string, Subscription>();
 const own = (s: Subscription, access: WebSocketAccess) => s.access.user.id === access.user.id && s.access.principal === access.principal;
@@ -42,6 +44,31 @@ function audit(access: WebSocketAccess, row: any, input: WebSocketInput, caller:
     method: 'WS', status, durationMs: Date.now() - started, requestSize: Buffer.byteLength(JSON.stringify(input)), responseSize, wsOperation: lifecycle ?? input.action,
     wsTarget: input.operationId ?? input.subscriptionId, wsOutcome: status < 400 ? 'success' : status === 499 ? 'cancelled' : 'error',
     requestBody: redactBody(JSON.stringify(input), 'application/json'), error: status >= 400 ? reason ?? 'WebSocket operation failed' : undefined });
+}
+function secretStrings(value: unknown, name = ''): OutputSecret[] {
+  if (typeof value === 'string') return value ? [{ value, kind: /token/i.test(name) && !/secret|password|private/i.test(name) ? 'token' : 'secret' }] : [];
+  if (typeof value === 'number' && Number.isFinite(value) && /pass|secret|token|key|^pin$|^otp$|^code$/i.test(name)) return [{ value: String(value), kind: 'secret' }];
+  if (!value || typeof value !== 'object') return [];
+  return Object.entries(value).flatMap(([key, item]) => secretStrings(item, key));
+}
+function connectionSecrets(userId: string, id: string): OutputSecret[] | undefined {
+  try {
+    const loaded = loadConnection(userId, id);
+    const collect = (conn: typeof loaded.conn, fields: typeof loaded.method.fields) => [
+      ...secretStrings(conn.credentials),
+      ...Object.entries(conn.config).flatMap(([key, value]) =>
+        fields?.some(field => field.key === key && field.type === 'secret') || /pass|secret|token|api[-_]?key|credential|^pin$|^otp$/i.test(key) ? secretStrings(value, key) : []),
+    ];
+    const secrets = collect(loaded.conn, loaded.method.fields);
+    if (loaded.row.credential_id) {
+      const source = sourceConnection(getCredential(userId, loaded.row.credential_id));
+      secrets.push(...collect(source.conn, source.method.fields));
+    }
+    return secrets;
+  } catch {
+    console.warn('Activity output capture omitted: secret inventory unavailable');
+    return undefined;
+  }
 }
 function terminal(s: Subscription, status: Subscription['status'], reason?: string) {
   if (s.status !== 'active') return;
@@ -217,6 +244,10 @@ export async function executeWebSocket(access: WebSocketAccess, ref: string, inp
   jsonSize(input, WS_LIMITS.arguments);
   const started = Date.now();
   const operationSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(WS_LIMITS.commandMs)]) : AbortSignal.timeout(WS_LIMITS.commandMs);
+  const eligible = !!caller && !caller.peerId && caller.source !== 'plugin' && !access.peerId && !row.peer_id;
+  const captureFence = eligible ? outputCaptureFence() : undefined;
+  const initialSecrets = eligible && (input.action === 'call' || input.action === 'subscribe') ? connectionSecrets(access.user.id, row.id) : undefined;
+  let subscription: Subscription | undefined;
   try {
     await abortable(Promise.resolve(), operationSignal);
     let result: any;
@@ -224,6 +255,7 @@ export async function executeWebSocket(access: WebSocketAccess, ref: string, inp
       sweep(); result = { subscriptions: [...subscriptions.values()].filter(s => s.connectionId === row.id && own(s, access)).map(view) };
     } else if (input.action === 'read' || input.action === 'unsubscribe') {
       const s = getSubscription(access, row.id, input.subscriptionId);
+      subscription = s;
       if (input.action === 'read') result = await read(s, input, operationSignal);
       else { terminal(s, 'stopped'); result = view(s); }
     } else if (row.peer_id) {
@@ -271,6 +303,7 @@ export async function executeWebSocket(access: WebSocketAccess, ref: string, inp
         try {
           if (!session.adapter.subscribe) throw badRequest('Plugin does not implement subscriptions');
           s = allocate(access, row.id, op.id, caller); s.session = session;
+          subscription = s;
           const sub = s;
           const disconnected = () => terminal(sub, 'interrupted', session.reason ?? 'Upstream WebSocket disconnected');
           if (session.controller.signal.aborted) disconnected();
@@ -293,6 +326,20 @@ export async function executeWebSocket(access: WebSocketAccess, ref: string, inp
     }
     const size = jsonSize(result, WS_LIMITS.message);
     const auditId = audit(access, row, input, caller, started, 200, size);
+    if (eligible && (input.action === 'subscribe' || input.action === 'call' || (input.action === 'read' && result.events.length))) {
+      const previous = input.action === 'read' ? subscription?.outputSecrets : initialSecrets;
+      const current = connectionSecrets(access.user.id, row.id);
+      const secrets = previous && current ? [...previous, ...current] : undefined;
+      if (input.action === 'subscribe' && subscription) subscription.outputSecrets = secrets;
+      if (auditId && secrets && captureFence && (input.action === 'call' || input.action === 'read')) {
+        try {
+          const value = input.action === 'call' ? result.result : result;
+          beginOutputCapture(auditId, access.user.id, secrets, captureFence)?.capture(JSON.parse(JSON.stringify(value)));
+        } catch {
+          console.warn('Activity output capture omitted: preview capture failed');
+        }
+      }
+    }
     return auditId ? { ...result, auditId } : result;
   } catch (error: any) {
     audit(access, row, input, caller, started, error.status ?? 502);

@@ -1,0 +1,220 @@
+import {createHash} from 'node:crypto'
+import YAML from 'yaml'
+import type {AuthMethod,ServiceDefinition,Field} from '../api.ts'
+import type {PluginRecord} from '../manager.ts'
+import type {Grant} from './permissions.ts'
+import type {Upload} from './upload.ts'
+import {permissionSchema} from './permissions.ts'
+import {approvedRequest} from './network.ts'
+import {forwardStream} from './stream.ts'
+import {limitedText} from '../../public-network.ts'
+import {forbidden} from '../../http.ts'
+import {onAccessChange} from '../../access-events.ts'
+import {onConnectionChange} from '../../connection-events.ts'
+
+type Rule=Extract<Grant,{type:'network.http'}>['rules'][number]
+const digest=(data:unknown)=>createHash('sha256').update(JSON.stringify(data)).digest('hex')
+const validToken=(s:unknown):s is string=>typeof s==='string' && /^[a-zA-Z0-9._~+/-]{1,16384}=*$/.test(s) && s.length<=16384
+
+export function hostFields(p:PluginRecord):Field[] {
+  const parsed=permissionSchema.safeParse(p.manifest.permissions)
+  const grant=parsed.success && parsed.data.required[0]
+  if (!grant || grant.type!=='network.http') return []
+  const rule=grant.rules[0]
+  const auth=rule.hostApi?.signIn
+  if (!auth) return []
+  const key='sbOAuth_'+digest([p.id,p.source?.repo.toLowerCase(),p.source?.path,rule])
+  return [{key:key+'_id',label:'OAuth client ID for '+auth.authorizeUrl},
+    {key:key+'_secret',label:'OAuth client secret for '+auth.tokenUrl,type:'secret',
+      description:'Used only by the host. Leave blank to keep the current value.'}]
+}
+
+// This capability only authorizes the caller's own URL. No plugin callback
+// receives the request, response, credential, upload stream or token exchange.
+export function checkApiTarget(rule:Rule,url:URL,method:string) {
+  const api=rule.hostApi
+  if (!api || url.username || url.password || url.href.includes('#') || url.protocol!=='https:' ||
+      !rule.methods.some(m=>m===method) ||
+      !(url.origin===rule.origin || (url.origin===api.uploadOrigin && method==='POST')) ||
+      (rule.path!=='/' && (url.pathname!==rule.path && !url.pathname.startsWith(rule.path+'/') ||
+        /%(?:25|2e|2f|5c)/i.test(url.pathname) || url.pathname.includes('//'))))
+    throw forbidden('Outside the approved API')
+}
+
+function parseReference(text:string,format:string) {
+  if (format==='yaml') return YAML.parse(text,{maxAliasCount:50})
+  if (format==='json') return JSON.parse(text)
+  const marker=/__redoc_state\s*=\s*/.exec(text)
+  if (marker) {
+    const start=marker.index+marker[0].length
+    let level=0,quoted=false
+    for (let i=start;i<text.length;i++) {
+      const c=text[i]
+      if (quoted && c==='\\') i++
+      else if (c==='"') quoted=!quoted
+      else if (!quoted && c==='{') level++
+      else if (!quoted && c==='}' && --level===0) return JSON.parse(text.slice(start,i+1)).spec.data
+    }
+  }
+  throw forbidden('Invalid API reference')
+}
+
+export async function hostService(id:string,name:string,rule:Rule,source:string,lifetime:AbortSignal,
+  clientId?:string,secret?:string,send=approvedRequest) {
+  const api=rule.hostApi!
+  const baseUrl=rule.origin+(api.absolutePaths || rule.path==='/' ? '' : rule.path)
+  const headers={'user-agent':'switchboard',accept:'application/json','accept-encoding':'identity'}
+  const deadline=()=>AbortSignal.any([lifetime,AbortSignal.timeout(20000)])
+  // All callers below choose a reviewed URL or check the complete client URL.
+  const request=(url:string,method:string,signal:AbortSignal,extra:Record<string,string>,body?:string|Uint8Array|URLSearchParams|null,upload?:Upload)=>
+    send([{type:'network.connect'}],url,signal,method,body,undefined,undefined,!!upload,upload,undefined,{...headers,...extra},true)
+  const account=async(token:string)=>{
+    if (!validToken(token)) throw forbidden('Invalid API credential')
+    const response=await request((api.identityOrigin??rule.origin)+api.identityPath,'GET',deadline(),{authorization:'Bearer '+token})
+    if (!response.ok) {await response.body?.cancel();throw forbidden('Account check rejected')}
+    const text=await limitedText(response,256*1024)
+    let data
+    try {data=JSON.parse(text)} catch {throw forbidden('Invalid account response')}
+    const subject=data?.id??data?.sub
+    if ((!Number.isSafeInteger(subject) && typeof subject!=='string') || !/^[a-zA-Z0-9._:@-]{1,200}$/.test(String(subject)) ||
+        String(subject)===token || String(subject)===secret) throw forbidden('Invalid account identity')
+    lifetime.throwIfAborted()
+    return {id:String(subject),label:String(subject)}
+  }
+  const methods:AuthMethod[]=[]
+  function add(method:AuthMethod,readOnly=false) {
+    const authorize=method.authorize
+    // Changing source, app identity or the approved API retires prior methods.
+    method.id=method.id+'-'+digest([source,rule,method.id,method.id==='token'?null:clientId]).slice(0,32)
+    delete method.token
+    method.authorize=async(req,conn,opts)=>{
+      lifetime.throwIfAborted()
+      if (method.unavailable || conn.methodId!==method.id) throw forbidden('Reconnect this account')
+      checkApiTarget(rule,req.url,req.method)
+      if (readOnly && !['GET','HEAD'].includes(req.method)) throw forbidden('Read-only connection')
+      const result=await authorize(req,conn,opts)
+      lifetime.throwIfAborted()
+      return result
+    }
+    methods.push(method)
+  }
+  if (api.personalToken) add({
+    id:'token',name:'Personal API token',fields:[{key:'token',label:'API token for '+rule.origin,type:'secret',required:true}],
+    async connect({config}) {
+      const token=String(config.token??'').trim()
+      return {config:{},credentials:{token},account:await account(token)}
+    },
+    authorize(req,conn) {
+      if (!validToken(conn.credentials.token)) throw forbidden('Reconnect this account')
+      req.headers.set('authorization','Bearer '+conn.credentials.token)
+    },
+  })
+  const auth=api.signIn
+  if (auth) {
+    const {authorizationCode,clientCredentials,deviceCode}=await import('../../../plugins/oauth2/index.ts')
+    lifetime.throwIfAborted()
+    const scopes=(config:Record<string,unknown>)=>{
+      const chosen=String(config.scopes??(auth.defaults??auth.scopes).join(' ')).split(/[\s,]+/).filter(Boolean)
+      if (chosen.some(s=>!auth.scopes.includes(s)) || config.__credentialScopes !== undefined) throw forbidden('Scope outside approved list')
+      return [...new Set(chosen)]
+    }
+    const fields:Field[]=[{key:'scopes',label:'OAuth scopes',advanced:true,required:false,
+      default:(auth.defaults??auth.scopes).join(' '),description:'Approved scopes include '+auth.scopes.join(', ')}]
+    const exchange=async(form:URLSearchParams,device=false,exact?:string[])=>{
+      const url=device?auth.deviceUrl!:auth.tokenUrl
+      const extra:Record<string,string>={}
+      if (!device && auth.basic && secret)
+        extra.authorization='Basic '+Buffer.from(encodeURIComponent(clientId!)+':'+encodeURIComponent(secret)).toString('base64')
+      const response=await request(url,'POST',deadline(),extra,form)
+      const text=await limitedText(response,65536)
+      let data
+      try {data=JSON.parse(text)} catch {throw forbidden('Invalid OAuth response')}
+      lifetime.throwIfAborted()
+      if (data?.error) {
+        const error=['authorization_pending','slow_down','expired_token','access_denied','invalid_grant'].includes(data.error)?data.error:'oauth_error'
+        return Response.json({error},{status:400})
+      }
+      if (!response.ok || !data) throw forbidden('OAuth request rejected')
+      if (device) {
+        const uri=URL.parse(data.verification_uri??data.verification_url)
+        if (!uri || uri.origin!==new URL(auth.authorizeUrl).origin || uri.username || uri.password ||
+            typeof data.device_code!=='string' || typeof data.user_code!=='string') throw forbidden('Invalid device authorization')
+        return Response.json({verification_uri:uri.href,user_code:data.user_code,device_code:data.device_code,
+          expires_in:data.expires_in,interval:data.interval})
+      }
+      if (exact) {
+        const granted=typeof data.scope==='string'?data.scope.split(' ').filter(Boolean):[]
+        if ((data.scope===undefined && form.get('grant_type')!=='refresh_token') ||
+            (data.scope!==undefined && (granted.some((s:string)=>!exact.includes(s)) || exact.some(s=>!granted.includes(s)))))
+          throw forbidden('Unexpected OAuth permissions')
+      }
+      if (!validToken(data.access_token) || data.access_token===secret ||
+          (data.refresh_token!==undefined && (!validToken(data.refresh_token)||data.refresh_token===secret)) ||
+          (!exact && data.scope!==undefined && (typeof data.scope!=='string'||data.scope.split(/[ ,]+/).some((s:string)=>s && !auth.scopes.includes(s)))))
+        throw forbidden('Unexpected OAuth response')
+      return Response.json({access_token:data.access_token,refresh_token:data.refresh_token,expires_in:data.expires_in,scope:data.scope})
+    }
+    const shared={clientId,clientSecret:secret,tokenUrl:auth.tokenUrl,tokenAuth:auth.basic?'basic' as const:'post' as const,
+      exchange:(form:URLSearchParams)=>exchange(form)}
+    const user={...shared,fields,scopes,scopeSeparator:auth.commaSeparated?',':' ',
+      identify:(c:{accessToken:string})=>account(c.accessToken)}
+    const unavailable='Configure the OAuth application in plugin settings.'
+    const browser={...user,authorizeUrl:auth.authorizeUrl,pkce:auth.pkce,
+      authorizeParams:{...(auth.showDialog?{show_dialog:'true'}:{}),
+        ...(auth.offlineConsent?{access_type:'offline',prompt:'consent select_account',include_granted_scopes:'false'}:{})},
+      unavailable:clientId && (!auth.confidential || secret)?undefined:unavailable}
+    if (auth.access) {
+      for (const [index,option] of auth.access.entries()) {
+        const fixed=[...auth.scopes,option.scope]
+        add(authorizationCode({...browser,id:'oauth-'+index,fields:[],
+          name:(option.readOnly?'Read only · ':'Sign in · ')+option.scope,
+          scopes:config=>{
+            if (config.__credentialScopes!==undefined) throw forbidden('Unexpected scopes')
+            return fixed
+          },
+          exchange:form=>exchange(form,false,fixed),
+        }),option.readOnly)
+      }
+    } else add(authorizationCode(browser))
+    if (auth.deviceUrl) add(deviceCode({...user,clientSecret:undefined,deviceAuthorizationUrl:auth.deviceUrl,
+      requestDevice:form=>exchange(form,true),unavailable:clientId?undefined:unavailable}))
+    if (auth.clientCredentials) add(clientCredentials({...shared,id:'app',name:'Application access',
+      identify:()=>({id:'app',label:'Application'}),unavailable:clientId && secret?undefined:unavailable}))
+  }
+  let cache:{at:number;doc:object}|undefined
+  const ref=api.reference
+  const service:ServiceDefinition={id,name,baseUrl,allowedHosts:[new URL(baseUrl).host,...(api.uploadOrigin?[new URL(api.uploadOrigin).host]:[])],
+    authMethods:methods,openapi:ref?async()=>{
+      lifetime.throwIfAborted()
+      if (cache && Date.now()-cache.at<86400000) return cache.doc
+      const response=await request(ref.url,'GET',AbortSignal.any([lifetime,AbortSignal.timeout(60000)]),{accept:'*/*'})
+      if (!response.ok) {await response.body?.cancel();throw forbidden('Reference unavailable')}
+      const parsed=parseReference(await limitedText(response,32*1024*1024),ref.format)
+      lifetime.throwIfAborted()
+      if (!parsed?.paths || typeof parsed.paths!=='object') throw forbidden('Invalid API reference')
+      const doc={...parsed,servers:[{url:baseUrl}]}
+      // Legacy descriptions may also supply a host and base path.
+      delete doc.host
+      delete doc.basePath
+      delete doc.schemes
+      cache={at:Date.now(),doc}
+      return doc
+    }:undefined}
+  async function dispatch(url:URL,method:string,signal?:AbortSignal,scope?:{headers?:Headers;connection:string;body?:string|Uint8Array|null;upload?:Upload}) {
+    checkApiTarget(rule,url,method)
+    const authorization=scope?.headers?.get('authorization')
+    if (!scope || !authorization?.startsWith('Bearer ') || !validToken(authorization.slice(7))) throw forbidden('Missing authorization')
+    const extra:Record<string,string>={authorization}
+    for (const [k,v] of scope.headers??[]) if (['accept','content-type','if-match','if-none-match','range','cache-control','x-request-id'].includes(k) ||
+        /^x-[a-z0-9]+-api-version$/.test(k)) extra[k]=v
+    const changed=new AbortController()
+    const off=onConnectionChange(key=>{if(!key||key===scope.connection)changed.abort()})
+    const offAccess=onAccessChange(()=>changed.abort())
+    const release=()=>{off();offAccess()}
+    const active=AbortSignal.any([lifetime,changed.signal,...(signal?[signal]:[])])
+    try {
+      return await forwardStream(s=>request(url.href,method,s,extra,scope.body,scope.upload),active,release,120000,true)
+    } catch (error) {release();throw error}
+  }
+  return {service,dispatch}
+}

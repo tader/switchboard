@@ -6,6 +6,7 @@ import { Credentials } from './pages/Credentials';
 import { Suspense, lazy, useEffect, useState } from 'react';
 
 // The guides need a Markdown renderer and syntax highlighting; load them only when opened.
+const ConnectionView = lazy(() => import('./pages/ConnectionView'));
 const Docs = lazy(() => import('./pages/Docs').then((m) => ({ default: m.Docs })));
 import { Navigate, Route, Routes, useLocation } from 'react-router';
 import { api, type Info, type User, unauthorized } from './api';
@@ -62,6 +63,9 @@ export function App() {
           <Route path="/" element={<Navigate to="/connections" replace />} />
           <Route path="/connections" element={<Connections />} />
           <Route path="/credentials" element={<Credentials />} />
+          <Route path="/connections/:connectionId/views/:viewId" element={
+            <Suspense fallback={<Spinner className="size-5" />}><ConnectionView /></Suspense>
+          } />
           <Route path="/console" element={<Console />} />
           <Route path="/activity" element={<Activity />} />
           <Route

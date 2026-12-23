@@ -43,7 +43,7 @@ const V1_DIGESTS: Record<Category, string> = {
   calendar: "6073d28c54ccc868711c0c8cd6cc0be40417031e576da5c457696f0a30658dda",
   email: "d83bb034bdb87f2403d9a327cf5f3dcc69406d80e77eb59b1e0b56cfdac1773c",
   messaging: "4dad08656ced9f6d39c50c117e5bb33f3a88b72c88e134869e4439b76c1ee820",
-  filesystem: "34e68b3a23b024187b2ec127c5680d12fbc3ec6d07acca5f45c7611c504b3157",
+  filesystem: "cae422921cc3e290d6a71af9968bb665ec2a1e7559ab4a57a9c4f3ac78f73f12",
 };
 
 function builtin(
@@ -65,7 +65,7 @@ function builtin(
   const digest = createHash("sha256")
     .update(JSON.stringify({ ...identity, operations, changeEvents }))
     .digest("hex");
-  if (revision !== 1 || digest !== V1_DIGESTS[id])
+  if ((id === "filesystem" ? revision !== 2 : revision !== 1) || digest !== V1_DIGESTS[id])
     throw Error("Built-in descriptor has no matching frozen revision: " + id);
   return freeze({ selector: { ...identity, digest }, operations, changeEvents });
 }
@@ -84,7 +84,7 @@ const builtins = [
   ], "standard-v1", true),
   builtin("filesystem", FILESYSTEM_REVISION, filesystemOperations, [
     "filesystem.roots.list", "filesystem.entries.list", "filesystem.entries.get",
-    "filesystem.content.get", "filesystem.uploads.get",
+    "filesystem.content.get", "filesystem.uploads.get", "filesystem.jobs.get",
   ], "filesystem-v1", false),
 ];
 

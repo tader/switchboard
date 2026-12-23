@@ -824,8 +824,9 @@ export class Controller {
         if(op==='identity')console.log(fs.readFileSync('/managed-data/update-instance-id','utf8'));
         if(op==='retired-outputs'&&fs.existsSync('/managed-data/switchboard.db')){const {DatabaseSync}=require('node:sqlite');const db=new DatabaseSync('/managed-data/switchboard.db');try{if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit_outputs'").get()){db.exec("PRAGMA foreign_keys=ON; BEGIN IMMEDIATE; UPDATE audit_log SET output_state='expired' WHERE id IN (SELECT audit_id FROM audit_outputs); DELETE FROM audit_outputs; DELETE FROM audit_output_unlinks; COMMIT;");}}finally{db.close();}}
         if(op==='unlock')fs.rmSync('/managed-data/.server-lock',{force:true});
-        if(op==='snapshot'){check('/managed-data');for(const n of fs.readdirSync('/managed-data'))copy('/managed-data/'+n,'/transfer/'+n);own('/transfer');}
-        if(op==='restore'){for(const n of fs.readdirSync('/managed-data'))fs.rmSync('/managed-data/'+n,{recursive:true,force:true});for(const n of fs.readdirSync('/transfer'))copy('/transfer/'+n,'/managed-data/'+n);fs.rmSync('/managed-data/.server-lock',{force:true});const p='/managed-data/update-control.json';if(fs.existsSync(p)){const s=JSON.parse(fs.readFileSync(p));if(s.job)s.job.state='rolled-back';fs.writeFileSync(p,JSON.stringify(s),{mode:384});}}
+        const backedUp=n=>n!=='isolated-private'&&n!=='isolated-cache';
+        if(op==='snapshot'){check('/managed-data');for(const n of fs.readdirSync('/managed-data'))if(backedUp(n))copy('/managed-data/'+n,'/transfer/'+n);own('/transfer');}
+        if(op==='restore'){for(const n of fs.readdirSync('/managed-data'))if(n!=='isolated-private')fs.rmSync('/managed-data/'+n,{recursive:true,force:true});for(const n of fs.readdirSync('/transfer'))if(backedUp(n))copy('/transfer/'+n,'/managed-data/'+n);fs.rmSync('/managed-data/.server-lock',{force:true});const p='/managed-data/update-control.json';if(fs.existsSync(p)){const s=JSON.parse(fs.readFileSync(p));if(s.job)s.job.state='rolled-back';fs.writeFileSync(p,JSON.stringify(s),{mode:384});}}
         if(op==='rehearse'){const {DatabaseSync,backup}=require('node:sqlite');const db=new DatabaseSync('/managed-data/switchboard.db',{readOnly:true});try{await backup(db,'/transfer/switchboard.db');}finally{db.close();}own('/transfer');}
       })().catch(error=>{console.error('Data helper failed',error.code??'unknown',error.syscall??'unknown');process.exit(1);});`;
     const stateVolume = this.s.compose!.stateVolume;
@@ -838,7 +839,7 @@ export class Controller {
     if (this.s.mode !== 'compose') assertNoExternalData(this.s.dataDir);
     const dir = path.join(this.s.stateDir, 'backups', this.journal!.job.id); fs.mkdirSync(path.dirname(dir), { recursive: true, mode: 0o700 });
     fs.rmSync(dir, { recursive: true, force: true }); if (this.s.mode === 'compose') { fs.mkdirSync(dir, { mode: 0o700 }); await this.dataHelper('snapshot', dir, this.journal!.previous); }
-    else fs.cpSync(this.s.dataDir, dir, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true, filter: p => !/^Singleton/.test(path.basename(p)) && !(path.dirname(p) === this.s.dataDir && /^\.server-lease\.db(?:-|$)/.test(path.basename(p))) });
+    else fs.cpSync(this.s.dataDir, dir, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true, filter: p => !(path.dirname(p) === this.s.dataDir && ['isolated-private','isolated-cache'].includes(path.basename(p))) && !/^Singleton/.test(path.basename(p)) && !(path.dirname(p) === this.s.dataDir && /^\.server-lease\.db(?:-|$)/.test(path.basename(p))) });
     // Restrict every backup entry, even if original data had permissive modes.
     const restrict = (p: string) => { const st = fs.lstatSync(p); if (st.isSymbolicLink()) return; fs.chmodSync(p, st.isDirectory() ? 0o700 : 0o600 | (st.mode & 0o100)); if (st.isDirectory()) for (const name of fs.readdirSync(p)) restrict(path.join(p, name)); }; restrict(dir);
     fs.rmSync(path.join(dir, '.server-lock'), { force: true });
@@ -868,8 +869,16 @@ export class Controller {
           await this.dataHelper('restore', j.backup, j.previous);
         } else {
           const restore = path.join(this.s.stateDir, 'restore'); fs.rmSync(restore, { recursive: true, force: true }); fs.cpSync(j.backup, restore, { recursive: true, verbatimSymlinks: true });
-          if (fs.existsSync(this.s.dataDir)) { if (fs.existsSync(failed)) fs.rmSync(this.s.dataDir, { recursive: true }); else { fs.cpSync(this.s.dataDir, failed, { recursive: true, verbatimSymlinks: true }); fs.rmSync(this.s.dataDir, { recursive: true }); } }
-          fs.cpSync(restore, this.s.dataDir, { recursive: true, verbatimSymlinks: true }); fs.rmSync(restore, { recursive: true });
+          const excluded = ['isolated-private','isolated-cache'];
+          if (fs.existsSync(this.s.dataDir)) {
+            if (!fs.existsSync(failed)) fs.cpSync(this.s.dataDir, failed, { recursive: true, verbatimSymlinks: true,
+              filter: p => path.dirname(p) !== this.s.dataDir || !excluded.includes(path.basename(p)) });
+            for (const name of fs.readdirSync(this.s.dataDir)) {
+              if (name !== 'isolated-private') fs.rmSync(path.join(this.s.dataDir,name), {recursive:true,force:true});
+            }
+          }
+          fs.cpSync(restore, this.s.dataDir, { recursive: true, verbatimSymlinks: true,
+            filter: p => path.dirname(p) !== restore || !excluded.includes(path.basename(p)) }); fs.rmSync(restore, { recursive: true });
         }
       }
       await this.start(j.previous); await this.ready();

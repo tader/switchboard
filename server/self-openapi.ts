@@ -9,6 +9,19 @@ const json = (schema: object, example?: unknown) => ({ required: true, content: 
 const ok = { '200': { description: 'OK' } };
 const pairs = { description: 'Array of {key, value, enabled?} or an object', oneOf: [{ type: 'array', items: { type: 'object' } }, { type: 'object' }] };
 
+const clientRole = {
+  type: 'object', required: ['name', 'connectionIds'],
+  properties: {
+    name: { type: 'string', maxLength: 80, description: 'Unique role name within your account' },
+    connectionIds: { type: 'array', items: { type: 'string' }, description: 'IDs of connections you own or can use through a peer' },
+  },
+};
+const tokenFields = {
+  name: { type: 'string', description: 'Shown on the tokens page and in Activity' },
+  connectionIds: { type: 'array', items: { type: 'string' }, nullable: true, description: 'Replace any role with these connections. Use null for full access.' },
+  roleId: { type: 'string', description: 'Use the current connections of this client role. Omit connectionIds when specifying a role.' },
+};
+
 const call = {
   type: 'object',
   required: ['connection'],
@@ -63,7 +76,7 @@ export function openapiDocument() {
     security: [{ token: [] }],
     paths: {
       '/api/audit/{id}/output': { get: op('Activity', 'Reveal a retained redacted output preview', {
-        parameters: [id('Audit entry id')], description: 'Full-access owner only. No-store. Returns state; retained responses include preview, captureId, expiresAt, decisionAt and displayForMs (at most 15000). Never reruns the service request.',
+        parameters: [id('Audit entry id')], description: 'Full-access owner only. No-store. Returns state; retained responses include preview, truncated, captureId, expiresAt, decisionAt and displayForMs (at most 15000). Never reruns the service request.',
       }) },
       '/api/audit/{id}/output/status': { get: op('Activity', 'Renew output display without fetching its payload', {
         parameters: [id('Audit entry id')], description: 'Same owner authorization and deadline as reveal. No preview field. Anchor displayForMs to monotonic time at request send. Poll every 5 seconds; clear on failed checks or page hide.',
@@ -194,6 +207,17 @@ export function openapiDocument() {
           requestBody: { content: { 'application/json': { schema: { type: 'object' }, example: {} } } },
         }),
       },
+      '/api/client-roles': {
+        get: op('Tokens', 'List your client roles with their IDs and connection IDs'),
+        post: op('Tokens', 'Create a client role', { description: 'Choose at least one connection.', requestBody: json(clientRole) }),
+      },
+      '/api/client-roles/{id}': {
+        put: op('Tokens', 'Replace a client role', {
+          parameters: [id('Role id')], requestBody: json(clientRole),
+          description: 'Updates every assigned token immediately. An empty connection list suspends all connection access.',
+        }),
+        delete: op('Tokens', 'Delete an unused client role', { parameters: [id('Role id')], description: 'Reassign or revoke all assigned tokens first. Pending authorization codes for this role are invalidated.' }),
+      },
       '/api/tokens': {
         get: op('Tokens', 'List API tokens'),
         post: op('Tokens', 'Create an API token', {
@@ -202,8 +226,7 @@ export function openapiDocument() {
               type: 'object',
               required: ['name'],
               properties: {
-                name: { type: 'string', description: 'Shown on the tokens page and in Activity' },
-                connectionIds: { type: 'array', items: { type: 'string' }, nullable: true, description: 'Limit the token to these connections; null for everything' },
+                ...tokenFields,
                 expiresInDays: { type: 'integer', description: 'Omit for a token that does not expire' },
               },
             },
@@ -211,7 +234,10 @@ export function openapiDocument() {
           ),
         }),
       },
-      '/api/tokens/{id}': { delete: op('Tokens', 'Revoke an API token', { parameters: [id('Token id')] }) },
+      '/api/tokens/{id}': {
+        patch: op('Tokens', 'Update an API token', { parameters: [id('Token id')], requestBody: json({ type: 'object', properties: tokenFields }) }),
+        delete: op('Tokens', 'Revoke an API token', { parameters: [id('Token id')] }),
+      },
       '/api/admin/plugins': { get: op('Admin', 'List plugins') },
       '/api/admin/plugins/{id}/connection-policy-notice/acknowledge': { post: op('Admin', 'Acknowledge a connection policy upgrade notice', {
         parameters: [id('Plugin id')], requestBody: json({ type: 'object', required: ['version'], properties: { version: { type: 'string' } } }), description: 'Full-access administrators only. Persists notice acknowledgment independently of connection grants; never enables or disables writes.',
