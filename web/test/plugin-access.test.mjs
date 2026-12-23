@@ -1,0 +1,73 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { createServer } from 'vite';
+import { resolve } from 'node:path';
+
+test('review renders distinct browser, program, API and unrestricted warnings', async t => {
+  const vite = await createServer({
+    root: resolve(import.meta.dirname, '..'), configFile: false,
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  t.after(() => vite.close());
+  const { GrantList, UnrestrictedNotice } = await vite.ssrLoadModule('/src/components/PluginChanges.tsx');
+  const render = grant => renderToStaticMarkup(createElement(GrantList, { grants: [grant] }));
+  const browser = render({ type: 'browser', mode: 'interactive', start: 'https://login.example.org/' });
+  assert.match(browser, /Redirects and page resources.*local network.*localhost/);
+  assert.doesNotMatch(browser, /server account/);
+  const program = render({ type: 'program', name: 'sample', repository: 'example/tool', actions: ['inspect'] });
+  for (const phrase of ['example/tool', 'inspect', 'server account', 'Separate host approval', 'after revocation'])
+    assert.ok(program.includes(phrase));
+  const api = render({ type: 'network.http', rules: [{
+    methods: ['GET'], origin: 'https://api.example.org', path: '/items', query: [], local: false,
+    hostApi: {identityOrigin: 'https://identity.example.org', identityPath: '/me',
+      signIn: {authorizeUrl: 'https://login.example.org/start', tokenUrl: 'https://tokens.example.org/exchange',
+        scopes: ['profile'], access: [{scope: 'read', readOnly: true}]}},
+  }] });
+  for (const phrase of ['api.example.org/items', 'any query', 'identity.example.org/me', 'login.example.org/start',
+    'tokens.example.org/exchange', 'profile', 'Required scopes', 'one additional scope', 'GET and HEAD only']) assert.ok(api.includes(phrase), phrase);
+  assert.doesNotMatch(api, /Default scopes/);
+  for (const html of [api, browser, program]) assert.doesNotMatch(html, /bg-amber|role="alert"/);
+  const unrestricted = renderToStaticMarkup(createElement(UnrestrictedNotice));
+  for (const phrase of ['all credentials', 'local networks', 'start other programs', 'dependency', 'independent processes'])
+    assert.ok(unrestricted.includes(phrase));
+});
+
+test('access review defaults to supported options and labels the actual selection', async t => {
+  const vite = await createServer({
+    plugins: [{
+      name: 'inline-dialog',
+      enforce: 'pre',
+      transform(code, id) {
+        if (id.endsWith('/components/ui.tsx')) return code.replace(
+          "import { createPortal } from 'react-dom';",
+          'const createPortal = (children: React.ReactNode) => children; const document = { body: {} };',
+        );
+      },
+    }],
+    root: resolve(import.meta.dirname, '..'), configFile: false,
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  t.after(() => vite.close());
+  const { AccessDialog } = await vite.ssrLoadModule('/src/components/PluginChanges.tsx');
+  const options = ['storage', 'network.connect'].map(type => ({feature:type, reason:type, grants:[{type}]}));
+  const review = (optional, approved = false, features = []) => renderToStaticMarkup(createElement(AccessDialog, {
+    plugin: { id:'sample', name:'Sample', version:'1' },
+    access: { approved, features, permissions: {required:[], optional} },
+  }));
+  const initial = review(options);
+  assert.equal(initial.match(/checked=""/g)?.length, 2);
+  assert.match(initial, /Approve all permissions/);
+  const partial = review(options, true, ['storage']);
+  assert.equal(partial.match(/checked=""/g)?.length, 1);
+  assert.match(partial, /Approve selected permissions/);
+  assert.doesNotMatch(review(options, true), /checked=""/);
+  assert.match(review([]), /Approve permissions/);
+  const unavailable = review([{feature:'future', grants:[{type:'future'}]}]);
+  assert.match(unavailable, /disabled=""/);
+  assert.doesNotMatch(unavailable, /checked=""/);
+  assert.match(unavailable, /Approve selected permissions/);
+});

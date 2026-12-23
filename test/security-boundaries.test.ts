@@ -1,3 +1,4 @@
+import { approveFixtures } from './support/approve-fixtures.ts';
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -96,6 +97,7 @@ test('shared API responses keep owner query credentials off the peer wire', asyn
   const fixture = path.join(dir, 'plugins/query-fixture'); fs.mkdirSync(fixture, { recursive: true });
   fs.writeFileSync(path.join(fixture, 'plugin.json'), JSON.stringify({ id: 'query-fixture', name: 'Fixture', version: '1.0.0', dependencies: ['api-key'] }));
   fs.writeFileSync(path.join(fixture, 'index.js'), "export default ctx=>({services:[{id:'query-fixture',name:'Fixture',baseUrl:'https://provider.example',authMethods:[ctx.require('api-key').queryKey({param:'private_key'})]}]});");
+  await approveFixtures();
   await plugins.start();
   const { startConnect } = await import('../server/connections.ts');
   const { createPeer } = await import('../server/peers.ts');

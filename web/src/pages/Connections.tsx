@@ -664,7 +664,7 @@ export function ConnectDialog({
           {initial.independent && <Alert tone="amber">A fresh authorization makes this connection independent. The shared credential remains available to the other connections.</Alert>}
           {method?.reusable && !reconnecting?.credential && !initial.credentialId && <CredentialPicker connection={reconnecting?.id} service={service.id} method={method.id} config={values} value={credentialChoice} onChange={setCredentialChoice} />}
           {credentialChoice && <p className="text-xs text-zinc-500">Use {credentialChoice.name} to authenticate to {String(values.site ?? values.baseUrl ?? service.name)}.{credentialChoice.needsConsent ? ' The provider will ask for additional permissions.' : ''}</p>}
-          {method && fields.length > 0 && <FieldsForm key={method.id} fields={credentialChoice ? fields.filter(field => field.type !== 'secret' && field.key !== 'username') : fields} values={values} onChange={setValues} idPrefix={`${service.id}-${method.id}`} />}
+          {method && fields.length > 0 && <FieldsForm key={method.id} fieldSource={{ serviceId: service.id, methodId: method.id }} fields={credentialChoice ? fields.filter(field => field.type !== 'secret' && field.key !== 'username') : fields} values={values} onChange={setValues} idPrefix={`${service.id}-${method.id}`} />}
           {error && <Alert site={signIn?.site ?? 'start'} failure={signIn?.failure ?? error}>{typeof error === 'string' ? error : undefined}</Alert>}
           <div className="flex items-center justify-between gap-2 pt-1">
             {!initial.service ? (

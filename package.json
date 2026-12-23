@@ -4,6 +4,9 @@
   "type": "module",
   "version": "0.25.0",
   "scripts": {
+    "prepare:programs": "node server/plugins/prepare-programs.ts",
+    "migrate:local": "node server/plugins/migrate-local.ts",
+    "review:plugins": "node server/plugins/review.ts",
     "start": "node --disable-warning=ExperimentalWarning server/main.ts",
     "dev": "node --disable-warning=ExperimentalWarning --watch-path=server server/main.ts",
     "typecheck": "tsc --noEmit -p .",
@@ -15,6 +18,7 @@
     "@peculiar/asn1-schema": "^3.1.0",
     "@peculiar/asn1-x509": "^3.1.0",
     "ajv": "^8.20.0",
+    "deno": "2.9.9",
     "hono": "^4.7.0",
     "ipaddr.js": "^2.5.0",
     "semver": "^7.8.5",

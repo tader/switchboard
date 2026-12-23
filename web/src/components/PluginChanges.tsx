@@ -1,7 +1,7 @@
 import { ListToolbar, ListFeedback, SortHeader, useList } from './ListControls';
 import { useEffect, useState } from 'react';
 import { Download, RefreshCw } from 'lucide-react';
-import { api, type CatalogSource, type CommunityPlugin, type Connection, type PluginCatalog, type PluginInfo, type PluginPlan } from '../api';
+import { api, type CatalogSource, type CommunityPlugin, type Connection, type PluginCatalog, type PluginInfo, type PluginGrant, type PluginPlan } from '../api';
 import { Alert, Badge, Button, Checkbox, Dialog, FormField, Input, Select, Spinner, Table, ServiceIcon } from './ui';
 
 export type PluginChangeRequest =
@@ -87,6 +87,85 @@ function CatalogSourcesDialog({ open, onClose, onSaved }: { open: boolean; onClo
   </Dialog>;
 }
 
+function supported(grant: PluginGrant) {
+  return ['browser','program','filesystem','storage','secrets.read','network.http','network.connect','network.local'].includes(grant.type);
+}
+
+export function UnrestrictedNotice() {
+  return <p>This plugin runs inside Switchboard. It can read all credentials, access files, reach local networks and start other programs with the server account’s permissions. Updates retain full access unless the source changes or a dependency is added. Revocation cannot undo copied data or stop independent processes.</p>;
+}
+
+export function GrantList({ grants }: { grants: PluginGrant[] }) {
+  return <ul className="space-y-1 [overflow-wrap:anywhere] text-xs">
+    {grants.map((grant, i) => <li key={i}>
+      {grant.type === 'secrets.read' && <strong>Read the value of {grant.name} supplied for this connection. Revoking access cannot erase copies.</strong>}
+      {grant.type === 'filesystem' && <p>Folder {grant.root} · {grant.mode}{grant.contractOnly && " · Host-handled only. Plugin code receives no file access from this grant."}{grant.listing && " · Authorized clients can list and read files if the owner enables sharing."}{grant.clientCreate && " Clients may also create new files with separate owner approval."}{grant.clientModify && <strong> Clients can also replace and permanently delete existing files with separate host and owner approval.</strong>}</p>}
+      {grant.type === 'browser' && <div className="space-y-1"><strong>{grant.mode === 'background' ? 'Background browser' : 'Interactive browser'}</strong>
+        <p>Starts at {grant.start}</p>
+        <p>Redirects and page resources can reach the internet and local network, including localhost, even without network permissions.</p>
+        {grant.complete && <p>Return path {grant.complete}</p>}
+        {grant.oidc && <p>Share the ID and refresh tokens with this plugin as {grant.oidc.secret} for issuer {grant.oidc.issuer} and client IDs {grant.oidc.clientIds.join(', ')}. The plugin can retain copies.</p>}
+        {grant.sessionCookie && <p>Switchboard can send the {grant.sessionCookie} cookie to approved HTTPS paths on the same origin.</p>}
+      </div>}
+      {grant.type === 'program' && <div className="space-y-1">Run {grant.name} {grant.background ? 'in the background until stopped or revoked' : 'in the foreground'} from {grant.repository} with the server account’s full permissions. Actions include {grant.actions?.join(', ')}. This program can access files, credentials and networks outside the plugin’s permissions. Separate host approval is required. Independent child processes may keep running after revocation.</div>}
+      {grant.type === 'network.connect' && <strong>Internet access to a server chosen per connection, including all paths and methods.</strong>}
+      {grant.type === 'network.local' && <strong>Local network access including localhost, all paths and methods on the chosen server.</strong>}
+      {grant.type === 'storage' && <p>Own storage per connection. Persistent data is backed up. Private data stays on this device. Cache may be cleared.</p>}
+      {grant.rules?.map((rule, j) => <div key={j} className="mt-1">
+        <span className="font-medium">{rule.local ? 'Local network' : 'Internet'}</span>
+        <code className="block">{rule.methods.join(', ')} {rule.origin}{rule.path}</code>
+        {rule.handler === 'request' && <p>During a read, the plugin can call this route{rule.form ? ' with form data' : ''}. {rule.path.includes('{id}') && '{id} accepts digits only. '}{rule.path.includes('{slug}') && '{slug} accepts letters, digits, underscores and hyphens. '}{rule.headers?.length ? 'Allowed headers: '+rule.headers.join(', ') : ''}</p>}
+        {rule.hostApi && <div className="mt-2 space-y-3">
+          <div className="space-y-1">Switchboard sends credentials to this path and all paths below it, with any query. The plugin cannot read credentials or responses.</div>
+          <div className="space-y-1">
+            <p><strong>Account check</strong> <code className="block">{rule.hostApi.identityOrigin ?? rule.origin}{rule.hostApi.identityPath}</code></p>
+            {rule.hostApi.personalToken && <p>Accept personal API tokens for this service.</p>}
+            {rule.hostApi.uploadOrigin && <p><strong>Authenticated POST uploads</strong> <code className="block">{rule.hostApi.uploadOrigin}{rule.path}</code></p>}
+            {rule.hostApi.reference && <p><strong>API reference without credentials</strong> <code className="block">{rule.hostApi.reference.url}</code></p>}
+          </div>
+          {rule.hostApi.signIn && <>
+            <div className="space-y-1">
+              <p><strong>Browser sign-in</strong> <code className="block">{rule.hostApi.signIn.authorizeUrl}</code></p>
+              <p>Browser navigation is outside the network filter.</p>
+              <p><strong>Token exchange and renewal</strong> <code className="block">{rule.hostApi.signIn.tokenUrl}</code></p>
+              <p>Switchboard sends any configured client secret to this endpoint.</p>
+              {rule.hostApi.signIn.deviceUrl && <p><strong>Device codes</strong> <code className="block">{rule.hostApi.signIn.deviceUrl}</code></p>}
+              {rule.hostApi.signIn.clientCredentials && <p>Allow application-only access.</p>}
+              {rule.hostApi.signIn.pkce===false && <div className="space-y-1">Authorization codes do not use PKCE.</div>}
+              {rule.hostApi.signIn.offlineConsent && <p>Request offline access and account selection.</p>}
+            </div>
+            {rule.hostApi.signIn.access ? <div>
+              {!!rule.hostApi.signIn.scopes.length && <p><strong>Required scopes</strong> {rule.hostApi.signIn.scopes.join(', ')}</p>}
+              <p>The connection owner selects one additional scope.</p>
+              <ul className="ml-4 list-disc">{rule.hostApi.signIn.access.map(choice=><li key={choice.scope}>
+                <code>{choice.scope}</code>{choice.readOnly && ' (GET and HEAD only)'}
+              </li>)}</ul>
+            </div> : <div>
+              <p><strong>Available scopes</strong> {rule.hostApi.signIn.scopes.join(', ') || 'None'}</p>
+              {rule.hostApi.signIn.defaults && <p><strong>Default scopes</strong> {rule.hostApi.signIn.defaults.join(', ') || 'None'}</p>}
+            </div>}
+          </>}
+        </div>}
+        {rule.oauth && <div className="space-y-1">
+          <p>OAuth sign-in for client <code>{rule.oauth.clientId}</code> with scopes {rule.oauth.scopes.join(', ')}.</p>
+          {rule.oauth.confidential && <p>Switchboard sends the administrator’s client secret only to the token endpoint below.</p>}
+          <p>Open <code>{rule.oauth.authorizeUrl}</code> in your browser.</p>
+          <p>Exchange and refresh tokens with POST <code>{rule.oauth.tokenUrl}</code>. Send the access token to the route above and verify the account with GET <code>{rule.origin}{rule.oauth.identityPath}</code>. Only approve trusted endpoints.</p>
+        </div>}
+        {rule.shareWith && <p>Allow {rule.shareWith} to use the browser session for this GET if the owner agrees.</p>}
+        {rule.sessionFrom && <p>Use a browser session from {rule.sessionFrom} for this GET. The owner chooses the connection.</p>}
+        {rule.duplex && <div className="space-y-1">Clients with access to this connection can send and receive arbitrary WebSocket messages at this address, including commands that change data.</div>}
+        {rule.handler === 'collect' && <p>Check for updates in the background while a subscription is active or during a manual refresh.</p>}
+        {rule.handler === 'watch' && <div className="space-y-1">Receive live messages in the background with owner approval. The plugin processes each message. Reception can continue for 15 minutes after activity ends.</div>}
+        {rule.handler && rule.handler !== 'request' && rule.handler !== 'watch' && rule.handler !== 'collect' && <p>Only when running <code>{rule.handler}</code>. The plugin supplies the request data.</p>}
+        {rule.bearer && <strong>Send the connection’s {rule.bearer} bearer token to this endpoint.</strong>}
+        {!!rule.query.length && <span>Query fields: {rule.query.join(', ')}</span>}
+      </div>)}
+      {!supported(grant) && <span className="font-medium text-amber-700 dark:text-amber-400">{grant.type} is unavailable in this runtime</span>}
+    </li>)}
+  </ul>;
+}
+
 export function PluginChangeDialog({ request, onClose, onApplied }: { request: PluginChangeRequest | null; onClose: () => void; onApplied: (plugins: PluginInfo[]) => void }) {
   const [repo, setRepo] = useState('');
   const [ref, setRef] = useState('');
@@ -101,6 +180,11 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
   const [error, setError] = useState<string | Error>('');
   const [busy, setBusy] = useState(false);
   const [plan, setPlan] = useState<PluginPlan | null>(null);
+  const [choices, setChoices] = useState(new Map<string, string[]>());
+  useEffect(() => { setChoices(new Map()); }, [plan]);
+  const blocked = plan?.changes.some(c => (
+    (c.permissions && !c.permissions.required.every(supported)) || (c.approvalRequired && !choices.has(c.id))
+  ));
   useEffect(() => {
     if (!request) return;
     const initial = request.kind === 'install' ? request.initial : undefined;
@@ -137,7 +221,8 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
     setBusy(true); setError('');
     try {
       if (plan) {
-        const result = await api<{ plugins: PluginInfo[] }>('/admin/plugins/apply', { body: { planId: plan.planId } });
+        const result = await api<{ plugins: PluginInfo[] }>('/admin/plugins/apply', { body: { planId: plan.planId, approvals: plan.changes.flatMap(c =>
+          choices.has(c.id) ? [{id:c.id, features:choices.get(c.id), unrestricted:c.permissions ? undefined : true}] : []) } });
         onApplied(result.plugins);
       } else {
         const githubConnectionId = connection === 'remembered' ? undefined : connection === 'automatic' ? null : connection;
@@ -166,6 +251,41 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
           <div className="flex items-center justify-between gap-2"><span className="font-semibold">{c.name}</span><Badge>{c.dependency ? 'Dependency' : c.action === 'install' ? 'Install' : 'Update'}</Badge></div>
           <p className="mt-1 text-xs">{c.fromVersion ? `${c.fromVersion} → ${c.version}` : c.version}</p>
           <p className="mt-1 break-all text-xs text-zinc-500">{c.source.repo}{c.source.path && `/${c.source.path}`} · {pluginSourceLabel(c.source)} @{c.source.commit.slice(0, 7)}</p>
+          {!!c.dependencies?.length && <p className="mt-2 text-sm">Depends on {c.dependencies.join(', ')}.</p>}
+          {c.accessChanges?.sourceChanged && <Alert tone="amber" className="mt-2">The repository or folder changed. Review access for the new source.</Alert>}
+          {!!c.accessChanges?.added.length && <div className="mt-3 text-sm">
+            <strong>New or expanded requests</strong>
+            <GrantList grants={c.accessChanges.added}/>
+          </div>}
+          {!!c.accessChanges?.removed.length && <details className="mt-2 text-sm">
+            <summary className="cursor-pointer">Previous access being removed or narrowed</summary>
+            <GrantList grants={c.accessChanges.removed}/>
+          </details>}
+          {c.permissions && <div className="mt-3 space-y-3 border-t border-zinc-200 pt-3 text-[13px] dark:border-zinc-800">
+            <div><strong>Isolated plugin</strong>
+              {c.permissions.required.length ? <GrantList grants={c.permissions.required}/> : <p>No required permissions</p>}
+            </div>
+            {c.approvalRequired && <label className="flex items-center gap-2 font-medium">
+              <Checkbox checked={choices.has(c.id)} disabled={busy || !c.permissions.required.every(supported)}
+                onChange={v => {const next = new Map(choices); if (v) next.set(c.id, c.features ?? []); else next.delete(c.id); setChoices(next); }}/>
+              Approve this plugin and its required permissions
+            </label>}
+            {c.permissions.optional.map(option => {
+              const selected = choices.get(c.id) ?? c.features ?? [];
+              return <label key={option.feature} className="flex items-start gap-2">
+                <Checkbox className="mt-0.5" checked={selected.includes(option.feature)}
+                  disabled={busy || !option.grants.every(supported) || (c.approvalRequired && !choices.has(c.id))}
+                  onChange={v => setChoices(new Map(choices).set(c.id, v ? [...selected, option.feature] : selected.filter(f => f !== option.feature)))}/>
+                <div className="min-w-0"><span className="break-words">{option.reason} (optional)</span><GrantList grants={option.grants}/></div>
+              </label>;
+            })}
+          </div>}
+          {!c.permissions && !('contract' in c) && <Alert tone="amber" className="mt-3"><UnrestrictedNotice/>
+            {c.approvalRequired && <label className="mt-2 flex items-center gap-2 font-semibold"><Checkbox disabled={busy} checked={choices.has(c.id)} onChange={v => {
+              const next = new Map(choices);
+              if (v) next.set(c.id, []); else next.delete(c.id);
+              setChoices(next);
+            }}/>Allow unrestricted access for {c.name}</label>}</Alert>}
           {c.connectionPolicyAdvisory && <Alert tone="amber" className="mt-3">{c.connectionPolicyAdvisory}</Alert>}
         </div>)}</div>
         {plan.affectedDependents.length > 0 && <p className="text-[13px] text-zinc-500">Also reloads: {plan.affectedDependents.join(', ')}.</p>}
@@ -198,7 +318,7 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
               {releases.map((release) => <option key={release.tag} value={release.tag}>{release.tag}{release.prerelease ? ' (prerelease)' : ''}{release.name !== release.tag ? ` — ${release.name}` : ''}</option>)}
             </Select>
           </FormField>}
-          {channel === 'branch' && <FormField label="Branch" htmlFor="plugin-ref" description="Development code runs with full access to Switchboard. Leave empty to follow the repository’s default branch.">
+          {channel === 'branch' && <FormField label="Branch" htmlFor="plugin-ref" description="Leave empty to follow the repository’s default branch.">
             <Input id="plugin-ref" value={ref} onChange={(e) => setRef(e.target.value)} placeholder="Default branch" disabled={busy} spellCheck={false} />
           </FormField>}
           {loadingReleases && <p className="flex items-center gap-2 text-xs text-zinc-500"><Spinner /> Loading releases…</p>}
@@ -214,12 +334,12 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
         </FormField>
         {connectionError && <Alert reportOrigin="core" site="PluginChanges" failure={connectionError}>Could not load the GitHub connection picker: {connectionError instanceof Error ? connectionError.message : connectionError}</Alert>}
       </>}
-      <Alert tone="amber">Plugins run inside Switchboard and can read every credential it stores. Only install plugins you trust.</Alert>
+      {!plan && <Alert tone="amber">Legacy plugins run with full access to Switchboard and its stored credentials. Only install plugins you trust.</Alert>}
       {error && <Alert site="PluginChanges" failure={error} />}
       <div className="flex justify-end gap-2">
         <Button onClick={onClose} disabled={busy}>Cancel</Button>
         {plan && <Button disabled={busy} onClick={() => { setPlan(null); setError(''); }}>Back</Button>}
-        <Button type="submit" variant="primary" loading={busy}>{plan ? updating ? 'Apply update' : 'Install' : 'Review changes'}</Button>
+        <Button type="submit" variant="primary" loading={busy} disabled={blocked}>{plan ? updating ? 'Apply update' : 'Install' : 'Review changes'}</Button>
       </div>
     </form>
   </Dialog>;
@@ -228,4 +348,52 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
 export function pluginSourceLabel(source: NonNullable<PluginInfo['source']>): string {
   const channel = source.channel ?? (source.ref ? 'branch' : 'latest');
   return channel === 'latest' ? `Latest release${source.ref ? ` · ${source.ref}` : ''}` : channel === 'release' ? `Pinned · ${source.ref}` : `Development · ${source.ref ?? 'Default branch'}`;
+}
+
+export function AccessDialog({plugin,access,close,saved}:{
+  plugin:PluginInfo; access:NonNullable<PluginInfo['access']>; close:()=>void; saved:()=>void;
+}) {
+  const permissions = access.permissions;
+  const [features,setFeatures] = useState(() => {
+    const options = permissions?.optional ?? [];
+    return options.filter(o => o.grants.every(supported) && (!access.approved || access.features?.includes(o.feature)))
+      .map(o => o.feature);
+  });
+  const approveLabel = !permissions?.optional.length ? 'Approve permissions'
+    : permissions.optional.every(o => features.includes(o.feature)) ? 'Approve all permissions'
+    : 'Approve selected permissions';
+  const [busy,setBusy] = useState(false);
+  const [error,setError] = useState('');
+  async function submit(action:'isolated'|'unrestricted'|'revoke') {
+    setBusy(true);
+    try {
+      await api('/admin/plugins/'+encodeURIComponent(plugin.id)+'/access',{body:{action,revision:access.revision,features}});
+      saved();
+    } catch (e:any) { setError(e.message); setBusy(false); }
+  }
+  return <Dialog open title="Review plugin access" onClose={() => { if (!busy) close(); }}>
+    <div className="space-y-4 text-sm">
+      <div className="break-all"><strong>{plugin.name} · {plugin.version}</strong>
+        <p>{plugin.id} · {plugin.source ? [plugin.source.repo,plugin.source.path].filter(Boolean).join('/') : 'Manual installation'}</p>
+        {!!plugin.dependencies?.length && <p>Depends on {plugin.dependencies.join(', ')}.</p>}
+        <p className="text-xs text-zinc-500">SHA-256 {access.digest}</p>
+      </div>
+      {permissions ? <>
+        <strong>Required permissions</strong>
+        {permissions.required.length ? <GrantList grants={permissions.required}/> : <p>None</p>}
+        {permissions.optional.map(o => <label key={o.feature} className="flex items-start gap-2">
+          <Checkbox checked={features.includes(o.feature)} disabled={busy || !o.grants.every(supported)}
+            onChange={v=>setFeatures(v ? [...features,o.feature] : features.filter(f=>f!==o.feature))}/>
+          <div>{o.reason} (optional)<GrantList grants={o.grants}/></div>
+        </label>)}
+      </> : <UnrestrictedNotice/>}
+      {error && <Alert>{error}</Alert>}
+      <div className="flex flex-wrap justify-end gap-2">
+        <Button disabled={busy} onClick={close}>Cancel</Button>
+        {access.approved && <Button disabled={busy} onClick={()=>submit('revoke')}>Revoke access</Button>}
+        {(permissions || !access.approved) && <Button variant="primary" disabled={busy || (permissions && !permissions.required.every(supported))}
+          onClick={()=>submit(permissions?'isolated':'unrestricted')}>{permissions?approveLabel:'Allow unrestricted access'}</Button>}
+      </div>
+    </div>
+  </Dialog>;
 }

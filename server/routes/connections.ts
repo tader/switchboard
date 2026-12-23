@@ -1,6 +1,10 @@
-import { localRoutes } from './local-operations.ts';
 import { boundAttempt, finishAttempt, outcome, redeem, remember, verifyAttempt } from '../diagnostics.ts';
+import { localRoutes } from './local-operations.ts';
+import { plugins } from '../plugins/manager.ts';
+import { localDispatch } from '../plugins/sandbox/instance.ts';
+import { bufferedBody, proxyUpload } from '../plugins/sandbox/upload.ts';
 import { views, withViews } from './views.ts';
+import { browseFolders } from '../folder-input.ts';
 import { readOutput } from '../activity-output.ts';
 import { listBrowserProfiles, renameBrowserProfile } from '../browser-profiles.ts';
 import { contracts } from '../contracts/routes.ts';
@@ -37,6 +41,18 @@ if(config.sharedContracts)api.route('/', contracts);
 api.get('/services', (c) => {
   const guides = guidesByService();
   return c.json(listServices(c.get('user').id).map((s) => ({ ...s, guides: guides.get(s.id) ?? [] })));
+});
+
+// Host browsing is available only for a currently declared connection folder field.
+// Scoped connection tokens cannot browse the host outside their existing grants.
+api.post('/connection-fields/folders', requireFullAccess, async c => {
+  const body = await c.req.json();
+  const service = listServices(c.get('user').id).find(s => s.id === body.serviceId && !s.peer);
+  const method = service?.methods.find(m => m.id === body.methodId && !m.unavailable);
+  if (!method?.fields.some(f => f.key === body.fieldKey && f.type === 'folder'))
+    throw badRequest('Folder field is unavailable');
+  c.header('cache-control', 'no-store');
+  return c.json(await browseFolders(JSON.stringify([c.get('user').id, service!.id, method.id, body.fieldKey]), body));
 });
 
 api.get('/docs', (c) => c.json(listDocs(c.get('user').role === 'admin')));
@@ -474,8 +490,15 @@ const proxyHandler = async (c: Context<Env>) => {
   const query = [...raw.searchParams.entries()];
   const headers: [string, string][] = [];
   c.req.raw.headers.forEach((v, k) => headers.push([k, v]));
-  const body = ['GET', 'HEAD'].includes(c.req.method) ? null : new Uint8Array(await c.req.arrayBuffer());
-  const ex = await execute(c.get('user'), row.id, { method: c.req.method, url, query, headers, body }, c.req.raw.signal, callerFrom(c, 'proxy'));
+  const upload = c.req.header('x-switchboard-upload') === 'stream' ? proxyUpload(c.req.raw) : undefined;
+  const service = !row.peer_id && plugins.service(row.service_id);
+  let body: Uint8Array | null = null;
+  if (!upload && !['GET', 'HEAD'].includes(c.req.method)) {
+    body = service && localDispatch.has(service)
+      ? await bufferedBody(c.req.raw)
+      : new Uint8Array(await c.req.arrayBuffer());
+  }
+  const ex = await execute(c.get('user'), row.id, { method: c.req.method, url, query, headers, body }, c.req.raw.signal, callerFrom(c, 'proxy'), undefined, undefined, upload);
   return passThrough(ex);
 };
 proxy.all('/:ref', requireUser, proxyHandler);

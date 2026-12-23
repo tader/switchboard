@@ -31,6 +31,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/prepared"
           tar -xzf 'artifacts/switchboard-runtime-darwin-${{ matrix.arch }}.tar.gz' -C "$RUNNER_TEMP/prepared"
+          "$RUNNER_TEMP/prepared/bin/node" "$RUNNER_TEMP/prepared/server/plugins/sandbox/check-runtime.ts"
           cp "$RUNNER_TEMP/prepared/updater/native-sweep.node" updater/native-sweep.node
           node --test test/native-retention.test.ts
           SWITCHBOARD_TEST_RUNTIME="$RUNNER_TEMP/prepared" node --test --test-name-pattern='desktop retention|restarted desktop controller' test/managed-updates.test.ts
@@ -82,7 +83,10 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/prepared" | Out-Null
           tar -xzf artifacts/switchboard-runtime-win32-${{ matrix.arch }}.tar.gz -C "$env:RUNNER_TEMP/prepared"
+          if ($LASTEXITCODE) { throw 'Runtime extraction failed' }
           $env:SWITCHBOARD_TEST_RUNTIME = "$env:RUNNER_TEMP/prepared"
+          & "$env:SWITCHBOARD_TEST_RUNTIME/bin/node.exe" "$env:SWITCHBOARD_TEST_RUNTIME/server/plugins/sandbox/check-runtime.ts"
+          if ($LASTEXITCODE) { throw 'Packaged isolated runtime verification failed' }
           node --test test/windows-preview-store.test.ts
           if ($LASTEXITCODE) { throw 'Packaged preview adapter verification failed' }
           node --test --test-name-pattern='desktop retention|restarted desktop controller' test/managed-updates.test.ts

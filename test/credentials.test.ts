@@ -1,3 +1,4 @@
+import { approveFixtures } from './support/approve-fixtures.ts';
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -57,6 +58,7 @@ const provider = http.createServer(async (req,res) => {
 before(async () => {
   fs.mkdirSync(path.join(dir,'plugins'),{recursive:true});
   fs.cpSync(path.join(import.meta.dirname,'fixtures/reusable-plugin'),path.join(dir,'plugins/reusable-test'),{recursive:true});
+  await approveFixtures();
   await plugins.start();
   await new Promise<void>(resolve => provider.listen(0,'127.0.0.1',resolve));
   origin = `http://127.0.0.1:${(provider.address() as AddressInfo).port}`;

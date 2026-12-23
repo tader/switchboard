@@ -1,0 +1,407 @@
+import {hostService} from './host-api.ts'
+import { connectionBindings,bindLocal,localInitializers,localDeclarations,deletionGuards,disconnecting } from './local.ts'
+import { isolatedDirectory } from '../../local-clients.ts'
+import { approvedWatch,liveReceivers,receiveChanges,watchField } from './watch.ts'
+import { sharedOAuth } from './shared-oauth.ts'
+import { folderContract } from './folder-contract.ts'
+import { pluginBrowserProfiles } from '../../browser-profiles.ts'
+import { browserSecret, compatibleRefresh, renewSession, browserAttempts, browserBinding, sessionHeader } from './browser.ts'
+import { createHash, randomUUID } from 'node:crypto'
+import { onAccessChange } from '../../access-events.ts'
+import { workerNetwork } from './worker-network.ts'
+import { handlerNetwork } from './handler-network.ts'
+import { executable, forHandler, selectedGrants, type Grant } from './permissions.ts'
+import { backgroundPrograms } from './background.ts'
+import { resources } from './resources.ts'
+import { config } from '../../config.ts'
+import { storageFor } from './storage.ts'
+import { onConnectionChange } from '../../connection-events.ts'
+import { approvedRequest, bearerKey } from './network.ts'
+import { z } from 'zod'
+import type { AuthMethod, Field, ServiceDefinition, PluginInstance } from '../api.ts'
+import type { PluginRecord } from '../manager.ts'
+import { forbidden } from '../../http.ts'
+import { isolatedPackage } from './approval.ts'
+import { bindContracts } from './contracts.ts'
+import { registerSessionLinks, shareField } from './session-link.ts'
+import { bindRelay, relayField } from './relay.ts'
+import { bindViews } from './views.ts'
+import { isolatedViews } from '../../view-schema.ts'
+import { sharedBearer } from './shared-bearer.ts'
+import type { Upload } from './upload.ts'
+import { forwardStream } from './stream.ts'
+import { runIsolated, streamResult } from './run.ts'
+
+// Only the host can register a dispatch function. Never deserialize executable hooks.
+type Scope = {headers?:Headers;linked?:{id:string;cookie:string;lifetime:AbortSignal;beforeSend:()=>Promise<void>};upload?:Upload; sharedToken?:string; streaming?:boolean; user:string; connection:string; origin?:string; session?:Parameters<typeof sessionHeader>[1]; values?:Record<string,unknown>; body?:Uint8Array|string|null}
+type Dispatch = (url:URL, method:string, signal?:AbortSignal, scope?:Scope) => Promise<Response>
+export const localDispatch = new WeakMap<ServiceDefinition,Dispatch>()
+
+type Helper=(operation:string,input:unknown,signal:AbortSignal)=>Promise<unknown>
+const helpers=new WeakMap<PluginInstance,Helper>()
+const cancellation=new WeakMap<PluginInstance,()=>void>()
+export function cancelIsolated(instance?:PluginInstance) {
+  if (instance) cancellation.get(instance)?.()
+}
+
+export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>void,dependency?:(id:string)=>PluginInstance|undefined,clientSecret?:string,clientId?:string):Promise<PluginInstance> {
+  const pkg = isolatedPackage(p.dir,p.manifest,p.source)
+  if (pkg.previous?.digest !== pkg.digest || pkg.review.requiresReview) throw forbidden('Permission approval required')
+  const lifetime = new AbortController()
+  const resourceSource=p.source ? p.source.repo.toLowerCase()+'/'+p.source.path : 'manual'
+  const sourceBinding = createHash('sha256').update(pkg.identity).digest('hex')
+  const origin = 'https://isolated.invalid'
+  const features = pkg.review.candidate.features
+  const grants = pkg.review.candidate.grants
+  if (!grants.every(executable)) {
+    throw forbidden('Unsupported permission')
+  }
+  const options = pkg.declaration.optional.filter(o=>features.includes(o.feature)).map(o=>({
+    ...o, field:'feature_'+createHash('sha256').update(JSON.stringify([pkg.identity,o.feature,o.grants])).digest('hex'),
+  }))
+  const enabled = (values?:Record<string,unknown>)=>options.filter(o=>values?.[o.field]===true).map(o=>o.feature)
+  const secretNames = [...new Set(grants.flatMap(g=>g.type==='secrets.read' ? [g.name] : []))]
+  const rules = grants.flatMap(g => g.type === 'network.http' ? g.rules : [])
+  const origins = [...new Set(rules.filter(r=>r.handler!=='request').map(r => r.origin))]
+  const broad = grants.some(g => g.type === 'network.connect' || g.type === 'network.local')
+  function selected(value:unknown, allowed:Grant[]) {
+    const active = allowed.flatMap(g=>g.type==='network.http'?g.rules.filter(r=>r.handler!=='request'):[])
+    const any = allowed.some(g=>g.type==='network.connect'||g.type==='network.local')
+    if (!active.length && !any) return undefined
+    if (!any && origins.length === 1 && value === undefined) return origins[0]
+    const parsed = typeof value === 'string' ? URL.parse(value) : null
+    if (!parsed || !['https:','http:','ws:','wss:'].includes(parsed.protocol) || parsed.origin !== value ||
+        (!any && !active.some(r=>r.origin===parsed.origin))) throw forbidden('Choose an approved server origin')
+    return parsed.origin
+  }
+  let manager:ReturnType<typeof backgroundPrograms>|undefined
+  const describe = {action:'describe'}
+  const invoke = (args:object, signal?:AbortSignal, target?:string, scope?:Scope, method='GET', features:string[]=[], grants:Grant[]=[]) => runIsolated({
+    // The first worker after unpacking a runtime can incur native translation costs.
+    timeoutMs:args===describe ? 15000 : undefined,
+    denied,
+    helper:async (id,operation,input,signal)=>{
+      if (!p.manifest.dependencies?.includes(id)) throw forbidden('Undeclared dependency')
+      const instance=dependency?.(id)
+      const call=instance && helpers.get(instance)
+      if (!call) throw forbidden('Unavailable helper')
+      return call(operation,input,signal)
+    },
+    resources:scope && grants.some(g=>g.type==='program'||g.type==='filesystem') ? resources(config.dataDir,p.id,resourceSource,grants,scope.user,scope.values ?? {},manager ? {connection:scope.connection,manager} : undefined) : undefined,
+    storage:scope && grants.some(g => g.type === 'storage') ? storageFor(config.dataDir,pkg.identity,scope.user,scope.connection) : undefined,
+    source:pkg.code, bundle:pkg.bundle, args:{...args, features, target},
+    secrets:scope ? Object.fromEntries(secretNames.flatMap(name=>{
+      if (!grants.some(g=>g.type==='secrets.read' && g.name===name)) return []
+      const value = browserSecret(grants,scope.session,name) ?? scope.values?.['secret_'+name]
+      return typeof value === 'string' ? [[name,value]] : []
+    })) : undefined,
+    handlerRequest:scope && !target && method==='GET' ? workerNetwork(grants) : undefined,
+    upload:!!target && !!scope?.upload,
+    get:target && !scope?.upload ? {url:target, method, execute:signal => approvedRequest(grants,target,signal,method,scope?.body,scope?.linked?.cookie ?? sessionHeader(grants,scope?.session,target,method),scope?.values,false,undefined,scope?.linked?.beforeSend)} : undefined,
+    signal:signal ? AbortSignal.any([signal,lifetime.signal]) : lifetime.signal,
+  })
+  // Version one accepts a data-only service description, never an upstream URL or credentials.
+  const info = z.strictObject({
+    name:z.string().min(1).max(128),
+    helpers:z.array(z.string().regex(/^[a-z][a-z0-9._-]{0,95}$/)).max(64).default([]),
+    views:isolatedViews.default([]),
+    localOperations:localDeclarations.default([]),
+    initializeStorage:z.boolean().default(false),
+    protectDisconnect:z.boolean().default(false),
+    collect:z.boolean().default(false),
+    watch:z.boolean().default(false),
+    contracts:z.array(z.string().max(128)).max(128).default([]),
+    helperOnly:z.boolean().default(false),
+  }).parse(await invoke(describe))
+  if (rules[0]?.hostApi) {
+    const {service,dispatch}=await hostService(p.id,info.name,rules[0],sourceBinding,lifetime.signal,clientId,clientSecret)
+    // Host API method IDs already include the source and approved rule.
+    connectionBindings.set(service, conn => service.authMethods.some(method => method.id === conn.methodId))
+    localDispatch.set(service,dispatch)
+    const cancel=()=>lifetime.abort()
+    const instance={services:[service],dispose:async()=>cancel()}
+    cancellation.set(instance,cancel)
+    return instance
+  }
+  if ((info.initializeStorage || info.protectDisconnect) && !info.localOperations.length) throw forbidden('Missing local operations')
+  if (info.localOperations.length && (!pkg.declaration.required.some(g=>g.type==='storage') ||
+      grants.some(g=>g.type!=='storage') || info.helperOnly || info.contracts.length || info.helpers.length))
+    throw forbidden('Local operations require a storage-only plugin')
+  if (info.helperOnly && (!info.helpers.length || grants.length || info.views.length || info.contracts.length)) throw forbidden('Pure helpers must have no grants')
+  const fields:Field[] = secretNames.map(name=>({key:'secret_'+name,type:'secret',required:pkg.declaration.required.some(g=>g.type==='secrets.read' && g.name===name),label:'Share '+name+' with this plugin',description:'The plugin can read the original value.'}))
+  for (const rule of rules) {
+    if (!rule.bearer || fields.some(f=>f.key===bearerKey(rule))) continue
+    fields.push({key:bearerKey(rule),type:'secret',required:false,label:'Bearer token for '+rule.bearer,
+      description:'Sent to '+rule.methods.join(', ')+' '+rule.origin+rule.path+' for '+(rule.handler ?? 'proxy requests')+'. The endpoint may echo the token.'})
+  }
+  for (const rule of rules) if (rule.sessionFrom) fields.push({key:'browserConnection',required:true,
+    label:'Browser connection from '+rule.sessionFrom,description:'Enter your connection name or ID. Its session will be used for GET '+rule.origin+rule.path+'.'})
+  const watch=info.watch && rules.find(rule=>rule.handler==='watch')
+  if (watch) fields.push({key:watchField(watch),type:'boolean',default:false,
+    label:'Receive live updates from '+watch.origin+watch.path,
+    description:'The plugin processes messages while clients subscribe and for up to 15 minutes after activity ends.'})
+  const duplex=rules.filter(r=>r.duplex)
+  for (const rule of duplex) fields.push({key:relayField(rule),type:'boolean',default:false,
+    label:'Allow two-way WebSocket messages at '+rule.origin+rule.path,
+    description:'Clients with this connection can send arbitrary commands, including changes to data. Select at most one relay.'})
+  for (const option of options) fields.push({key:option.field,type:'boolean',label:option.reason,default:false})
+  for (const root of new Set(grants.flatMap(g=>g.type==='filesystem' ? [g.root] : []))) {
+    fields.push({key:'folder_'+root,label:'Folder alias for '+root,required:pkg.declaration.required.some(g=>g.type==='filesystem' && g.root===root),description:'Use the alias assigned by your administrator.'})
+  }
+  const listings=new Set(grants.flatMap(g=>g.type==='filesystem' && g.listing ? [g.root] : []))
+  for (const root of listings) fields.push({key:'list_'+root,type:'boolean',default:false,
+    label:'Allow clients to list and read files in '+root,
+    description:'Anyone with contract access to this connection can see file names and read file contents.'})
+  for (const root of listings) if (grants.some(g=>g.type==='filesystem' && g.root===root && g.clientCreate))
+    fields.push({key:'create_'+root,type:'boolean',default:false,
+      label:'Allow clients to create files in '+root,
+      description:'Requires listing. Clients can add new files, including binary data, but cannot overwrite existing files.'})
+  for (const root of listings) if (grants.some(g=>g.type==='filesystem' && g.root===root && g.clientModify))
+    fields.push({key:'modify_'+root,type:'boolean',default:false,
+      label:'Allow clients to replace and delete files in '+root,
+      description:'Requires file creation. Existing contents may be permanently lost.'})
+  if (broad) fields.push({key:'origin',type:'text',label:'Server origin including protocol and port'})
+  else if (origins.length > 1) fields.push({key:'origin',type:'select',label:'Server',options:origins.map(value=>({value,label:value}))})
+  const attempts = browserAttempts(lifetime.signal)
+  const logins = grants.filter(g=>g.type==='browser')
+  const browserOptions = options.filter(o=>o.grants.some(g=>g.type==='browser'))
+  if (pkg.declaration.required.filter(g=>g.type==='browser').length>1 ||
+      browserOptions.some(o=>o.grants.filter(g=>g.type==='browser').length>1)) {
+    throw forbidden('Choose one browser procedure per sign-in method')
+  }
+  const methods:AuthMethod[] = []
+  const requiredLogin = pkg.declaration.required.some(g=>g.type==='browser')
+  for (const login of [...(requiredLogin ? [] : [undefined]), ...logins]) {
+    if (login?.oidc && !secretNames.includes(login.oidc.secret)) continue
+    const option = browserOptions.find(o=>login && o.grants.includes(login))
+    const methodFields = fields.filter(f=>!browserOptions.some(o=>o.field===f.key) &&
+      (!login?.oidc || f.key!=='secret_'+login.oidc.secret))
+    const refresh = login && browserOptions.find(o=>o.grants.length===1 && compatibleRefresh(login,o.grants[0]))
+    if (refresh) {
+      const grant=refresh.grants[0]
+      if (grant.type==='browser') methodFields.push({key:refresh.field,type:'boolean',default:false,
+        label:'Renew expiring sessions in the background',description:grant.start+' can access the internet and local network through this browser profile.'})
+    }
+    if (login?.sessionCookie) for (const rule of rules) {
+      if (rule.shareWith && rule.origin===new URL(login.start).origin) methodFields.push({
+        key:shareField(rule),type:'boolean',default:false,label:'Let '+rule.shareWith+' use this session for GET '+rule.origin+rule.path,
+        description:'Only your own linked connections can use this session. The endpoint may echo credentials.'})
+    }
+    if (login) methodFields.push({key:'acceptBrowserNetwork',type:'boolean',label:'Allow the browser to reach internet and local network sites',description:'The browser starts at '+login.start+'. Redirects and page resources can contact other sites, including localhost.'+
+      (login.oidc ? ' Enable '+login.oidc.secret+' to share ID and refresh tokens from '+login.oidc.issuer+' with the plugin.' : '')})
+    methods.push({
+      id:login ? 'login-'+browserBinding(login).slice(0,20) : 'isolated',
+      name:login ? (option?.reason ?? 'Browser sign-in')+' ('+login.mode+')' : 'Local connection',
+      fields:methodFields,
+      ...(login ? {
+        browserProfile:{freshLocal:true},
+        poll:async ({state})=>attempts.poll(state),
+        cancel:(pending)=>attempts.cancel(pending?.id),
+      } : {}),
+      ...(info.localOperations.length ? { connectionPolicyTarget:()=>sourceBinding } : {}),
+      connect:({config:input,browserProfile,state,connection}) => {
+        const config:Record<string,any> = {...input}
+        if (option) config[option.field]=true
+        const allowed = selectedGrants(pkg.declaration,enabled(config))
+        if (login?.oidc) {
+          if (!allowed.some(g=>g.type==='secrets.read' && g.name===login.oidc?.secret)) throw forbidden('Enable the session feature for this browser')
+          delete config['secret_'+login.oidc.secret]
+        }
+        for (const grant of allowed) {
+          if (grant.type==='secrets.read' && grant.name!==login?.oidc?.secret && !config['secret_'+grant.name]) throw forbidden('Missing shared secret')
+          if (grant.type==='filesystem' && !config['folder_'+grant.root]) throw forbidden('Missing folder alias')
+        }
+        for (const root of listings) {
+          if (config['modify_'+root]===true && (config['create_'+root]!==true ||
+              !allowed.some(g=>g.type==='filesystem' && g.root===root && g.clientModify)))
+            throw forbidden('Enable file creation and approved modification first')
+          if (config['create_'+root]===true && (config['list_'+root]!==true ||
+              !allowed.some(g=>g.type==='filesystem' && g.root===root && g.clientCreate)))
+            throw forbidden('Enable folder listing and the approved creation feature first')
+        }
+        const bound = {...config,sourceBinding,origin:selected(config.origin,allowed)}
+        if (watch && config[watchField(watch)]===true && (watch.origin!==bound.origin ||
+            !allowed.some(g=>g.type==='network.http' && g.rules.includes(watch))))
+          throw forbidden('Enable live updates on the selected server first')
+        for (const grant of allowed) if (grant.type==='network.http') for (const rule of grant.rules) {
+          if (rule.handler==='watch' && config[watchField(rule)]!==true) continue
+          if (rule.bearer && rule.origin===bound.origin && !config[bearerKey(rule)]) throw forbidden('Missing endpoint token')
+        }
+        const chosen=duplex.filter(rule=>config[relayField(rule)]===true)
+        if (chosen.length>1 || chosen.some(rule=>rule.origin!==bound.origin ||
+            !allowed.some(g=>g.type==='network.http' && g.rules.includes(rule)))) throw forbidden('Choose one enabled relay on the selected server')
+        if (login) {
+          if (!browserProfile || input.acceptBrowserNetwork!==true || allowed.filter(g=>g.type==='browser' && !compatibleRefresh(login,g)).length!==1) throw forbidden('Approve one browser sign-in on this device')
+          return attempts.begin(state,browserProfile,login,bound)
+        }
+        if (info.localOperations.length) {
+          if (connection && (connection.config.sourceBinding!==sourceBinding || !connection.account?.id))
+            throw forbidden('Migrate the existing local connection before reconnecting')
+          return {credentials:{},config:bound,account:connection?.account ?? {id:randomUUID(),label:info.name}}
+        }
+        return {credentials:{},config:bound}
+      },
+      authorize:async (request,connection,opts) => {
+        lifetime.signal.throwIfAborted()
+        if (connection.config.sourceBinding !== sourceBinding) throw forbidden('Reconnect after a plugin source change')
+        if (!login || !refresh || connection.config[refresh.field]!==true || !connection.config.origin) return
+        const allowed=selectedGrants(pkg.declaration,enabled(connection.config))
+        const target=selected(connection.config.origin,allowed)+request.url.pathname+request.url.search
+        const changed=new AbortController()
+        const off=onConnectionChange(id=>{ if (!id || id===connection.id) changed.abort() })
+        const offAccess=onAccessChange(()=>changed.abort())
+        try {
+          const signal=AbortSignal.any([lifetime.signal,changed.signal,...(opts.signal?[opts.signal]:[])])
+          const session=await renewSession(login,forHandler(allowed),connection.credentials.session,target,request.method,
+            ()=>pluginBrowserProfiles(p.id).forConnection(connection),signal)
+          if (session) return {credentials:{session}}
+        } finally {off();offAccess()}
+      },
+    })
+  }
+  const oauth=await sharedOAuth(grants,sourceBinding,lifetime.signal,clientSecret)
+  const reusable=pkg.declaration.optional.length ? undefined : oauth ?? sharedBearer(grants,sourceBinding,lifetime.signal)
+  if (oauth) methods.splice(0,methods.length,oauth)
+  else if (reusable) methods.push(reusable)
+  async function localHandler(handler:string,args:object,readOnly:boolean,user:string,connection:string,methodId:string,values:Record<string,unknown>,
+    session:Scope['session'],active:AbortSignal,check:()=>void|Promise<void>) {
+    if (methodId!==reusable?.id && values.sourceBinding!==sourceBinding) throw forbidden('Reconnect after a plugin source change')
+    const features=enabled(values)
+    const allowed=selectedGrants(pkg.declaration,features)
+    const store=allowed.some(g=>g.type==='storage') ? storageFor(config.dataDir,pkg.identity,user,connection) : undefined
+    const changed=new AbortController()
+    const off=onConnectionChange(id=>{if (!id || id===connection) changed.abort()})
+    const offAccess=onAccessChange(()=>changed.abort())
+    const signal=AbortSignal.any([active,lifetime.signal,changed.signal])
+    try {
+      const server=selected(values.origin,allowed)
+      const handlerRequest=handlerNetwork(handler,readOnly,server,allowed,values,session,check)
+      if (handler==='collect' && !handlerRequest) throw Object.assign(Error('Collection disabled'),{code:'collector_not_supported'})
+      const result=await runIsolated({
+        source:pkg.code,bundle:pkg.bundle,denied,args:{...args,features},signal,
+        handlerRequest,
+        storage:store ? async message=>{
+          await check()
+          signal.throwIfAborted()
+          if (!readOnly && disconnecting.has(connection)) throw forbidden('Disconnect in progress')
+          if (readOnly && !['get','getMany'].includes((message as {op:string}).op)) throw forbidden('Read-only operation')
+          return store(message)
+        } : undefined,
+      })
+      await check()
+      signal.throwIfAborted()
+      return result
+    } finally { off();offAccess() }
+  }
+  const service:ServiceDefinition = {
+    views:bindViews(info.views,(handler,args,ctx,owner,readOnly)=>{
+      const {storageKey,id,methodId}=ctx.binding
+      const directory=info.localOperations.length ? {storageKey,...isolatedDirectory(owner.user,id,storageKey)} : {}
+      return localHandler(handler,{...args,...directory},readOnly,owner.user,id,methodId,owner.config,owner.session,ctx.signal,ctx.checkAccess)
+    }),
+    contracts:bindContracts(info.contracts,(handler,args,ctx,user,readOnly)=>
+      localHandler(handler,args,readOnly,user,ctx.connection.id,ctx.connection.methodId,ctx.connection.config,ctx.connection.credentials?.session,ctx.signal,ctx.checkAccess!),
+      info.collect && rules.some(rule=>rule.handler==='collect'),watch ? {
+        receive:(ctx,publish)=>receiveChanges(ctx,sourceBinding,lifetime.signal,
+          selectedGrants(pkg.declaration,enabled(ctx.connection.config)),publish),
+        transform:(message,checkpoint,signal)=>runIsolated({
+          source:pkg.code,bundle:pkg.bundle,denied,signal,args:{action:'watch',message,checkpoint},
+        }),
+      } : undefined),
+    openapi:pkg.apiReference && {...pkg.apiReference,servers:[{url:origin}]},
+    id:p.id, name:info.name, baseUrl:origin, allowedHosts:['isolated.invalid'],authMethods:methods,
+  }
+  connectionBindings.set(service, conn => methods.some(method => method.id === conn.methodId) &&
+    (conn.methodId === reusable?.id || conn.config.sourceBinding === sourceBinding))
+  bindLocal(service,info.localOperations,(args,ctx,readOnly)=>
+    localHandler('local',args,readOnly,ctx.user,ctx.conn.id,ctx.conn.methodId,ctx.conn.config,undefined,ctx.signal,ctx.checkAccess))
+  if (info.initializeStorage) localInitializers.set(service,async (user,id,storageKey)=>{
+    let batch:unknown
+    const ready=await runIsolated({
+      source:pkg.code,bundle:pkg.bundle,denied,signal:lifetime.signal,args:{action:'initialize',storageKey,features:[]},
+      storage(message) {
+        const part=message as {area:string;op:string}
+        if (batch || part.area!=='persistent' || part.op!=='batch') throw forbidden('Expected one persistent batch')
+        batch=message
+        return true
+      },
+    })
+    if (!batch || ready!==true) throw forbidden('Local initialization failed')
+    return ()=>{
+      lifetime.signal.throwIfAborted()
+      if (storageFor(config.dataDir,pkg.identity,user,id)(batch)!==true) throw forbidden('Storage initialization conflict')
+    }
+  })
+  if (info.protectDisconnect) deletionGuards.set(service,async (user,conn,storageKey)=>{
+    const allowed=await localHandler('disconnect',{action:'canDisconnect',storageKey},true,
+      user,conn.id,conn.methodId,conn.config,undefined,lifetime.signal,()=>lifetime.signal.throwIfAborted())
+    if (allowed!==true) throw forbidden('Empty the local data in the connection view before disconnecting')
+  })
+  if (watch) liveReceivers.set(service,conn=>!lifetime.signal.aborted &&
+    !!approvedWatch(conn,sourceBinding,selectedGrants(pkg.declaration,enabled(conn.config))))
+  if (listings.size) {
+    const folders=folderContract(config.dataDir,p.id,resourceSource,sourceBinding,lifetime.signal,
+      values=>selectedGrants(pkg.declaration,enabled(values)))
+    const other=service.contracts
+    service.contracts=other ? {...other,operations:{...other.operations,...folders.operations},
+      available:async conn=>[...await other.available(conn),...await folders.available(conn)]} : folders
+  }
+  registerSessionLinks(service,rules,sourceBinding,lifetime.signal,values=>selectedGrants(pkg.declaration,enabled(values)))
+  if (duplex.length) bindRelay(service,lifetime.signal,sourceBinding,values=>selectedGrants(pkg.declaration,enabled(values)))
+  if (grants.some(g=>g.type==='program' && g.background)) manager=backgroundPrograms()
+  localDispatch.set(service,async (url,method,signal,scope) => {
+    if (info.localOperations.length) throw forbidden('Use local operations')
+    if (url.origin !== origin || !['GET','HEAD','POST','PUT','PATCH','DELETE'].includes(method)) throw forbidden('Unsupported isolated operation')
+    if (scope?.sharedToken!==undefined) {
+      if (!reusable) throw forbidden('Credential sharing unavailable')
+      const tokenRule=rules.find(rule=>rule.path===url.pathname && rule.methods.some(m=>m===method))
+      if (!tokenRule) throw forbidden('Credential destination denied')
+      scope={...scope,values:{[bearerKey(tokenRule)]:scope.sharedToken}}
+    }
+    const activeFeatures = enabled(scope?.values)
+    const effective = selectedGrants(pkg.declaration,activeFeatures)
+    const server = selected(scope?.origin,effective)
+    const worker=rules.some(r=>r.handler==='request')
+    if (worker && (method!=='GET' || scope?.upload)) throw forbidden('Only buffered reads are supported')
+    const allowed = forHandler(effective,worker?'request':undefined)
+    const allPaths = allowed.some(g=>g.type==='network.connect'||g.type==='network.local')
+    const rule = allowed.flatMap(g=>g.type==='network.http'?g.rules:[]).find(r => r.origin === server && r.path === url.pathname && r.methods.some(m=>m===method))
+    if (server && !allPaths && !rule && method !== 'GET') throw forbidden('Unsupported isolated operation')
+    const target = server && (rule || allPaths) ? server + url.pathname + url.search : undefined
+    if (rule?.sessionFrom && (!scope?.linked || url.search || method!=='GET')) throw forbidden('Bound browser session required')
+    const binding = new AbortController()
+    const offAccess = onAccessChange(()=>binding.abort())
+    const off = onConnectionChange(id=>{ if (!id || id===scope?.connection || id===scope?.linked?.id) binding.abort() })
+    let handedOff=false
+    const release=()=>{off();offAccess()}
+    try {
+      const active = AbortSignal.any([binding.signal,lifetime.signal,...(scope?.linked?[scope.linked.lifetime]:[]),...(signal?[signal]:[])])
+      const result = await invoke({ action:'request', uploadLength:scope?.upload?.length, method, path:url.pathname, query:[...url.searchParams] },active,target,scope,method,activeFeatures,allowed)
+      lifetime.signal.throwIfAborted()
+      active.throwIfAborted()
+      if (result===streamResult && target) {
+        if (!scope?.streaming) throw forbidden('Streaming requires direct proxy access')
+        const response=await forwardStream(s=>approvedRequest(allowed,target,s,method,scope?.body,
+          scope?.linked?.cookie ?? sessionHeader(allowed,scope?.session,target,method),scope?.values,true,scope?.upload,scope?.linked?.beforeSend),active,release,scope?.upload ? 120_000 : 10_000)
+        handedOff=true
+        return response
+      }
+      if (scope?.upload) throw forbidden('Plugin did not accept the upload')
+      return Response.json(result)
+    } finally { if (!handedOff) release() }
+  })
+  let stopped:Promise<void>|undefined
+  const cancel=()=>{
+    lifetime.abort()
+    stopped ??= manager?.dispose()
+  }
+  const instance:PluginInstance={services:info.helperOnly ? [] : [service],dispose:async()=>{ cancel(); await stopped }}
+  if (info.helpers.length) helpers.set(instance,async (operation,input,signal)=>{
+    if (!info.helpers.includes(operation)) throw forbidden('Unknown helper operation')
+    // A pure call gets neither plugin’s grants, credentials, connection data nor further calls.
+    return runIsolated({source:pkg.code,bundle:pkg.bundle,denied,
+      args:{action:'helper',operation,input,features:[]},signal:AbortSignal.any([signal,lifetime.signal])})
+  })
+  cancellation.set(instance,cancel)
+  return instance
+}

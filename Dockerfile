@@ -26,6 +26,7 @@ RUN node -e "const fs=require('fs'); const revision=process.env.SWITCHBOARD_REVI
 ENV SWITCHBOARD_INSTALL_MODE=compose
 COPY shared ./shared
 COPY server ./server
+RUN node server/plugins/sandbox/check-runtime.ts
 COPY plugins ./plugins
 COPY docs ./docs
 COPY --from=web /web/dist ./web/dist

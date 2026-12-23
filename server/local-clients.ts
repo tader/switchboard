@@ -43,3 +43,16 @@ export function localClients(user: string, id: string, binding: string, token?: 
     };
   });
 }
+
+// Only the host resolves display names, after the isolated worker returns.
+export function isolatedDirectory(user: string, id: string, binding: string, labels?: Map<string,string>) {
+  function alias<T extends {key:string; label:string}>(prefix:string, item:T) {
+    const label = prefix + ' ' + item.key.slice(0,10);
+    labels?.set(label,item.label);
+    return {...item,label};
+  }
+  return {
+    clients: localClients(user,id,binding).map(item => alias('Client',item)),
+    clientRoles: localClientRoles(user,id,binding).map(item => alias('Role',item)),
+  };
+}

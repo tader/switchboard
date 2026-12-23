@@ -88,7 +88,7 @@ async function launch(name: string, enabled = true, source = currentSource) {
     output = "";
     child = spawn(
       process.execPath,
-      ["--disable-warning=ExperimentalWarning", "server/main.ts"],
+      ["--disable-warning=ExperimentalWarning", "test/support/fixture-main.ts"],
       {
         cwd,
         env: {
@@ -356,6 +356,7 @@ test("legacy compatibility is limited to a proved singleton and survives an upgr
     name: op.name, category: op.category, readOnly: op.effect === "read",
     inputSchema: op.inputSchema, outputSchema: op.outputSchema, inputConstraints: op.inputSchema,
   }));
+  let advertisedRevision = definition.selector.revision;
   let providerDispatches = 0;
   let originAuthPaused = false;
   let providerIntents = 0;
@@ -374,7 +375,7 @@ test("legacy compatibility is limited to a proved singleton and survives an upgr
         sendCatalog("2", [entry("singleton", ["changed-origin", remote]), ...entries.slice(1)]);
       }
       result = {
-        version: 1, filesystem: { version: 1, revision: 1 }, changes: { native: false, reconciliation: false },
+        version: 1, filesystem: { version: 1, revision: advertisedRevision }, changes: { native: false, reconciliation: false },
         operations: operations.filter(op => !operation || op.name === operation).map(op => ({ ...op, ...advertised })),
       };
     } else if (action === "authorize") {
@@ -450,6 +451,13 @@ test("legacy compatibility is limited to a proved singleton and survives an upgr
       assert.equal((await call(definition.selector)).data.error.code, "contract_peer_upgrade_required");
     }
     const dispatches = providerDispatches;
+    advertisedRevision--;
+    const mismatch = await edge.request("POST", singleton + "/contracts/v1/call", {
+      operation: "filesystem.roots.list", arguments: {},
+    });
+    assert.equal(mismatch.data.error.code, "contract_peer_upgrade_required");
+    assert.equal(providerDispatches, dispatches);
+    advertisedRevision = definition.selector.revision;
     for (const name of ["relay-capable", "relay-incapable"]) {
       const ref = await find(gateway, name);
       for (const contract of [undefined, definition.selector]) {

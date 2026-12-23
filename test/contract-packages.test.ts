@@ -77,6 +77,11 @@ async function fixture(sequence: number, options: {
   return { selector, request: { repo, ref: commit, channel: 'branch' as const }, id };
 }
 
+async function installProvider(input: Parameters<typeof previewInstall>[0]) {
+  const plan = await previewInstall(input);
+  await applyPlan(plan.planId,{},plan.changes.map(c=>({id:c.id,features:[],unrestricted:true})));
+}
+
 const fetchBefore = globalThis.fetch;
 before(async () => {
   globalThis.fetch = async (input) => {
@@ -237,7 +242,7 @@ test('provider preflight checks typed dependencies before importing an executabl
   await assert.rejects(install(request), { code: 'contract_dependency_conflict' });
   assert.equal(fs.existsSync(marker), false);
   await publish('^1.0.0');
-  await install(request);
+  await installProvider(request);
   assert.equal(fs.readFileSync(marker, 'utf8'), 'started');
   await assert.rejects(uninstall(requirement.packageId), { code: 'contract_dependency_missing' });
   await uninstall(providerId);
@@ -385,7 +390,7 @@ test('a provider can keep the exact trusted built-in when a coalesced package is
   const archive = dir + '.tgz';
   await tar.c({ cwd: root, gzip: true, file: archive }, [commit]);
   archives.set(commit, fs.readFileSync(archive));
-  await install({ repo, ref: commit, channel: 'branch' });
+  await installProvider({ repo, ref: commit, channel: 'branch' });
   const instance = plugins.get(id).instance;
   await uninstall(pkg.id);
   assert.equal(plugins.get(id).instance, instance);
@@ -432,7 +437,7 @@ test('provider admission fences writes, collectors and watchers against lifecycl
   const helperArchive = helperDir + '.tgz';
   await tar.c({ cwd: root, gzip: true, file: helperArchive }, [helperCommit]);
   archives.set(helperCommit, fs.readFileSync(helperArchive));
-  await install({ repo, ref: helperCommit, channel: 'branch' });
+  await installProvider({ repo, ref: helperCommit, channel: 'branch' });
 
   fs.writeFileSync(path.join(dir, 'plugin.json'), JSON.stringify({
     id: provider, name: provider, version: '1.0.0', dependencies: [helperId],
@@ -484,7 +489,7 @@ test('provider admission fences writes, collectors and watchers against lifecycl
   await tar.c({ cwd: root, gzip: true, file: archive }, [commit]);
   archives.set(commit, fs.readFileSync(archive));
   const request = { repo, ref: commit, channel: 'branch' as const };
-  await install(request);
+  await installProvider(request);
   run(`INSERT INTO connections(id,user_id,service_id,method_id,name,config_enc,credentials_enc,status,created_at,updated_at)
     VALUES(?,?,?,?,?,?,?,?,?,?)`, provider, user.id, provider, 'fixture', provider, encrypt({}), encrypt({}), 'ok', Date.now(), Date.now());
   const call = (idempotencyKey: string) => callContract(

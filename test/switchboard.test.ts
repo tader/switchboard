@@ -162,7 +162,7 @@ before(async () => {
     .replace("allowedHosts: ['keep.googleapis.com']", `allowedHosts: ['${new URL(up).host}']`));
   const port = 20000 + Math.floor(Math.random() * 20000);
   base = `http://127.0.0.1:${port}`;
-  hub = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'server/main.ts'], {
+  hub = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'test/support/fixture-main.ts'], {
     cwd: root,
     env: { ...process.env, SWITCHBOARD_PORT: String(port), SWITCHBOARD_DATA_DIR: dataDir, SWITCHBOARD_PUBLIC_URL: base, SWITCHBOARD_HOST: '127.0.0.1' },
   });
@@ -447,6 +447,7 @@ test('browser reconnect rejects a different account and preserves the existing c
     }],
   }] });`);
   try {
+    await approveManual('browser-identity');
     await waitFor(async () => (await req('GET', '/api/services')).data.some((service: any) => service.id === 'browser-identity'));
     const callback = async (flow: any, code: string) => {
       const response = await req('GET', `/oauth/callback?state=${flow.data.flowId}&code=${code}`);
@@ -598,8 +599,10 @@ test('plugins hot-reload from disk, with dependencies', async () => {
     fs.writeFileSync(path.join(dir, 'lib.ts'), `export const label: string = 'Echo ${v}';`);
   };
   write('1');
+  await approveManual('echo','1');
   await waitFor(async () => (await req('GET', '/api/services')).data.some((s: any) => s.name === 'Echo 1'));
   write('2');
+  await approveManual('echo','2');
   await waitFor(async () => (await req('GET', '/api/services')).data.some((s: any) => s.name === 'Echo 2'));
 
   // Disabling a dependency blocks dependents, enabling it brings them back.
@@ -621,6 +624,7 @@ test('same account: reconnecting updates, another method or a name adds a connec
   fs.writeFileSync(path.join(dir, 'plugin.json'), JSON.stringify({ id: 'dup', name: 'Dup', version: '1' }));
   const method = (id: string) => `{ id: '${id}', name: '${id}', connect: ({ config }) => ({ credentials: { v: config.v }, account: { id: 'same', label: 'Same' } }), authorize() {} }`;
   fs.writeFileSync(path.join(dir, 'index.ts'), `export default () => ({ services: [{ id: 'dup', name: 'Dup', baseUrl: '${up}', authMethods: [${method('a')}, ${method('b')}] }] });`);
+  await approveManual('dup');
   await waitFor(async () => (await req('GET', '/api/services')).data.some((s: any) => s.id === 'dup'));
   const connect = (body: any) => req('POST', '/api/connections', { service: 'dup', ...body });
   const ids = async () => (await req('GET', '/api/connections')).data.filter((c: any) => c.serviceId === 'dup').map((c: any) => c.id);
@@ -1343,3 +1347,14 @@ test('MCP: OAuth with a client ID metadata document', async () => {
   assert.match(t.access_token, /^swb_/);
   assert.equal((await rpc({ id: 1, method: 'ping' }, { token: t.access_token })).status, 200);
 });
+
+async function approveManual(id:string,version='1') {
+  const endpoint = '/api/admin/plugins/'+id;
+  await waitFor(async () => {
+    const {data} = await req('GET',endpoint);
+    return data?.version === version && data.access && !data.access.approved;
+  });
+  const {data} = await req('GET',endpoint);
+  assert.notEqual(data.status,'active');
+  assert.equal((await req('POST',endpoint+'/access',{action:'unrestricted',revision:data.access.revision})).status,200);
+}

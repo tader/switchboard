@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ContractDefinition, ContractContext, FilesystemRoot } from "../../server/plugins/api.ts";
-export const FIXTURE_SCHEMA_REVISION = 1;
+export const FIXTURE_SCHEMA_REVISION = 2;
 export const digest = (data: Uint8Array) => createHash("sha256").update(data).digest("hex");
 const fail = (code: string, extra = {}) => { throw Object.assign(Error("private storage detail"), { code, definitive: true, ...extra }); };
 /** Synthetic storage only. This deliberately makes no OS containment claims. */

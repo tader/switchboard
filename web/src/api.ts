@@ -109,7 +109,7 @@ export interface User {
 export interface Field {
   key: string;
   label: string;
-  type?: 'text' | 'secret' | 'url' | 'textarea' | 'select' | 'boolean' | 'credential-source';
+  type?: 'text' | 'secret' | 'url' | 'textarea' | 'select' | 'boolean' | 'credential-source' | 'folder';
   description?: string;
   placeholder?: string;
   required?: boolean;
@@ -326,6 +326,7 @@ export interface ApiToken {
 }
 
 export interface PluginInfo {
+  access?: {revision:string; digest:string; approved:boolean; permissions?:PluginPlan['changes'][number]['permissions']; features?:string[]};
   connectionPolicyNotice?: { version: string; serviceId: string } | null;
   id: string;
   name: string;
@@ -399,12 +400,31 @@ export interface CommunityPlugin {
   path?: string;
 }
 export interface PluginCatalog { schemaVersion: 1; plugins: CommunityPlugin[]; sources?: CatalogSource[]; warnings?: string[] }
+export interface HostApi {
+  identityPath:string
+  identityOrigin?:string
+  absolutePaths?:true
+  personalToken?:true
+  uploadOrigin?:string
+  reference?:{url:string;format:'json'|'yaml'|'redoc'}
+  signIn?:{
+    authorizeUrl:string;tokenUrl:string;deviceUrl?:string;clientCredentials?:true;basic?:true
+    offlineConsent?:true;access?:{scope:string;readOnly?:true}[]
+    confidential?:true;pkce?:false;showDialog?:true;commaSeparated?:true;scopes:string[];defaults?:string[]
+  }
+}
+
+export interface PluginGrant {
+  complete?:string; oidc?:{issuer:string;clientIds:string[];secret:string}; sessionCookie?:string; background?:boolean; name?:string; root?:string; listing?:true; clientCreate?:true; clientModify?:true; contractOnly?:true; mode?:string; repository?:string; start?:string; actions?:string[];
+  type: string;
+  rules?: { origin: string; hostApi?:HostApi; headers?:string[]; form?:true; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; sessionFrom?: string; shareWith?: string; duplex?: true; handler?: string; bearer?: string; path: string; methods: string[]; query: string[]; local: boolean }[];
+}
 export interface PluginPlan {
   planId: string;
   expiresAt: number;
   requiresReview: boolean;
   affectedDependents: string[];
-  changes: { id: string; name: string; fromVersion: string | null; version: string; action: 'install' | 'update'; dependency: boolean; source: NonNullable<PluginInfo['source']>; connectionPolicyAdvisory?: string }[];
+  changes: { dependencies?: string[]; accessChanges?: {sourceChanged:boolean; added:PluginGrant[]; removed:PluginGrant[]}; permissions?: { required: PluginGrant[]; optional: {feature:string; reason:string; grants:PluginGrant[]}[] }; approvalRequired?: boolean; features?: string[]; id: string; name: string; fromVersion: string | null; version: string; action: 'install' | 'update'; dependency: boolean; source: NonNullable<PluginInfo['source']>; connectionPolicyAdvisory?: string }[];
 }
 
 export interface ConnectionPolicy { key: string; label: string; description?: string }

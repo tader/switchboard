@@ -119,7 +119,7 @@ async function launch(name: string, enabled = true) {
     cookie = "";
   const child = spawn(
     process.execPath,
-    ["--disable-warning=ExperimentalWarning", "server/main.ts"],
+    ["--disable-warning=ExperimentalWarning", "test/support/fixture-main.ts"],
     {
       cwd: path.resolve(import.meta.dirname, ".."),
       env: {

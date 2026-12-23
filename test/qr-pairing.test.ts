@@ -1,3 +1,4 @@
+import { approveFixtures } from './support/approve-fixtures.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -45,6 +46,7 @@ const { startConnect, pollDevice, cancelFlow } = await import('../server/connect
 const user = createUser('qr-fixture', 'admin');
 test('QR pairing uses owner-scoped device polling, cancellation and expiry; code pairing remains compatible', async () => {
   try {
+    await approveFixtures();
     await plugins.start();
     const begin = (kind: string) => startConnect(user, { service: 'qr-fixture', method: 'test', config: { kind } });
     const qr = await begin('qr');

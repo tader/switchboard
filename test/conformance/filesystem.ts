@@ -6,8 +6,8 @@ export interface FilesystemDriver {
   describe(): Promise<{ status: number; data: any }>;
   call(operation: string, args: Record<string, unknown>, key?: string): Promise<{ status: number; data: any }>;
 }
-export const FILESYSTEM_VECTORS_REVISION = 1;
-export const FILESYSTEM_SCHEMA_SHA256 = "5284ff82df26ce54baaee2cdfb35ab6d95b756fede6255be354202cc5d96b84a";
+export const FILESYSTEM_VECTORS_REVISION = 2;
+export const FILESYSTEM_SCHEMA_SHA256 = "f8ef4b58d38684e07da54ff435a0da5380a80a5fd480330038a68ddab0754ea8";
 export async function filesystemConformance(driver: FilesystemDriver, prefix: string) {
   let sequence = 0;
   const call = (name: string, args: Record<string, unknown> = {}, key?: string) => driver.call("filesystem." + name, args, key ?? `${prefix}-${++sequence}`);
@@ -18,7 +18,7 @@ export async function filesystemConformance(driver: FilesystemDriver, prefix: st
     const r = await call(name, args, key); assert.equal(r.status, status, JSON.stringify(r.data)); assert.equal(r.data.error.code, code);
   };
   const description = await driver.describe(); assert.equal(description.status, 200);
-  assert.deepEqual(description.data.filesystem, { version: 1, revision: 1 });
+  assert.deepEqual(description.data.filesystem, { version: 1, revision: 2 });
   const roots = (await ok("roots.list")).items;
   const rw = roots.find((r: any) => r.mode === "read-write"), ro = roots.find((r: any) => r.mode === "read-only");
   assert.ok(rw); assert.ok(ro);

@@ -83,7 +83,7 @@ const tools = [
   {
     name: 'search_operations',
     title: 'Search API operations',
-    description: "Search a connection's API reference (OpenAPI) using one or two API nouns, e.g. 'messages', 'issue' or 'comment'. All words must match; multiword queries without all-word hits return labeled partial matches. Returns method, path, supported parameters, and pagination metadata. Follow with get_operation before call.",
+    description: "Search a connection's local operations or API reference (OpenAPI) using one or two API nouns, e.g. 'messages', 'issue' or 'comment'. All words must match; multiword queries without all-word hits return labeled partial matches. Returns method, path, supported parameters, and pagination metadata. Follow with get_operation before call.",
     inputSchema: {
       type: 'object',
       properties: {

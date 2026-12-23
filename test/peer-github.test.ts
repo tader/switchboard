@@ -38,7 +38,7 @@ async function launch(role: string, port: number, providerUrl: string, extra: Re
   const dir = path.join(scratch, role);
   if (role === 'owner') installFixturePlugins(dir, ['github']);
   let output = '';
-  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '--import', path.join(scratch, 'fake-github.mjs'), 'server/main.ts'], {
+  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '--import', path.join(scratch, 'fake-github.mjs'), 'test/support/fixture-main.ts'], {
     cwd: root,
     env: { ...process.env, SWITCHBOARD_HOST: '127.0.0.1', SWITCHBOARD_PORT: String(port), SWITCHBOARD_PUBLIC_URL: `http://127.0.0.1:${port}`,
       SWITCHBOARD_DATA_DIR: dir, SWITCHBOARD_WATCH_PLUGINS: 'false', SWITCHBOARD_GITHUB_TOKEN: '',
@@ -166,7 +166,7 @@ test('plugin management and feedback use a shared GitHub connection without copy
   const plan = await consumer.call('POST', '/api/admin/plugins/install/plan', { repo: 'owner/private' });
   assert.equal(plan.status, 200, JSON.stringify(plan.data));
   assert.equal(plan.data.changes[0].source.githubConnectionId, shared.id, 'automatic selection remembers the shared handle');
-  assert.equal((await consumer.call('POST', '/api/admin/plugins/apply', { planId: plan.data.planId })).status, 200);
+  assert.equal((await consumer.call('POST', '/api/admin/plugins/apply', { planId: plan.data.planId, approvals: [{id:'peer-github-app',unrestricted:true,features:[]}] })).status, 200);
   assert.equal(fs.existsSync(path.join(consumer.dir, 'plugins/github')), false, 'no local GitHub plugin is required');
   release = 1;
   const updates = await consumer.call('POST', '/api/admin/plugins/check-updates', {});
