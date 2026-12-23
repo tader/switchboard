@@ -34,7 +34,7 @@ async function launch(name: string, port: number) {
   fs.mkdirSync(path.join(dir, 'plugins'), { recursive: true });
   fs.cpSync(path.join(import.meta.dirname, 'fixtures/websocket-plugin'), path.join(dir, 'plugins/websocket-test'), { recursive: true });
   let output = '';
-  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'server/main.ts'], { cwd: path.resolve(import.meta.dirname, '..'), env: { ...process.env,
+  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'test/support/fixture-main.ts'], { cwd: path.resolve(import.meta.dirname, '..'), env: { ...process.env,
     SWITCHBOARD_PORT: String(port), SWITCHBOARD_HOST: '127.0.0.1', SWITCHBOARD_PUBLIC_URL: `http://127.0.0.1:${port}`, SWITCHBOARD_DATA_DIR: dir, SWITCHBOARD_WATCH_PLUGINS: 'false' }, stdio: ['ignore', 'pipe', 'pipe'] });
   processes.push(child); child.stdout?.on('data', chunk => { output += chunk; }); child.stderr?.on('data', chunk => { output += chunk; });
   await waitFor(() => output.includes('Switchboard listening'));

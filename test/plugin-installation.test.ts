@@ -1,3 +1,4 @@
+import { approveFixtures } from './support/approve-fixtures.ts';
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -85,6 +86,7 @@ before(async () => {
   initKey(); initDb();
   const { plugins } = await import('../server/plugins/manager.ts');
   installFixturePlugins(process.env.SWITCHBOARD_DATA_DIR!, ['github']);
+  await approveFixtures();
   await plugins.start();
   const { createUser } = await import('../server/users.ts');
   const { startConnect } = await import('../server/connections.ts');
@@ -114,7 +116,7 @@ test('private repository selection, ownership, remembered access and redirects',
   try {
     await fixture('owner/private', [{ id: 'private-test' }], 'HEAD', ['Bearer alice-good']);
     const start = seen.length;
-    await gh.install({ repo: 'owner/private' }, { user: alice });
+    await installReviewed({ repo: 'owner/private' }, { user: alice });
     assert.equal(plugins.get('private-test').source?.githubConnectionId, aliceToken);
     assert.deepEqual(seen.slice(start).filter((s) => s.url.includes('/commits/')).map((s) => s.authorization), [null, 'Bearer configured-wrong', 'Bearer alice-good']);
     await t.test('explicit selection never falls back or uses another user’s connection', async () => {
@@ -140,14 +142,14 @@ test('private repository selection, ownership, remembered access and redirects',
     await t.test('configured token access works without a saved connection', async () => {
       config.githubToken = 'configured-good';
       await fixture('owner/configured', [{ id: 'configured-test' }], 'HEAD', ['Bearer configured-good']);
-      await gh.install({ repo: 'owner/configured' });
+      await installReviewed({ repo: 'owner/configured' });
       assert.equal(plugins.get('configured-test').status, 'active');
       assert.equal(plugins.get('configured-test').source?.githubConnectionId, undefined);
       config.githubToken = undefined;
     });
     await t.test('explicit update selection also governs private dependencies', async () => {
       await fixture('owner/chosen', [{ id: 'chosen-app' }], 'HEAD', ['Bearer alice-good']);
-      await gh.install({ repo: 'owner/chosen' }, { user: alice, githubConnectionId: aliceToken });
+      await installReviewed({ repo: 'owner/chosen' }, { user: alice, githubConnectionId: aliceToken });
       await fixture('owner/chosen', [{ id: 'chosen-app', version: '1.1.0', dependencies: ['chosen-helper'] }]);
       await fixture('owner/chosen-helper', [{ id: 'chosen-helper' }], 'HEAD', ['Bearer other']);
       const previousCatalog = catalog;
@@ -162,7 +164,7 @@ test('private repository selection, ownership, remembered access and redirects',
     await t.test('archive redirects omit credentials and reject unexpected hosts', async () => {
       await fixture('owner/redirect', [{ id: 'redirect-test' }], 'HEAD', ['Bearer alice-good']);
       repos.get('owner/redirect')!.redirect = 'https://codeload.github.com';
-      await gh.install({ repo: 'owner/redirect' }, { user: alice, githubConnectionId: aliceToken });
+      await installReviewed({ repo: 'owner/redirect' }, { user: alice, githubConnectionId: aliceToken });
       assert(seen.filter((s) => s.url.startsWith('https://codeload.github.com/')).every((s) => s.authorization === null));
       repos.get('owner/redirect')!.redirect = 'https://unexpected.example';
       await assert.rejects(gh.previewInstall({ repo: 'owner/redirect' }, { user: alice, githubConnectionId: aliceToken }), /unexpected archive host/);
@@ -179,7 +181,7 @@ test('private repository selection, ownership, remembered access and redirects',
       assert.equal(result.status, 'connected');
       if (result.status !== 'connected') return;
       await fixture('owner/refresh', [{ id: 'refresh-test' }], 'HEAD', ['Bearer refreshed']);
-      await gh.install({ repo: 'owner/refresh' }, { user: alice, githubConnectionId: result.connection.id });
+      await installReviewed({ repo: 'owner/refresh' }, { user: alice, githubConnectionId: result.connection.id });
       assert.equal(loadConnection(alice.id, result.connection.id).conn.credentials.token, 'refreshed');
     });
   } finally { config.githubToken = previousToken; }
@@ -197,7 +199,7 @@ test('dependency installation, coordinated upgrades and transactional activation
   });
   await t.test('repository-root plugins find adjacent helpers', async () => {
     await fixture('owner/root-layout', [{ id: 'root-layout', atRoot: true, dependencies: ['root-helper'] }, { id: 'root-helper' }]);
-    await gh.install({ repo: 'owner/root-layout' }, { user: alice });
+    await installReviewed({ repo: 'owner/root-layout' }, { user: alice });
     assert.equal(plugins.get('root-layout').status, 'active');
     assert.equal(plugins.get('root-helper').status, 'active');
   });
@@ -210,7 +212,7 @@ test('dependency installation, coordinated upgrades and transactional activation
     const preview = await gh.previewInstall({ repo: 'owner/family', path: 'plugins/family-app' }, { user: alice });
     assert.deepEqual(preview.changes.map((c) => c.id).sort(), ['family-app', 'family-common']);
     assert.equal(plugins.plugins.has('family-app'), false, 'preview does not place or activate code');
-    await gh.applyPlan(preview.planId, { user: alice });
+    await gh.applyPlan(preview.planId, { user: alice }, fixtureApprovals(preview));
     assert.equal(plugins.get('family-app').status, 'active');
     assert.equal(plugins.get('family-common').status, 'active');
     assert(!plugins.plugins.has('family-unrelated'));
@@ -224,7 +226,7 @@ test('dependency installation, coordinated upgrades and transactional activation
     assert.equal(plugins.get('family-common').manifest.version, '1.0.0');
     const preview = await gh.previewUpdates([{ id: 'family-app' }], { user: alice });
     assert.equal(preview.requiresReview, true);
-    await gh.applyPlan(preview.planId, { user: alice });
+    await gh.applyPlan(preview.planId, { user: alice }, fixtureApprovals(preview));
     assert.equal(plugins.get('family-app').manifest.version, '2.0.0');
     assert.equal(plugins.get('family-common').manifest.version, '2.0.0');
   });
@@ -232,7 +234,7 @@ test('dependency installation, coordinated upgrades and transactional activation
     await fixture('owner/catalog-common', [{ id: 'catalog-common' }]);
     await fixture('owner/catalog-app', [{ id: 'catalog-app', dependencies: ['catalog-common'], dependencyVersions: { 'catalog-common': '~1.0.0' } }]);
     catalog = { schemaVersion: 1, plugins: [{ id: 'catalog-common', name: 'Common', description: '', repo: 'owner/catalog-common', path: 'plugins/catalog-common' }] };
-    await gh.install({ repo: 'owner/catalog-app' }, { user: alice });
+    await installReviewed({ repo: 'owner/catalog-app' }, { user: alice });
     assert.equal(plugins.get('catalog-common').status, 'active');
   });
   await t.test('cycles and disabled dependencies fail before changing files', async () => {
@@ -245,14 +247,14 @@ test('dependency installation, coordinated upgrades and transactional activation
   });
   await t.test('existing dependent constraints prevent incompatible upgrades', async () => {
     await fixture('owner/protected', [{ id: 'protected-common' }, { id: 'protected-consumer', dependencies: ['protected-common'], dependencyVersions: { 'protected-common': '^1' } }]);
-    await gh.install({ repo: 'owner/protected' }, { user: alice });
+    await installReviewed({ repo: 'owner/protected' }, { user: alice });
     await fixture('owner/protected', [{ id: 'protected-common', version: '2.0.0' }, { id: 'protected-consumer', dependencies: ['protected-common'], dependencyVersions: { 'protected-common': '^1' } }]);
     await assert.rejects(gh.previewUpdates([{ id: 'protected-common' }], { user: alice }), /protected-consumer requires/);
     assert.equal(plugins.get('protected-common').manifest.version, '1.0.0');
     // Updating the dependent in the same plan can make the shared upgrade compatible.
     await fixture('owner/protected', [{ id: 'protected-common', version: '2.0.0' }, { id: 'protected-consumer', version: '2.0.0', dependencies: ['protected-common'], dependencyVersions: { 'protected-common': '^2' } }]);
     const p = await gh.previewUpdates([{ id: 'protected-common' }, { id: 'protected-consumer' }], { user: alice });
-    await gh.applyPlan(p.planId, { user: alice });
+    await gh.applyPlan(p.planId, { user: alice }, fixtureApprovals(p));
     assert.equal(plugins.get('protected-consumer').status, 'active');
   });
   await t.test('activation failure restores all code and database metadata', async () => {
@@ -260,7 +262,7 @@ test('dependency installation, coordinated upgrades and transactional activation
     const beforeCommon = one('SELECT * FROM plugins WHERE id = ?', 'family-common');
     await fixture('owner/family', [{ id: 'family-app', version: '3.0.0', dependencies: ['family-common'], dependencyVersions: { 'family-common': '^3' }, broken: true }, { id: 'family-common', version: '3.0.0' }]);
     const preview = await gh.previewUpdates([{ id: 'family-app' }], { user: alice });
-    await assert.rejects(gh.applyPlan(preview.planId, { user: alice }), /fixture activation failure/);
+    await assert.rejects(gh.applyPlan(preview.planId, { user: alice }, fixtureApprovals(preview)), /fixture activation failure/);
     assert.deepEqual(one('SELECT * FROM plugins WHERE id = ?', 'family-app'), beforeApp);
     assert.deepEqual(one('SELECT * FROM plugins WHERE id = ?', 'family-common'), beforeCommon);
     assert.equal(plugins.get('family-common').manifest.version, '2.0.0');
@@ -268,7 +270,7 @@ test('dependency installation, coordinated upgrades and transactional activation
   });
   await t.test('failed new installation leaves no files or metadata', async () => {
     await fixture('owner/broken-new', [{ id: 'broken-new', broken: true }, { id: 'new-helper' }]);
-    await assert.rejects(gh.install({ repo: 'owner/broken-new' }, { user: alice }), /activation failure/);
+    await assert.rejects(installReviewed({ repo: 'owner/broken-new' }, { user: alice }), /activation failure/);
     assert(!plugins.plugins.has('broken-new'));
     assert(!plugins.plugins.has('new-helper'));
     assert(!one('SELECT * FROM plugins WHERE id = ?', 'broken-new'));
@@ -279,21 +281,22 @@ test('dependency installation, coordinated upgrades and transactional activation
     const p = await gh.previewInstall({ repo: 'owner/pinning' }, { user: alice });
     await assert.rejects(gh.applyPlan(p.planId, { user: bob }), /preview/);
     await fixture('owner/pinning', [{ id: 'pinned-plugin', version: '2.0.0' }]);
-    await gh.applyPlan(p.planId, { user: alice });
+    await gh.applyPlan(p.planId, { user: alice }, fixtureApprovals(p));
     assert.equal(plugins.get('pinned-plugin').manifest.version, '1.0.0');
-    await assert.rejects(gh.applyPlan(p.planId, { user: alice }), /preview/);
+    await assert.rejects(gh.applyPlan(p.planId, { user: alice }, fixtureApprovals(p)), /preview/);
     const next = await gh.previewUpdates([{ id: 'pinned-plugin' }], { user: alice });
     fs.appendFileSync(path.join(plugins.get('pinned-plugin').dir, 'index.ts'), '\n// local edit');
-    await assert.rejects(gh.applyPlan(next.planId, { user: alice }), /state changed/);
+    await assert.rejects(gh.applyPlan(next.planId, { user: alice }, fixtureApprovals(next)), /state changed/);
     const expired = await gh.previewUpdates([{ id: 'pinned-plugin' }], { user: alice });
     expired.expiresAt = Date.now() - 1;
-    await assert.rejects(gh.applyPlan(expired.planId, { user: alice }), /expired/);
+    await assert.rejects(gh.applyPlan(expired.planId, { user: alice }, fixtureApprovals(expired)), /expired/);
   });
   await t.test('runtime loading also enforces ranges on locally edited manifests', async () => {
     const manifestPath = path.join(plugins.get('catalog-app').dir, 'plugin.json');
     const old = fs.readFileSync(manifestPath, 'utf8');
     const m = JSON.parse(old); m.dependencyVersions['catalog-common'] = '^99';
     fs.writeFileSync(manifestPath, JSON.stringify(m));
+    await approveFixtures();
     await plugins.reload(['catalog-app']);
     assert.equal(plugins.get('catalog-app').status, 'blocked');
     assert.match(plugins.get('catalog-app').error!, /installed version/);
@@ -355,7 +358,7 @@ test('catalog freshness, validation, bounded responses and admin API routes', as
   assert.equal((await call('/plugins/install/plan', adminSecret, { repo: 'https://github.com/owner/api-new/tree/main/plugins/api-new', channel: 'latest' })).status, 200, 'latest policy overrides the branch embedded in a folder URL');
   const preview = await (await call('/plugins/install/plan', adminSecret, { repo: 'owner/api-new' })).json() as any;
   assert(preview.planId);
-  const applied = await call('/plugins/apply', adminSecret, { planId: preview.planId });
+  const applied = await call('/plugins/apply', adminSecret, { planId: preview.planId, approvals:fixtureApprovals(preview) });
   assert.equal(applied.status, 200);
   assert.equal(((await applied.json()) as any).plugins[0].id, 'api-new');
   const reload = (ids: unknown, token = adminSecret) => call('/plugins/reload', token, { ids });
@@ -410,7 +413,7 @@ test('additional curated lists persist, merge predictably and resolve batch depe
     assert.deepEqual(new Set(plan.changes.map(c => c.id)), new Set(['batch-one', 'batch-two', 'team-helper']));
     assert.equal(plan.changes.find(c => c.id === 'team-helper')?.dependency, true);
     assert.equal(plan.changes.filter(c => !c.dependency).length, 2);
-    await gh.applyPlan(plan.planId, { user: alice });
+    await gh.applyPlan(plan.planId, { user: alice }, fixtureApprovals(plan));
     for (const id of ['batch-one', 'batch-two', 'team-helper']) assert.equal(plugins.get(id).status, 'active');
     extraCatalogs.set(url, { invalid: true });
     const partial = await communityCatalog();
@@ -431,7 +434,7 @@ test('release channels exclude unpublished code, pin immutably, and opt into dev
   const spec = repos.get(repo)!;
   spec.releases.unshift({ tag_name: 'draft', published_at: '2026-02-01', draft: true }, { tag_name: 'v2.0.0-beta.1', published_at: '2026-02-01', prerelease: true });
   spec.refs.set('v2.0.0-beta.1', unpublished);
-  await gh.install({ repo });
+  await installReviewed({ repo });
   assert.equal(plugins.get('release-policy').source?.commit, stable);
   assert.equal(plugins.get('release-policy').source?.channel, 'latest');
   assert.equal((await gh.checkUpdates()).find((u) => u.id === 'release-policy')?.updateAvailable, false);
@@ -443,6 +446,7 @@ test('release channels exclude unpublished code, pin immutably, and opt into dev
   await gh.update('release-policy');
   assert.equal(plugins.get('release-policy').source?.commit, stable);
   assert.equal(plugins.get('release-policy').source?.ref, 'v1.0.0');
+  await approveFixtures();
   await plugins.reload(['release-policy']);
   assert.equal(plugins.get('release-policy').source?.channel, 'release');
   await gh.update('release-policy', { channel: 'release', ref: 'v2.0.0-beta.1' });
@@ -459,8 +463,8 @@ test('release channels exclude unpublished code, pin immutably, and opt into dev
   await assert.rejects(gh.update('release-policy', { channel: 'release', ref: 'feature/dev' }), /published release/);
   for (const input of [{ channel: 'invalid' }, { channel: 'release' }, { channel: 'latest', ref: 'main' }]) assert.throws(() => gh.updateOptions(input));
   await fixture('owner/no-release', [{ id: 'no-release' }], 'HEAD', undefined, false);
-  await assert.rejects(gh.install({ repo: 'owner/no-release' }), /No stable release/);
-  await gh.install({ repo: 'owner/no-release', channel: 'branch' });
+  await assert.rejects(installReviewed({ repo: 'owner/no-release' }), /No stable release/);
+  await installReviewed({ repo: 'owner/no-release', channel: 'branch' });
   assert.equal(plugins.get('no-release').source?.channel, 'branch');
 });
 
@@ -471,12 +475,12 @@ test('a reviewed batch can switch both pinned and development plugins to stable 
   for (const id of ids) {
     const repo = `owner/${id}`;
     await fixture(repo, [{ id }]);
-    await gh.install(id === 'batch-pinned' ? { repo, channel: 'release', ref: 'v1.0.0' } : { repo, channel: 'branch' });
+    await installReviewed(id === 'batch-pinned' ? { repo, channel: 'release', ref: 'v1.0.0' } : { repo, channel: 'branch' });
     await fixture(repo, [{ id, version: '2.0.0' }]);
   }
   const plan = await gh.previewUpdates(ids.map(id => ({ id, channel: 'latest' })));
   assert.deepEqual(ids.map(id => plugins.get(id).source?.channel), ['release', 'branch']);
-  await gh.applyPlan(plan.planId);
+  await gh.applyPlan(plan.planId, {}, fixtureApprovals(plan));
   for (const id of ids) {
     assert.equal(plugins.get(id).source?.channel, 'latest');
     assert.equal(plugins.get(id).manifest.version, '2.0.0');
@@ -513,7 +517,7 @@ test('a component release cannot publish unreleased sibling dependencies', async
     { tag_name: 'component-app-v1.0.0', published_at: '2026-02-01' },
     { tag_name: 'component-helper-v1.0.0', published_at: '2026-01-01' },
   ];
-  await gh.install({ repo, path: 'plugins/component-app' });
+  await installReviewed({ repo, path: 'plugins/component-app' });
   assert.equal(plugins.get('component-helper').manifest.version, '1.0.0');
   assert.equal(plugins.get('component-helper').source?.ref, 'component-helper-v1.0.0');
   await gh.update('component-helper', { channel: 'release', ref: 'component-helper-v1.0.0' });
@@ -557,10 +561,11 @@ test('legacy stored sources use releases by default and retain explicit developm
   const { run } = await import('../server/db.ts');
   const repo = 'owner/legacy-policy';
   const released = await fixture(repo, [{ id: 'legacy-policy', version: '1.0.0' }]);
-  await gh.install({ repo });
+  await installReviewed({ repo });
   const source = { ...plugins.get('legacy-policy').source! };
   delete source.channel; delete source.ref;
   run('UPDATE plugins SET source = ? WHERE id = ?', JSON.stringify(source), 'legacy-policy');
+  await approveFixtures();
   await plugins.reload(['legacy-policy']);
   await fixture(repo, [{ id: 'legacy-policy', version: '9.0.0' }], 'HEAD', undefined, false);
   await gh.update('legacy-policy');
@@ -569,6 +574,7 @@ test('legacy stored sources use releases by default and retain explicit developm
   source.ref = 'feature/legacy';
   const dev = await fixture(repo, [{ id: 'legacy-policy', version: '3.0.0' }], source.ref);
   run('UPDATE plugins SET source = ? WHERE id = ?', JSON.stringify(source), 'legacy-policy');
+  await approveFixtures();
   await plugins.reload(['legacy-policy']);
   await gh.update('legacy-policy');
   assert.equal(plugins.get('legacy-policy').source?.commit, dev);
@@ -693,7 +699,7 @@ test('desktop token is a rate-limit fallback restricted to installation flows', 
     catalogResponse = (url, auth) => url.startsWith('https://api.github.com/repos/') && auth !== token
       ? new Response(null, { status: 403, headers: { 'x-ratelimit-remaining': '0' } }) : undefined;
     seen.length = 0;
-    await gh.install({ repo: 'owner/bootstrap-app' });
+    await installReviewed({ repo: 'owner/bootstrap-app' });
     assert(seen.some(r => r.url === catalogUrl && r.authorization === token));
     assert(seen.some(r => r.url.includes('/owner/bootstrap-dependency/') && r.authorization === token));
     assert(seen.filter(r => r.url.startsWith('https://codeload.github.com/')).every(r => r.authorization === null));
@@ -741,9 +747,9 @@ test('version-aware policy advisory survives remembered/batch planning and block
   const gh = await import('../server/plugins/github.ts');
   const { plugins } = await import('../server/plugins/manager.ts');
   await fixture('owner/policy-upgrade', [{ id: 'policy-upgrade', version: '1.0.0' }]);
-  await gh.install({ repo: 'owner/policy-upgrade' }, { user: alice });
+  await installReviewed({ repo: 'owner/policy-upgrade' }, { user: alice });
   await fixture('owner/policy-other', [{ id: 'policy-other' }]);
-  await gh.install({ repo: 'owner/policy-other' }, { user: alice });
+  await installReviewed({ repo: 'owner/policy-other' }, { user: alice });
   const upgrade = { version: '2.0.0', legacySetting: 'oldWrites', serviceId: 'fixture-service' };
   await fixture('owner/policy-upgrade', [{ id: 'policy-upgrade', version: '2.0.0', connectionPolicyUpgrade: upgrade }]);
   const single = await gh.previewUpdates([{ id: 'policy-upgrade' }], { user: alice });
@@ -754,7 +760,16 @@ test('version-aware policy advisory survives remembered/batch planning and block
   assert.equal(batch.changes.find(c => c.id === 'policy-other')?.connectionPolicyAdvisory, undefined);
   await assert.rejects(gh.update('policy-upgrade', {}, { user: alice }), (e: any) => e.status === 409 && e.code === 'plugin_review_required' && !!e.plan.changes[0].connectionPolicyAdvisory);
   assert.equal(plugins.get('policy-upgrade').manifest.version, '1.0.0');
-  await gh.applyPlan(batch.planId, { user: alice });
+  await gh.applyPlan(batch.planId, { user: alice }, fixtureApprovals(batch));
   const repeated = await gh.previewUpdates([{ id: 'policy-upgrade' }], { user: alice });
   assert.equal(repeated.changes[0].connectionPolicyAdvisory, undefined);
 });
+
+function fixtureApprovals(plan:import('../server/plugins/github.ts').PluginPlan) {
+  return plan.changes.filter(c=>c.approvalRequired).map(c=>({id:c.id,features:[],unrestricted:true}));
+}
+async function installReviewed(...args:Parameters<typeof import('../server/plugins/github.ts').install>) {
+  const github = await import('../server/plugins/github.ts');
+  const plan = await github.previewInstall(...args);
+  return (await github.applyPlan(plan.planId,args[1],fixtureApprovals(plan))).ids;
+}

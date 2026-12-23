@@ -37,7 +37,7 @@ async function launch(dataDir: string, restartPort?: number) {
   for (let attempt = 1; ; attempt++) {
     const port = restartPort ?? await freePort();
     let output = '', closed = false;
-    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'server/main.ts'], {
+    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'test/support/fixture-main.ts'], {
       cwd: root,
       env: { ...process.env, SWITCHBOARD_PORT: String(port), SWITCHBOARD_HOST: '127.0.0.1', SWITCHBOARD_PUBLIC_URL: `http://127.0.0.1:${port}`, SWITCHBOARD_DATA_DIR: dataDir, SWITCHBOARD_WATCH_PLUGINS: 'false', SWITCHBOARD_UPDATE_CHECKS: 'false' },
     });

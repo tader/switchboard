@@ -11,7 +11,7 @@ import {
   ErrorReportAction, Alert, Badge, Button, Checkbox, CopyField, Dialog, Empty, FormField, IconButton, Menu, PageHeader, ServiceIcon, Spinner, Switch, Select, Table, Tabs, useConfirm, useToast,
 } from '../components/ui';
 import { ago, cx, useResource } from '../lib';
-import { CommunityPlugins, PluginChangeDialog, pluginSourceLabel, type PluginChangeRequest } from '../components/PluginChanges';
+import { AccessDialog, CommunityPlugins, PluginChangeDialog, pluginSourceLabel, type PluginChangeRequest } from '../components/PluginChanges';
 
 type UpdateInfo = { id: string; ref: string | null; current: string; latest?: string; updateAvailable: boolean; error?: string };
 
@@ -33,6 +33,7 @@ export function Plugins() {
   const confirm = useConfirm();
   const plugins = useResource(() => api<PluginInfo[]>('/admin/plugins'));
 
+  const [review, setReview] = useState<PluginInfo | null>(null);
   const [details, setDetails] = useState<PluginInfo | null>(null);
   const [view, setView] = useViewState('plugins', { tab: 'installed' });
   const tab = view.tab === 'community' ? 'community' : 'installed';
@@ -90,8 +91,8 @@ export function Plugins() {
   const list = useList('plugins-installed', plugins.data ?? [], {
     search: p => [p.name, p.description, p.id, p.services.map(s => s.name).join(' ')],
     sorts: { name: p => p.name, status: p => p.status, source: sourceName },
-    filters: { status: '', origin: '', updates: '' },
-    filter: (p, f) => (!f.status || p.status === f.status) && (!f.origin || p.origin === f.origin) && (!f.updates || !!updateFor(p)?.updateAvailable),
+    filters: { status: '', origin: '', updates: '', access: '' },
+    filter: (p, f) => (!f.access || (!!p.access && f.access === (!p.access.approved ? 'pending' : p.access.permissions ? 'isolated' : 'unrestricted'))) && (!f.status || p.status === f.status) && (!f.origin || p.origin === f.origin) && (!f.updates || !!updateFor(p)?.updateAvailable),
   });
   const availableUpdates = (plugins.data ?? []).filter(p => updateFor(p)?.updateAvailable);
   const applied = (list: PluginInfo[], remember = false) => {
@@ -179,6 +180,13 @@ export function Plugins() {
           </>
         }
       />
+      {review?.access && <AccessDialog key={review.id} plugin={review} access={review.access} close={() => setReview(null)} saved={() => {setReview(null); plugins.reload();}}/>}
+      {plugins.data?.some(p => p.access && !p.access.approved) && <Alert tone="amber" className="mb-4">
+        <strong>Review plugin access</strong>
+        <p>These plugins cannot start until you approve their permissions. You can leave any plugin blocked.</p>
+        <div className="mt-2 flex flex-wrap gap-2">{plugins.data.filter(p => p.access && !p.access.approved).map(p =>
+          <Button size="sm" key={p.id} onClick={() => setReview(p)}>Review {p.name}</Button>)}</div>
+      </Alert>}
       {updateErrors.length > 0 && <ul className="space-y-1">{updateErrors.map(item => (
         <li key={item.id}><Alert reportOrigin={`plugin:${item.id}`} site="update" failure={item}>{byId.get(item.id)?.name ?? item.id}: {item.error}</Alert></li>
       ))}</ul>}
@@ -196,6 +204,9 @@ export function Plugins() {
           <ListToolbar list={list} label="plugins" sorts={[{ value: 'name', label: 'Name' }, { value: 'status', label: 'Status' }, { value: 'source', label: 'Source' }]}>
             <Select aria-label="Plugin status" value={list.state.status} onChange={e => list.set({ status: e.target.value })} className="w-36"><option value="">Any status</option>{Object.entries(STATUS).map(([key, value]) => <option key={key} value={key}>{value.label}</option>)}</Select>
             <Select aria-label="Plugin origin" value={list.state.origin} onChange={e => list.set({ origin: e.target.value })} className="w-36"><option value="">Any source</option><option value="builtin">Built in</option><option value="installed">Installed</option></Select>
+            <Select aria-label="Plugin access" value={list.state.access} onChange={e => list.set({ access:e.target.value })} className="w-44">
+              <option value="">All access</option><option value="pending">Awaiting approval</option><option value="isolated">Isolated access</option><option value="unrestricted">Unrestricted access</option>
+            </Select>
             <Select aria-label="Plugin updates" value={list.state.updates} onChange={e => list.set({ updates: e.target.value })} className="w-40"><option value="">All updates</option><option value="available">Update available</option></Select>
           </ListToolbar>
           {!!selected.length && <div className="sticky top-2 z-10 flex items-center gap-3 rounded-xl bg-white p-2 shadow-md ring-1 ring-zinc-200 dark:bg-zinc-900 dark:ring-zinc-700">
@@ -248,6 +259,7 @@ export function Plugins() {
                   <button type="button" onClick={() => setDetails(p)} className="block max-w-full truncate font-semibold hover:text-indigo-600 dark:hover:text-indigo-400" title={p.name}>{p.name}</button>
                   <div className="mt-1 flex flex-wrap gap-1 sm:hidden">{status}</div>
                   {p.description && <div className="hidden truncate text-xs text-zinc-500 sm:block" title={p.description}>{p.description}</div>}
+                  {p.access && <button className="block text-xs underline underline-offset-2" onClick={() => setReview(p)}>{p.access.approved ? p.access.permissions ? 'Isolated access' : 'Unrestricted access' : 'Review access'}</button>}
                   {p.error && p.status !== 'disabled' && <div className="truncate text-xs text-rose-600 dark:text-rose-400" title={p.error}>{p.error}</div>}
                 </div></div>
                 </td>
@@ -341,7 +353,7 @@ export function Plugins() {
         </div>}
       </Dialog>
       <PluginChangeDialog request={changeRequest} onClose={() => setChangeRequest(null)} onApplied={(list) => applied(list, changeRequest?.kind === 'update')} />
-      <SettingsDialog plugin={settings} onClose={() => setSettings(null)} onSaved={() => { setSettings(null); plugins.reload(); toast('Settings saved'); }} />
+      {settings && <SettingsDialog key={settings.id} plugin={settings} onClose={() => setSettings(null)} onSaved={() => { setSettings(null); plugins.reload(); toast('Settings saved'); }} />}
       <LogDialog plugin={logs} onClose={() => setLogs(null)} />
     </>
   );
@@ -350,12 +362,15 @@ export function Plugins() {
 function SettingsDialog({ plugin, onClose, onSaved }: { plugin: PluginInfo | null; onClose: () => void; onSaved: () => void }) {
   const { info } = useSession();
   const [data, setData] = useState<{ fields: Field[]; values: Record<string, any>; secretsSet: string[] } | null>(null);
+  const [removeSecret, setRemoveSecret] = useState(false);
   const [values, setValues] = useState<Record<string, any>>({});
   const [error, setError] = useState<string | Error>('');
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     if (!plugin) return;
     setData(null);
+    setRemoveSecret(false);
+    setValues({});
     setError('');
     api(`/admin/plugins/${plugin.id}/settings`).then(
       (d) => {
@@ -365,13 +380,15 @@ function SettingsDialog({ plugin, onClose, onSaved }: { plugin: PluginInfo | nul
       (e) => setError(e),
     );
   }, [plugin]);
-  const usesOAuth = plugin && (plugin.id === 'oauth2' || plugin.dependencies.includes('oauth2') || plugin.dependencies.includes('google'));
+  const oauthKey = data?.fields.find(f => f.key.startsWith('sbOAuth_'))?.key;
+  const usesOAuth = plugin && (oauthKey || plugin.id === 'oauth2' || plugin.dependencies.includes('oauth2') || plugin.dependencies.includes('google'));
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
     setError('');
     // Empty secret fields keep their stored value.
     const body = Object.fromEntries(Object.entries(values).filter(([k, v]) => !(data!.secretsSet.includes(k) && v === '')));
+    if (oauthKey && removeSecret) body[oauthKey] = '';
     try {
       await api(`/admin/plugins/${plugin!.id}/settings`, { method: 'PUT', body });
       onSaved();
@@ -392,7 +409,7 @@ function SettingsDialog({ plugin, onClose, onSaved }: { plugin: PluginInfo | nul
               <CopyField value={info.callbackUrl} />
             </FormField>
           )}
-          <FieldsForm fields={data.fields} values={values} onChange={setValues} secretsSet={data.secretsSet} idPrefix={`settings-${plugin?.id}`} />
+          {!removeSecret && <FieldsForm fields={data.fields} values={values} onChange={setValues} secretsSet={data.secretsSet} idPrefix={`settings-${plugin?.id}`} />}
           {error && <Alert site="Plugins" failure={error} />}
           <div className="flex justify-end gap-2">
             <Button onClick={onClose}>Cancel</Button>

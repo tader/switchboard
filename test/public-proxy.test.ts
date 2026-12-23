@@ -44,7 +44,7 @@ const send=WebSocket.prototype.send;WebSocket.prototype.send=function(data,...ar
     fs.writeFileSync(path.join(redirect, 'plugin.json'), JSON.stringify({ id: 'redirect-fixture', name: 'Redirect fixture', version: '1.0.0' }));
     fs.writeFileSync(path.join(redirect, 'index.ts'), `export const setup=()=>({services:[{id:'redirect-fixture',name:'Redirect fixture',baseUrl:'https://api.example.test',authMethods:[{id:'redirect',name:'Redirect',connect:args=>({redirect:'https://provider.example.test/authorize?callback='+encodeURIComponent(args.callbackUrl),pending:{}}),callback:args=>({credentials:{value:'synthetic'},account:{id:'synthetic-provider-account',label:args.callbackUrl}}),authorize(){}}]}]});`);
     const listenPort = await port(), base = `http://127.0.0.1:${listenPort}`;
-    const child = fork(path.join(repo, 'server/main.ts'), [], { cwd: repo, execArgv: name === 'central' ? ['--import', preload] : [],
+    const child = fork(path.join(repo, 'test/support/fixture-main.ts'), [], { cwd: repo, execArgv: name === 'central' ? ['--import', preload] : [],
       env: { ...process.env, SWITCHBOARD_DATA_DIR: data, SWITCHBOARD_HOST: '127.0.0.1', SWITCHBOARD_PORT: String(listenPort), SWITCHBOARD_PUBLIC_URL: base, SWITCHBOARD_INSTALL_MODE: 'runtime', SWITCHBOARD_WATCH_PLUGINS: 'false', SWITCHBOARD_UPDATE_CHECKS: 'false' }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
     processes.push(child); let output = ''; child.stdout!.on('data', x => output += x); child.stderr!.on('data', x => output += x);
     let seq = 0;

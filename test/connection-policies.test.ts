@@ -290,7 +290,7 @@ test('additive migration starts legacy rows disabled; repeated startup preserves
   run('INSERT INTO plugins(id,settings_enc) VALUES(?,?)', 'fixture-plugin', encrypt({ legacyWrites: true }));
   database.db.exec(`DROP TRIGGER client_role_disconnect; DROP TRIGGER client_role_scope;
     DROP INDEX token_role; ALTER TABLE api_tokens DROP COLUMN role_id; ALTER TABLE oauth_codes DROP COLUMN role_id; DROP TABLE client_roles;
-    DROP TRIGGER local_caller_revocation; DROP TABLE local_caller_epochs; DROP TABLE outbound_changes; DROP TABLE outbound_authorities; DROP TABLE oauth_refresh_tokens; DROP TABLE contract_receipt_bindings; DROP TABLE active_contract_generation; DROP TABLE contract_generations; DROP TABLE connection_policy_notices; DROP TRIGGER connection_binding_revision; DROP TABLE connection_policies; ALTER TABLE connections DROP COLUMN binding_revision; ALTER TABLE connections DROP COLUMN policy_identity_enc; PRAGMA user_version = ${version - 8}`);
+    DROP TABLE plugin_approvals; DROP TRIGGER local_caller_revocation; DROP TABLE local_caller_epochs; DROP TABLE outbound_changes; DROP TABLE outbound_authorities; DROP TABLE oauth_refresh_tokens; DROP TABLE contract_receipt_bindings; DROP TABLE active_contract_generation; DROP TABLE contract_generations; DROP TABLE connection_policy_notices; DROP TRIGGER connection_binding_revision; DROP TABLE connection_policies; ALTER TABLE connections DROP COLUMN binding_revision; ALTER TABLE connections DROP COLUMN policy_identity_enc; PRAGMA user_version = ${version - 9}`);
   database.db.close(); initDb();
   const rows = all('SELECT * FROM connections');
   for (const item of rows) { assert.ok(item.binding_revision); assert.equal(enabled(item.id), false); }

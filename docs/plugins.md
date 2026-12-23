@@ -5,6 +5,329 @@ adminOnly: true
 
 # Writing plugins
 
+## Review plugin access
+
+Open **Plugins → Installed → Review access**. Review the source, version and each dependency separately. A blocked plugin stays unavailable if you close the dialog. Approving access reloads enabled plugins. You can also approve a disabled plugin before enabling it. An update from the same repository and folder keeps equivalent or narrower access. A source change or added access requires another review. Changed files installed manually require a fresh review.
+
+Use **All access** to filter installed plugins by approval status or execution mode. During an update, check the source and the list of new, expanded or removed requests before applying it.
+
+For a source installation, you can review existing packages before starting the upgraded server. Stop the instance, set `SWITCHBOARD_DATA_DIR` to its existing data directory and run `npm run review:plugins` from the upgraded checkout. The command inspects local files without loading plugins. Press Enter to decline an item. Unrestricted execution requires typing `ALLOW` followed by a space and the plugin ID. Type `SAVE` at the final prompt to record your choices. The old server continues to grant full access if you restart it. The upgraded server checks the files again and blocks unapproved packages.
+
+**Unrestricted access** runs a plugin inside the server. It can read every stored credential, modify files, make network requests and start programs as the server account. Only approve code you trust, including future updates from that source. A new dependency or a change of source requires renewed approval. This is the only mode for older plugins without a permission declaration. Built-in services are part of the server.
+
+**Isolated access** runs reviewed code in Deno. Required permissions must be accepted together. Unsupported required permissions prevent activation.
+
+In **Review plugin access**, all supported optional features are selected when the plugin needs approval. Clear any you do not want before you approve. The button reads **Approve all permissions** when every option is selected and **Approve selected permissions** when any are unchecked. If there are no optional features, choose **Approve permissions**. Reopening an approved plugin shows your saved selection.
+
+During installation, select **Approve this plugin and its required permissions** to enable the optional checkboxes. Review the selection separately for each plugin. Connection owners also enable each approved option when connecting. Reconnect to enable an option after its permissions change.
+
+Select the access label beside an installed plugin to change optional features or **Revoke access**. Existing connections retain their configuration. Revocation cannot erase secrets already copied or stop independent processes started outside isolation. Rotate any exposed credentials. Restoring a database without the matching local approval records requires a new review.
+
+### A minimal isolated service
+
+Save this manifest as `plugin.json`.
+
+```json
+{
+  "id": "sample-reader",
+  "name": "Sample reader",
+  "version": "1.0.0",
+  "permissions": {
+    "version": 1,
+    "required": [{
+      "type": "network.http",
+      "rules": [{"origin": "https://api.example.org", "path": "/results", "methods": ["GET"], "query": ["date"]}]
+    }],
+    "optional": []
+  }
+}
+```
+
+Use `index.ts` as the entry point. For relative imports, list every additional source file in the manifest, for example `"modules": ["lib/format.ts", "lib/read.js"]`. Use relative paths with explicit extensions. Switchboard copies only reviewed modules into the worker. Linked files are rejected. The limit is 128 additional files, 700,000 bytes per file and 4 MiB of code in total. Switchboard calls it once to describe the service and in a new process for each request. The registration call has no connection data. Use a real endpoint you administer in place of the example origin.
+
+```ts
+export default async function (ctx, request) {
+  if (request.action === 'describe') return { name: 'Sample reader' }
+  if (!request.target) throw new Error('Unsupported request')
+  return (await ctx.http.fetch(request.target, { method: request.method })).json()
+}
+```
+
+The host binds the method, request body, path and query to the incoming call. Use an exact origin and path. Set `local: true` only for local destinations. Redirects are rejected. A WebSocket rule uses a `ws` or `wss` origin and GET. `ctx.websocket.receive(request.target)` reads one text message and closes the socket. With multiple origins, the connection owner chooses one. The broader `network.connect` and `network.local` permissions allow all supported methods and paths at the selected internet or local origin respectively. Both together allow either network. The plugin has no direct socket access.
+
+### Two-way WebSockets
+
+Add `"duplex": true` to an exact WebSocket GET rule without query parameters. The administrator must approve sending frames and the connection owner must enable one relay on the selected server. Connect directly to `/api/connections/:ref/websocket/proxy` using a client authorized for that connection. The host relays text and binary messages to the fixed destination without forwarding the client's headers, cookies or Switchboard token. Revoking access closes the socket.
+
+**A client can send any command the destination accepts over that socket.** The host limits frame sizes and rates but does not check the meaning of individual messages. Leave duplex disabled if clients only need to read.
+
+### Streaming a response
+
+Return `ctx.stream()` from the request handler to pass the approved GET response directly to a client using the local proxy or Stable Link. The host checks the same destination, method, query and network permissions as for a buffered request. The worker exits before the host opens the stream. This option is unavailable for writes, the console, peer forwarding and calls that expect a buffered response.
+
+HTTP event streams keep their event framing. Each WebSocket text message becomes a JSON string on its own line. Binary WebSocket frames are rejected. Other HTTP content is delivered as binary data. The host drops upstream cookies and headers. Disconnecting, changing connection access or revoking the plugin closes the stream. The host allows 32 simultaneous streams, up to 30 minutes each, with 10 seconds to open a stream. Clients must reconnect after closure.
+
+### Streaming an upload
+
+Use a direct proxy request with `X-Switchboard-Upload: stream`, an exact `Content-Length` from 1 byte to 256 MiB and an approved POST, PUT or PATCH destination. Buffered isolated proxy requests are limited to 256 KiB. An upload must finish and start receiving a response within 120 seconds.
+
+The worker receives `request.uploadLength` and the normal request metadata. Return `ctx.upload()` to accept the transfer. The host forwards bytes as `application/octet-stream` after the worker exits. The worker cannot inspect or replace the bytes. A normal `ctx.http.fetch` is unavailable during the transfer. The host rejects redirects and never automatically retries an upload. If the connection breaks, check the destination before retrying. It may have received some or all of the data.
+
+### Local operations for storage-only services
+
+Declare `storage` as required and omit other grants, helpers and contracts. Return an array named `localOperations` from `describe`. Each entry has an `id`, a short `summary`, a `readOnly` boolean and closed object schemas named `inputSchema` and `outputSchema`. Use `additionalProperties: false`, `properties` and optional `required`. Fields support strings with length limits or an enum, bounded integers, booleans, arrays with an item schema and nested closed objects. The host rejects unsupported schema keywords.
+
+An API token with access to the connection can list operations with `GET /api/connections/{id}/local-operations` and send a JSON object to `POST /api/connections/{id}/local-operations/{operation}`. The conventional HTTP proxy is disabled. Browser sessions use owner views instead.
+
+For new connections, set `initializeStorage: true` in the description to prepare initial data. The worker receives `action: "initialize"` and a host-generated `storageKey`. Submit exactly one `ctx.storage.persistent.batch(...)` and return `true`. The batch acknowledgement means the host has staged the commands. A failed initialization prevents the connection from being published. Reconnecting preserves the binding and never runs initialization. Treat missing data on an existing connection as a recovery condition.
+
+The worker receives `action: "local"`, `operation`, `input`, a binding-specific `storageKey`, a `callerKey` and, when applicable, a `callerRoleKey`. Check document permissions against those host-supplied keys on every operation. Removing a connection from a token’s scope retires its individual key for that connection. A read-only operation can read storage only. Return `{status: 200, data}` or `{status: 201, data}` on success. Errors use status 400, 403, 404, 409, 413 or 422 and a short lowercase `code` with optional underscores.
+
+Owner views also receive `storageKey`, `clients` and `clientRoles`. These lists use connection-specific keys and pseudonyms. If the description includes `protectDisconnect: true`, the active service receives a read-only `canDisconnect` action before disconnection. Return the boolean `true` only when it is safe to disconnect. This check depends on the active plugin and does not replace backups.
+
+### Migrate a local connection offline
+
+Use this procedure only when the plugin documents support for a legacy connection database. Install the storage-only version, approve its permissions and make a backup of the instance. Stop Switchboard. Run the following in the matching Switchboard installation with the same data directory and secret key as the server. Replace both identifiers with the actual plugin and connection IDs.
+
+```sh
+npm run migrate:local -- PLUGIN_ID CONNECTION_ID
+```
+
+Check the source, package digest, connection ID and byte count. The preview does not run plugin code. To authorize this specific conversion, replace `REVIEW_CODE` with the returned `review` value.
+
+```sh
+npm run migrate:local -- PLUGIN_ID CONNECTION_ID --apply REVIEW_CODE
+```
+
+The worker gets read-only access to a temporary copy of one database. It may submit one batch to persistent storage. The host checks approval and the source again before switching the connection. The original database remains on disk. Keep it protected with the backup. Restart Switchboard after all conversions and check access from an authorized and an unauthorized client.
+
+After an interruption, repeat the preview and compare it with the original. The command can resume from an identical stored copy. It refuses to overwrite different data. A running server, a different schema version, missing approvals, SQLite sidecars or a source file larger than 32 MiB stop conversion. Never delete SQLite sidecars manually to bypass the check. Open and close the original database cleanly with the previous version before retrying.
+
+For plugin authors, the host supplies `action: "migrate"`, the previous `method` and the connection’s original `storageKey`. Read `./legacy/<storageKey>.db` in read-only mode. Validate the data, submit one persistent batch and return `true`. Make the output deterministic so retries produce identical data.
+
+### Storage and credentials
+
+With `storage`, each connection has separate `ctx.storage.persistent`, `ctx.storage.private` and `ctx.storage.cache` stores. Each supports asynchronous `get(key)`, `set(key, string)` and `delete(key)`. Use `getMany(keys)` to read one to five keys in order from a single snapshot. The JSON result must fit in 250 KiB. Missing keys return null. Managed backups include persistent data. Private data stays on the current machine. Cache may disappear. External backups may copy all three.
+
+Use `await ctx.storage.persistent.batch([{op: "check", key: "revision", value: null}, {op: "set", key: "revision", value: "1"}])` to initialize a value only if it is absent. A batch accepts up to 128 check, set or delete commands in one store. A failed check rolls back the batch and returns false.
+
+Large batches travel in parts. The host applies the complete batch in one transaction after receiving the last part. Each part counts toward the limit of 32 host calls per invocation. Keep individual commands below 250 KiB of JSON and the entire transfer within 3 MiB including message headers. A value can contain up to 49,152 UTF-16 code units. For binary data, a 36 KiB block fits as base64 in one value. When reading across several calls, verify a revision or digest to detect concurrent updates.
+
+For a bearer token, add `"bearer": "reader"` to an HTTPS rule. The connection owner supplies the token for that rule. Switchboard adds the Authorization header after checking the destination and request. A broader network grant cannot forward this token to other paths. Changing the rule requires reconnecting to supply the token again. Only use endpoints you trust because a response can echo credentials.
+
+For services whose only permission is a single required HTTPS GET rule with a bearer token, no query fields and no optional features, the connection owner can choose **Reusable bearer token**. This sends a validation GET to that address. Use the credential controls to save, link or rotate the token. Sharing requires an identical rule, including the path, network zone and token name. A successful response verifies that the endpoint accepted the request. It does not prove which account owns the token.
+
+A `secrets.read` grant names a secret the connection owner supplies. Calling `ctx.secrets.read(name)` returns the original value. A plugin that can read a secret may return it in a response or copy it to another approved destination.
+
+### Host-managed HTTPS APIs
+
+Use a single required `network.http` rule with `hostApi` when clients need many routes on one public API. The isolated entry point only returns `{ name: 'Example' }` for the `describe` action. Switchboard performs sign-in and sends requests directly. The plugin receives no credentials, client requests or responses.
+
+```json
+{
+  "origin": "https://api.example.org",
+  "path": "/v1",
+  "methods": ["GET", "POST"],
+  "hostApi": {
+    "identityPath": "/v1/me",
+    "personalToken": true,
+    "signIn": {
+      "authorizeUrl": "https://login.example.org/authorize",
+      "tokenUrl": "https://login.example.org/token",
+      "confidential": true,
+      "scopes": ["profile", "read"],
+      "defaults": ["profile"]
+    }
+  }
+}
+```
+
+Approval covers the listed methods on that exact path and all descendants, with any query. A path of `/` covers the entire API. Switchboard rejects local destinations and returns redirects to the caller. An optional `uploadOrigin` enables authenticated POST requests on the same path range at a second HTTPS origin. A `reference` with a fixed HTTPS `url` and `format` of `json`, `yaml` or `redoc` loads public API documentation without credentials. If client paths and operation paths already include the approved prefix, set `absolutePaths` to true.
+
+Use `personalToken`, `signIn` or both. The account GET must return a stable `id` or `sub`. For OAuth, configure the client ID in plugin settings and register the displayed callback URL. Confidential clients also require a client secret. Authorization code sign-in uses PKCE unless the reviewed manifest explicitly disables it. Browser navigation is outside the network filter. A device endpoint enables code entry and `clientCredentials` enables application access with a client secret. Only choose scopes shown during review.
+
+To check the account on a separate server, declare an exact HTTPS `identityOrigin`. The host sends the bearer token there only for the account GET. This does not grant clients access to that origin. Verify both the login and token origins before entering client settings.
+
+For fixed access levels, set `signIn.scopes` to the required common scopes and add `"access": [{"scope": "read", "readOnly": true}, {"scope": "write"}]` inside `signIn`. Each choice adds exactly one scope. The token response must confirm the chosen set. A refresh may omit the unchanged set. The host rejects write methods on a read-only connection. Use a separate connection for a different access level. Enable `offlineConsent` only for providers supporting offline access and account selection.
+
+Leave plugin settings, dependencies, other grants and optional features out of this manifest. Review the API, upload and authentication origins carefully. Changes to the source or rule require new connections and fresh OAuth settings. Revoke old tokens at the provider when replacing connections.
+
+### OAuth sign-in and reuse
+
+Register the Switchboard callback URL with the provider. Use the authorization code flow with PKCE. The plugin must declare a single required `network.http` grant with one or more HTTPS rules and no optional features. For example, the following rule allows the plugin to retrieve a page of items.
+
+```json
+{
+  "origin": "https://api.example.org",
+  "path": "/items",
+  "methods": ["GET"],
+  "query": ["page"],
+  "oauth": {
+    "clientId": "public-reader",
+    "authorizeUrl": "https://login.example.org/authorize",
+    "tokenUrl": "https://login.example.org/token",
+    "identityPath": "/account",
+    "scopes": ["profile", "items.read"]
+  }
+}
+```
+
+To add another API route, include another rule with the same `origin`, network zone and `oauth` object. Use a distinct path for each rule. List all allowed methods for that path together. Adding a write method or another route requires administrator review. The proxy checks the incoming method, path and query before using the token.
+
+For a confidential client, add `"confidential": true` inside every `oauth` object. Leave the manifest's `settings` empty. In **Plugins**, open the plugin settings, register the displayed redirect URI with the provider and save the client secret. Switchboard encrypts it and sends it only in the token request body using `client_secret_post`. Never include the secret in the manifest. Set it separately for each plugin. A change to the plugin source or OAuth rule set requires configuring the secret again.
+
+To rotate the secret, enter its replacement and save. Leaving it blank preserves the stored secret. To disable this plugin’s sign-ins and existing OAuth connections, enable **Remove client secret** and save. This does not revoke tokens at the provider or disable other plugins with their own configuration.
+
+The owner signs in through their browser. The authorization and token URLs must have the same HTTPS origin and different paths. Neither URL can include query parameters. Switchboard posts the authorization code and later refresh tokens to the token URL. The token response must be JSON. If the provider returns scopes, they must match the requested set. Device codes and HTTP Basic client authentication are unsupported in this mode.
+
+Switchboard sends the access token to the approved API route and checks the account with a separate GET on the API origin at `identityPath`. The latter must return a stable string in `sub` or `id`. Both the token exchange and the account check have a 64 KiB response limit. The network zone on the rule applies to both server requests. Browser navigation is outside that restriction.
+
+The worker can request only the approved API routes. It receives the API response, so choose an endpoint that does not echo tokens. The host keeps the authorization code, verifier and refresh token out of the worker.
+
+To share a sign-in, save it as a reusable credential and select it when connecting another service under the same Switchboard user. Both services must declare the same set of rules, including the URLs, methods, network zone, client ID, client type, query fields and ordered scopes. A changed rule requires a new connection approval. If the provider rejects a refresh with `invalid_grant`, reconnect the shared credential before using any linked connection.
+
+### Calling specific HTTPS routes from a request handler
+
+Use `"handler": "request"` on every network rule if an isolated plugin needs several approved upstream calls for one client GET. The entry point receives `action` set to `request`, the local `path`, query pairs and enabled features. It can call `ctx.http.fetch` with an absolute HTTPS URL. These rules cannot be combined with general network access or other network handlers. Client uploads and streaming results are unavailable.
+
+Each rule grants one public origin and path. A whole path segment may be `{id}` for 1–32 digits or `{slug}` for 1–96 ASCII letters, digits, underscores or hyphens. Queries and redirects are denied. List approved lowercase request header names under `headers`. Pass a plain object with those names to `fetch`. The host sets the content type. GET has no body. POST accepts a serialized JSON body or, with `"form": true`, a URL-encoded string. Each POST rule can be used once per invocation. Approving a POST lets the plugin perform that action during a client read. Only approve destinations and headers you trust.
+
+Set `"apiReference": "openapi.json"` in the manifest to include a static OpenAPI 3 document from the plugin root. Switchboard reads GET operation names, summaries, descriptions and simple path and query parameters. It supplies the service origin and ignores embedded servers and response schemas. The document grants no access.
+
+### Local connection views and contract operations
+
+Return a `views` array from `describe` to add screens for the connection owner in the local web app. Use a version 1 connection view definition with data only. Omit the `render` and `run` functions. Switchboard calls the isolated entry point with `action: "render"`, the view ID in `view` and the validated `query`. Return a screen. For `action: "command"`, use `view`, `command`, `input` and `intentId` and return a command outcome. Use the intent ID to deduplicate changes.
+
+For local contract operations, return an array of built-in operation names in `contracts`, for example `["messaging.messages.list"]`. Switchboard supplies the schemas and determines which operations may write. The entry point receives `action: "contract"`, `operation`, `input` and, for durable writes, `idempotencyKey`. Return the operation result. For filesystem contracts, use the host folder settings below. Only the host can register these operations.
+
+These handlers can use the connection’s approved storage. Rendering and read-only operations allow only `get` and `getMany`. Commands and write operations can also use `set`, `delete` and `batch`. The host checks access before each storage call. These handlers cannot call other plugins, access host folders, run programs or read raw credentials.
+
+To allow a request, set `handler` on a specific `network.http` rule. Use `view/inbox` for rendering, `view/inbox/send` for a command or `contract/messaging.messages.list` for a contract operation. Substitute your declared IDs. The rule only applies to that handler. Handlers do not inherit direct proxy rules or broad network access.
+
+Call `await ctx.http.fetch("/messages")` with a relative path on the selected origin. The host checks the path, query and method and applies any matching bearer token or browser cookie. Reads allow GET and HEAD only. A command or write operation may also attempt one approved write, for example `await ctx.http.fetch("/messages", {method: "POST", body: JSON.stringify(input)})`. Even a failed write counts. Responses are limited to 256 KiB.
+
+### Polling for changes
+
+Return `collect: true` alongside a read operation that supports change events. Declare a GET or HEAD rule with `"handler": "collect"`. Enable the corresponding feature on the connection if optional. When polling for a subscription or refreshing changes, Switchboard passes `action: "collect"` and the last `checkpoint`. Return a string checkpoint and up to 10,000 events for declared categories. Use a stable source ID for each change.
+
+```json
+{
+  "checkpoint": "42",
+  "events": [{
+    "sourceId": "change-42",
+    "event": {"category": "messaging", "type": "created", "resourceType": "message", "resourceId": "123"}
+  }]
+}
+```
+
+The collector has read-only access. Switchboard saves the checkpoint after processing the batch. The worker exits between polls.
+
+### Receiving live changes
+
+Declare one exact GET rule with `"handler": "watch"` and return `watch: true` alongside a contract read operation that supports change events. The administrator reviews background reception separately from ordinary GET requests. The connection owner must enable **Receive live updates** for that endpoint. If the rule belongs to an optional feature, enable that feature too.
+
+```json
+{
+  "type": "network.http",
+  "rules": [{
+    "origin": "https://api.example.org",
+    "path": "/updates",
+    "methods": ["GET"],
+    "handler": "watch"
+  }]
+}
+```
+
+The host accepts Server-Sent Events (`text/event-stream`), newline-delimited JSON (`application/x-ndjson`) and text messages from `ws` or `wss` origins. Use HTTPS or WSS for sensitive data. The rule cannot include query fields or enable two-way messages. HTTP sources can use a matching HTTPS bearer token or browser session. WebSocket sources receive no authentication headers.
+
+For each complete message the entry point receives `{action: "watch", message, checkpoint}`. The message is text. For Server-Sent Events it contains the joined data lines. Each message runs in a fresh worker without network, storage, credential, helper, program or host folder access. Return the same format as a polling batch with up to 128 events. Use stable source IDs to deduplicate changes across live delivery and polling.
+
+Switchboard saves the checkpoint together with the events and passes it to the next invocation, including after a reconnect. Live and polling checkpoints are independent. Switchboard does not send the checkpoint to the upstream server. Use polling to recover changes missed during a disconnect.
+
+One receiver serves all active subscribers on a connection. After activity expires, reception can continue during a 15-minute grace period. Deleting the last subscription or revoking plugin access stops reception. Messages are processed sequentially with a 250 ms pause between invocations. The host limits each stream to 30 minutes or 32 MiB and each input line or event to 64 KiB, including framing. A malformed message, invalid batch or closed stream triggers a delayed retry while the subscription remains active.
+
+### Calling another plugin
+
+List the dependency ID in `dependencies`. Adding a dependency requires another review. The dependency declares its operations by returning, for example, `{name: "Formatter", helpers: ["format"], helperOnly: true}` for `describe`. A helper-only package has no grants and registers no service. To provide a service as well, omit `helperOnly`.
+
+Call `await ctx.call("formatter", "format", input)` with JSON data. The dependency receives `{action: "helper", operation: "format", input, features: []}` in a fresh process. Only the supplied input is shared. The call has no access to either connection, storage, network or other helpers. Return a JSON value. Revoking the dependency also blocks its callers.
+
+### Browser sign-in
+
+**The sign-in browser has the network access of the server account.** Its pages, redirects and embedded resources can reach the internet, localhost and internal services even when the plugin has no network permissions. Approve only sign-in sites you trust. Use the local Switchboard console on the machine that runs the browser. Choose the browser method and acknowledge the network access before starting.
+
+A browser permission can look like this.
+
+```json
+{
+  "type": "browser",
+  "mode": "interactive",
+  "start": "https://login.example.org/sign-in",
+  "complete": "/signed-in",
+  "sessionCookie": "example_session"
+}
+```
+
+Switchboard opens a fresh managed profile at the exact HTTPS start address. The interactive mode shows a window. The separately approved background mode runs without a window and still needs an explicit connection request. Each attempt lasts up to five minutes. Cancel the attempt from Switchboard to close the browser. Create a new connection to repeat this fresh-profile procedure.
+
+Set `complete` to an exact return path on the start origin. With `sessionCookie`, the server also waits for a secure host-only cookie with that name at the root path. Without a return path it checks for the cookie on the start origin. If both fields are omitted, Switchboard waits for a return from a non-root start path to the root of that origin. A navigation result alone does not establish account identity.
+
+For automatic renewal, declare a separate optional feature containing only a background browser grant with the same HTTPS origin and cookie name as the interactive grant. The administrator must enable that option and the connection owner must select **Renew expiring sessions in the background**. An approved request within 30 seconds of expiry can reopen the existing profile before sending the request. Session cookies with no known expiry cannot trigger this renewal.
+
+For interactive OpenID Connect sites using session storage, a browser permission can specify `oidc` with an HTTPS `issuer` origin, an array of `clientIds` and a `secret` name. Set the exact `complete` path and omit `sessionCookie`. A separate `secrets.read` permission for that name must be active. On the start origin and return path, Switchboard reads only the named `oidc.user:<issuer>:<clientId>` records and supplies JSON with `clientId`, `idToken` and an optional `refreshToken` through `ctx.secrets.read`. The plugin must validate the tokens. Enable this only if you trust the plugin to handle and potentially retain these credentials.
+
+The server stores the selected cookie session in encrypted connection credentials. Only explicit `network.http` rules on the same HTTPS origin can receive that cookie. A browser grant alone provides no direct request access. The isolated code receives neither browser controls nor the cookie through its API. Review the allowed endpoints carefully because a server can echo credentials in a response.
+
+### Sharing one browser session endpoint
+
+On the browser service, add `"shareWith": "reader"` to a GET rule on the sign-in origin. On the receiving service, use `"sessionFrom": "login"` on the same rule. Replace `reader` and `login` with the receiving and signing-in plugin IDs. Both rules must use the same HTTPS origin, exact path and network zone. Omit query parameters, bearer tokens and handler scopes. The receiving plugin can declare only this single required rule and no optional features.
+
+After administrator approval, the owner must explicitly allow sharing on the browser connection and enter its name or ID when connecting the reader. Both connections must belong to the same user. The host checks the live source before each request and adds the cookie to that GET only. Anyone allowed to use the reader can obtain the endpoint’s response. Choose a trusted endpoint that will never echo the cookie.
+
+Renew expired sessions through the signing-in service. If the source connection is replaced or the approved rule changes, reconnect the reader.
+
+### Host folders and programs
+
+Host administrators must separately configure resources in `isolated-private/plugin-resources.json` under the data directory. Restrict write access to this file. Bind each entry to the plugin ID, source (lowercase repository followed by a slash and the plugin folder, or `manual`) and local user ID. Use dedicated, stable directories under trusted parents. Never grant a folder containing server data, executables, configuration or credentials.
+
+```json
+{
+  "folders": [{
+    "plugin": "sample-reader", "source": "manual", "user": "example-user-id",
+    "root": "documents", "alias": "reports", "path": "/srv/example-reports", "writable": false
+  }],
+  "programs": []
+}
+```
+
+Windows folder access is blocked. With `contractOnly: true`, the grant permits host-managed client operations only and requires listing. Removing this restriction requires fresh approval. A `filesystem` grant specifies the root and mode (`read` or `read-write`). Enter the alias when connecting. On macOS and Linux, `ctx.filesystem.read(root, name)` reads one direct text file. `ctx.filesystem.create(root, name, value)` creates a new file only when both the grant and host entry permit writing. Nested paths, overwrites and linked files are unavailable.
+
+#### Sharing a folder with clients
+
+On macOS and Linux, add `"listing": true` to both the `filesystem` grant and its matching host folder entry. The administrator must approve this extension even if the plugin already has write access. The owner selects the folder alias and enables **Allow clients to list and read files** when connecting. Anyone with contract access to this connection can then list file names and read their contents. Removing the host entry or its listing flag blocks further contract reads. The plugin’s own permission to read individual files is separate.
+
+Switchboard provides `filesystem.roots.list`, `filesystem.entries.list`, `filesystem.entries.get` and `filesystem.content.get` directly. Use an empty path for the listing and a single file name for metadata or content. Reads support byte ranges. These operations remain read-only even for writable folders.
+
+To let clients create files, set `"clientCreate": true` and `"listing": true` on both the filesystem grant and the host folder entry. The grant must use `"mode": "read-write"` and the host entry must have `"writable": true`. Unless the grant specifies `contractOnly`, the plugin itself can then create files through its file API. The owner must separately enable listing and creation for contract clients.
+
+Call `filesystem.files.create` with a root ID, a single file name in the path array, base64 data and an idempotency key on the call. The decoded limit is 48 KiB. Reuse the key when retrying the same request. The host checks current permissions even when replaying a receipt. Existing files are never replaced. If a write is reported as uncertain, check the file before trying another key because a partial file may remain. Creation alone never permits replacement, deletion or renaming.
+
+For client replacement and permanent deletion, add `"clientModify": true` alongside `clientCreate` in both the grant and host entry. The owner must enable modification separately. Supply `directoryId` in the host entry as the decimal device and inode separated by a colon. Use `stat -f '%d:%i' PATH` on macOS or `stat -c '%d:%i' PATH` on Linux. Use a private local folder owned by the server user with mode 0700 under trusted parents and no other writers.
+
+Call `filesystem.files.replace` or `filesystem.files.delete` with a fresh idempotency key per intent. Replacement is non-atomic and publishes a new file with mode 0600. It does not preserve old file metadata. After an uncertain outcome, stop writes and check the folder and any hidden `.previous-` and `.pending-` files before retrying. The host can leave recovery files if interrupted or a concurrent creator takes the name. No rename operation is offered.
+
+Only regular files up to 48 KiB with a single hard link are visible. Names must start with an ASCII letter, digit, underscore or hyphen and may also contain dots after the first character. The maximum length is 180 characters. The listing omits subfolders and symbolic links. Use a dedicated folder with at most 1,000 entries, including hidden entries. Listings return up to 100 files per page. Restart from the first page if a cursor becomes stale.
+
+#### External programs
+
+**External programs run with the server account’s permissions.** They can bypass the plugin’s network and file restrictions. A foreground `program` grant lists a name, repository and actions. Each matching host entry also needs `name`, `repository`, `action`, an absolute executable `path`, its independently verified lowercase `sha256`, fixed `args` and `allowUnrestrictedProcess` set to true. Provision the executable locally. Switchboard checks the bytes before launching a temporary copy. `ctx.program.run(name, action)` returns standard output. There is no shell argument field. Use only a trusted, standalone executable that can finish within four seconds.
+
+Alternatively, replace `path` with `"release": {"tag": "v1.0.0", "asset": "worker-linux"}`. Obtain the SHA-256 digest independently. Run `npm run prepare:programs` with the instance data directory selected to download and verify the configured GitHub release assets. Repeat this step after clearing the cache.
+
+For an ongoing task, set `"background": true` in both the program grant and the host entry. Use `await ctx.program.start(name, action)` and `await ctx.program.stop(name, action)`. Repeated starts reuse the same running action for that connection. Output is discarded. Switchboard stops the direct child on connection changes, access revocation or plugin unload. On macOS and Linux, Switchboard also stops processes in the same process group when the direct child stops. Independent descendants can survive, including children that start a new session. On Windows only the direct child is stopped. Switchboard watches the host policy and checks it every 250 milliseconds as a fallback. Removing or changing the matching approval stops the direct child. Stop the program first when you need it to exit before an edit.
+
+## Unrestricted plugin API
+
 A plugin is a directory with a `plugin.json` and an entry module. It can provide services (things users connect to), export helpers for other plugins, or both.
 
 ```
@@ -159,15 +482,15 @@ Use **Version & updates…** to select **Latest release**, **Pin a release**, or
 
 `POST /api/admin/plugins/install/plan` accepts `{repo, channel?, ref?, path?, githubConnectionId?, expectedId?}`. `expectedId` checks that a single-plugin listing still points to the expected manifest. `POST /api/admin/plugins/update/plan` accepts `{updates: [{id, channel?, ref?, githubConnectionId?}]}` for one or multiple plugins. Both return `{planId, expiresAt, changes, affectedDependents, requiresReview}` without executing downloaded plugin code.
 
-Apply the reviewed preview with `POST /api/admin/plugins/apply` and `{planId}`. It returns `{ids, changes, plugins}`. The preview belongs to the requesting administrator and can be applied once. An expired or stale preview returns HTTP 409; request a new preview.
+Apply the reviewed preview with `POST /api/admin/plugins/apply` and `{planId, approvals}`. For each change marked `approvalRequired`, include `{id, features: []}` with the selected optional feature IDs. For unrestricted execution, include `{id, features: [], unrestricted: true}` only after accepting the full-access warning. It returns `{ids, changes, plugins}`. The preview belongs to the requesting administrator and can be applied once. An expired or stale preview returns HTTP 409; request a new preview.
 
 For `githubConnectionId`, a string explicitly selects your accessible local or shared peer GitHub connection, `null` uses automatic access, and omission on update prefers the remembered connection before falling back automatically. Set `channel` to `latest` (no ref), `release` (required published release tag in `ref`), or `branch` (optional ref). Omit both fields on updates to retain the saved policy. For compatibility, an explicit `ref` without `channel` selects development tracking; `null` selects the default branch. A pinned dependency is never silently upgraded; choose a compatible version explicitly first.
 
 `POST /api/admin/plugins/releases` accepts `{repo?, path?, pluginId?, githubConnectionId?}` and returns published `{tag, name, prerelease, publishedAt, url}` entries. Use a plugin folder for component releases. `pluginId` can supply an installed plugin's repository/folder and remembered access. Drafts are excluded; older releases remain available for pinning.
 
-The direct install/update endpoints retain their response shapes. If a direct operation requires a shared dependency upgrade, they return HTTP 409 with `code: "plugin_review_required"` and the concrete `plan`; review it before sending its `planId` to the apply endpoint.
+The direct install/update endpoints retain their response shapes. If a direct operation needs permission approval or a shared dependency upgrade, they return HTTP 409 with `code: "plugin_review_required"` and the concrete `plan`; review it before sending its `planId` to the apply endpoint.
 
-Plugins run in Switchboard process with full access. Only install plugins you trust.
+Use **Review access** to inspect the effective execution mode before enabling an installed plugin.
 
 
 ## Peers

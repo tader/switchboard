@@ -687,7 +687,7 @@ export class Controller {
     assertNoExternalData(this.s.dataDir);
     const dir = path.join(this.s.stateDir, 'backups', this.journal!.job.id); fs.mkdirSync(path.dirname(dir), { recursive: true, mode: 0o700 });
     fs.rmSync(dir, { recursive: true, force: true });
-    fs.cpSync(this.s.dataDir, dir, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true, filter: p => !/^Singleton/.test(path.basename(p)) && !(path.dirname(p) === this.s.dataDir && /^\.server-lease\.db(?:-|$)/.test(path.basename(p))) });
+    fs.cpSync(this.s.dataDir, dir, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true, filter: p => !(path.dirname(p) === this.s.dataDir && ['isolated-private','isolated-cache'].includes(path.basename(p))) && !/^Singleton/.test(path.basename(p)) && !(path.dirname(p) === this.s.dataDir && /^\.server-lease\.db(?:-|$)/.test(path.basename(p))) });
     // Restrict every backup entry, even if original data had permissive modes.
     const restrict = (p: string) => { const st = fs.lstatSync(p); if (st.isSymbolicLink()) return; fs.chmodSync(p, st.isDirectory() ? 0o700 : 0o600 | (st.mode & 0o100)); if (st.isDirectory()) for (const name of fs.readdirSync(p)) restrict(path.join(p, name)); }; restrict(dir);
     fs.rmSync(path.join(dir, '.server-lock'), { force: true });
@@ -713,8 +713,16 @@ export class Controller {
         // Copy before replacing data; preserve failed candidate data for explicit recovery.
         const failed = path.join(this.s.stateDir, `failed-data-${j.job.id}`);
         const restore = path.join(this.s.stateDir, 'restore'); fs.rmSync(restore, { recursive: true, force: true }); fs.cpSync(j.backup, restore, { recursive: true, verbatimSymlinks: true });
-        if (fs.existsSync(this.s.dataDir)) { if (fs.existsSync(failed)) fs.rmSync(this.s.dataDir, { recursive: true }); else { fs.cpSync(this.s.dataDir, failed, { recursive: true, verbatimSymlinks: true }); fs.rmSync(this.s.dataDir, { recursive: true }); } }
-        fs.cpSync(restore, this.s.dataDir, { recursive: true, verbatimSymlinks: true }); fs.rmSync(restore, { recursive: true });
+        const excluded = ['isolated-private','isolated-cache'];
+        if (fs.existsSync(this.s.dataDir)) {
+          if (!fs.existsSync(failed)) fs.cpSync(this.s.dataDir, failed, { recursive: true, verbatimSymlinks: true,
+            filter: p => path.dirname(p) !== this.s.dataDir || !excluded.includes(path.basename(p)) });
+          for (const name of fs.readdirSync(this.s.dataDir)) {
+            if (name !== 'isolated-private') fs.rmSync(path.join(this.s.dataDir,name), {recursive:true,force:true});
+          }
+        }
+        fs.cpSync(restore, this.s.dataDir, { recursive: true, verbatimSymlinks: true,
+          filter: p => path.dirname(p) !== restore || !excluded.includes(path.basename(p)) }); fs.rmSync(restore, { recursive: true });
       }
       await this.start(j.previous); await this.ready();
       // Rollback startup also crosses an external-side-effect boundary.

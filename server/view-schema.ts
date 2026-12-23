@@ -240,7 +240,7 @@ export function parseOutcome(view: ConnectionViewDefinition, value: unknown) {
   if (result.kind === 'saved' || result.kind === 'review') ensure(matches(view.querySchema, result.next));
   return result;
 }
-export function parseScreen(view: ConnectionViewDefinition, value: unknown, policies: Record<string, boolean>) {
+export function parseScreen(view: ConnectionViewDefinition, value: unknown, policies: Record<string, boolean>, labels?: ReadonlyMap<string,string>) {
   const root = screen.parse(snapshot(value));
   const commands: Record<string, { disabled: boolean; upload?: boolean; confirm?: { title: string; accept: string } }> =
     {};
@@ -293,9 +293,12 @@ export function parseScreen(view: ConnectionViewDefinition, value: unknown, poli
             node.fields.every(f => f.type === 'select' && JSON.stringify(f.options) === JSON.stringify(first.options)),
           );
         }
-        for (const f of node.fields)
-          if (f.type === 'select')
-            ensure(unique(f.options.map(o => o.value)) && f.options.some(o => o.value === f.value));
+        for (const f of node.fields) {
+          if (f.type === 'select') ensure(unique(f.options.map(o => o.value)) && f.options.some(o => o.value === f.value));
+          const prefix = /^(?:Client|Role) [0-9a-f]{10}\b/.exec(f.label)?.[0];
+          const name = prefix && labels?.get(prefix);
+          if (name) f.label = (name.slice(0,80) + ' · ' + f.label).slice(0,200);
+        }
         for (const tool of node.tools ?? [])
           ensure(node.fields.some(f => f.key === tool.field && typeof f.value === 'string'));
         node.actions.forEach(a => walk(a, depth + 1, node.fields));
@@ -324,3 +327,17 @@ export function parseScreen(view: ConnectionViewDefinition, value: unknown, poli
   walk(root, 1);
   return { screen: root, commands };
 }
+
+const commandData = z.strictObject({
+  policy: key.optional(),
+  confirm: z.strictObject({ title: label, accept: label }).optional(),
+  inputSchema: schema,
+});
+const viewData = z.strictObject({
+  version: z.literal(1),
+  id,
+  title: label,
+  methods: z.array(label).min(1).refine(unique).optional(),
+  querySchema: schema,
+});
+export const isolatedViews = z.array(viewData.extend({ commands: z.record(id, commandData) })).max(32);

@@ -88,7 +88,7 @@ export function filesystemValue(operation: string, value: any, output = false, a
       ids.add(root.rootId);
       const has = (op: string) => root.operations.includes("filesystem." + op);
       if (!["roots.list", "entries.list", "entries.get", "content.get"].every(has)) invalid();
-      if (root.mode === "read-only" && root.operations.some((n: string) => !/\.(get|list)$/.test(n) || n === "filesystem.uploads.get")) invalid();
+      if (root.mode === "read-only" && root.operations.some((n: string) => (!/\.(get|list)$/.test(n) && !["filesystem.jobs.submit", "filesystem.jobs.cancel"].includes(n)) || n === "filesystem.uploads.get")) invalid();
       const c = root.capabilities;
       if (has("directories.delete") && !c.emptyOnlyDelete) invalid();
       if (has("directories.create") && !c.persistentEmptyDirectories) invalid();

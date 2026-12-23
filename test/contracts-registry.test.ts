@@ -13,16 +13,16 @@ test("built-in aliases resolve to immutable versioned descriptor snapshots", () 
     ["calendar", 6, "6073d28c54ccc868711c0c8cd6cc0be40417031e576da5c457696f0a30658dda"],
     ["email", 15, "d83bb034bdb87f2403d9a327cf5f3dcc69406d80e77eb59b1e0b56cfdac1773c"],
     ["messaging", 11, "4dad08656ced9f6d39c50c117e5bb33f3a88b72c88e134869e4439b76c1ee820"],
-    ["filesystem", 17, "34e68b3a23b024187b2ec127c5680d12fbc3ec6d07acca5f45c7611c504b3157"],
+    ["filesystem", 20, "cae422921cc3e290d6a71af9968bb665ec2a1e7559ab4a57a9c4f3ac78f73f12"],
   ] as const) {
     const descriptor = contractDescriptor(category)!;
     const { selector, operations } = descriptor;
     assert.equal(selector.major, 1);
-    assert.equal(selector.revision, 1);
+    assert.equal(selector.revision, category === "filesystem" ? 2 : 1);
     assert.equal(selector.digest, digest);
-    assert.equal(resolveContract({ id: category, major: 1, revision: 1, digest }), descriptor);
+    assert.equal(resolveContract({ id: category, major: 1, revision: selector.revision, digest }), descriptor);
     assert.equal(resolveContract({ ...selector, major: 2 }), undefined);
-    assert.equal(resolveContract({ ...selector, revision: 2 }), undefined);
+    assert.equal(resolveContract({ ...selector, revision: selector.revision + 1 }), undefined);
     assert.equal(resolveContract({ ...selector, digest: "0".repeat(64) }), undefined);
     assert.equal(operations.length, count);
     assert.ok(Object.isFrozen(descriptor));

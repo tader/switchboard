@@ -1107,3 +1107,63 @@ test('checkout backup excludes preview files and rollback retires generation bef
   assert.equal(fs.readFileSync(path.join(c.previewRoot(), 'unrelated-sentinel'), 'utf8'), 'must survive');
   fs.rmSync(c.previewRoot(), { recursive: true, force: true });
 });
+
+test('checkout restore keeps revoked plugin permissions inactive locally and on an empty machine', async () => {
+  const c = new FakeController(settings('plugin-restore'));
+  const root = c.s.dataDir;
+  const check = (dir: string, operation: string) => {
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import assert from 'node:assert/strict';
+      import { db, initDb, one } from './server/db.ts';
+      import { initKey } from './server/crypto.ts';
+      import { approve, isolatedPackage, readDecision, saveDecision } from './server/plugins/sandbox/approval.ts';
+      import { plugins } from './server/plugins/manager.ts';
+      import { readFileSync } from 'node:fs';
+      import { join } from 'node:path';
+      initKey();
+      initDb();
+      const id='sample';
+      const dir=join(process.env.SWITCHBOARD_DATA_DIR,'plugins',id);
+      const manifest=JSON.parse(readFileSync(join(dir,'plugin.json')));
+      const pkg=isolatedPackage(dir,manifest);
+      ${operation}
+      db.close();
+    `], { encoding:'utf8', env:{...process.env, SWITCHBOARD_DATA_DIR:dir, SWITCHBOARD_WATCH_PLUGINS:'false'} });
+    assert.equal(child.status, 0, child.stderr);
+  };
+  const plugin = path.join(root,'plugins','sample');
+  fs.mkdirSync(plugin,{recursive:true});
+  atomic(path.join(plugin,'plugin.json'),{id:'sample',name:'Sample',version:'1.0.0',permissions:{version:1,required:[{type:'storage'}]}});
+  fs.writeFileSync(path.join(plugin,'index.ts'),"export default ()=>({name:'Sample'})");
+  check(root,"saveDecision(id,approve(pkg,'admin',[])); assert(readDecision(id));");
+  for (const area of ['persistent','private','cache']) {
+    const dir=path.join(root,'isolated-'+area);
+    fs.mkdirSync(dir,{recursive:true});
+    fs.writeFileSync(path.join(dir,'sample'),'old');
+  }
+  c.failReady=true;
+  const snapshot=c.snapshot.bind(c);
+  c.snapshot=async()=>{
+    await snapshot();
+    check(root,'assert(readDecision(id)); saveDecision(id); assert(!readDecision(id));');
+    for (const area of ['persistent','private','cache']) fs.writeFileSync(path.join(root,'isolated-'+area,'sample'),'new');
+  };
+  await c.execute(job());
+  assert.equal(c.journal!.phase,'rolled-back');
+  const empty=path.join(tmp,'empty-restore');
+  fs.cpSync(c.journal!.backup!,empty,{recursive:true});
+  for (const dir of [root,empty]) {
+    assert.equal(fs.readFileSync(path.join(dir,'isolated-persistent','sample'),'utf8'),'old');
+    assert.equal(fs.existsSync(path.join(dir,'isolated-cache')),false);
+    if (dir===root) assert.equal(fs.readFileSync(path.join(dir,'isolated-private','sample'),'utf8'),'new');
+    else assert.equal(fs.existsSync(path.join(dir,'isolated-private')),false);
+    check(dir,`
+      assert(one('SELECT decision FROM plugin_approvals WHERE plugin_id=?',id));
+      assert.equal(readDecision(id),undefined);
+      assert(pkg.review.requiresReview);
+      await plugins.start();
+      assert.equal(plugins.get(id).status,'blocked');
+      await plugins.stop();
+    `);
+  }
+});

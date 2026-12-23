@@ -1,7 +1,8 @@
 import { HttpError } from '../http.ts';
 
 const calls = new Map<string, number>();
-const producers = new Map<string, Set<() => void>>();
+type Interrupt = (reason: 'lifecycle' | 'permissions') => void;
+const producers = new Map<string, Set<Interrupt>>();
 const uploads = new Map<string, number>();
 const fenced = new Set<string>();
 const uploadIdleMs = 30 * 60_000;
@@ -17,7 +18,7 @@ export function retainUploadBinding(id: string) {
   uploads.set(id, Date.now() + uploadIdleMs);
 }
 
-export function admitContract(id: string, cancel?: () => void) {
+export function admitContract(id: string, cancel?: Interrupt) {
   if (fenced.has(id)) throw unavailable(id);
   calls.set(id, (calls.get(id) ?? 0) + 1);
   if (cancel) {
@@ -37,10 +38,10 @@ export function admitContract(id: string, cancel?: () => void) {
   };
 }
 
-export async function fenceContracts<T>(ids: Iterable<string>, fn: () => Promise<T>): Promise<T> {
+export async function fenceContracts<T>(ids: Iterable<string>, fn: () => Promise<T>, reason: 'lifecycle' | 'permissions' = 'lifecycle'): Promise<T> {
   const newlyFenced = [...ids].filter(id => !fenced.has(id));
   for (const id of newlyFenced)
-    for (const cancel of producers.get(id) ?? []) cancel();
+    for (const cancel of producers.get(id) ?? []) cancel(reason);
   for (const id of newlyFenced) {
     if (calls.has(id) || (uploads.get(id) ?? 0) > Date.now()) throw unavailable(id);
     uploads.delete(id);

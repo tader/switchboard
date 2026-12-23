@@ -1,0 +1,164 @@
+import {test} from 'node:test'
+import assert from 'node:assert/strict'
+import {mkdtemp,rm} from 'node:fs/promises'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {CDP,findBrowser} from '../server/authentication-browser.ts'
+import type {AuthenticationProfile} from '../server/plugins/api.ts'
+import {browserAttempts,sessionHeader,signIn} from '../server/plugins/sandbox/browser.ts'
+import {covers,type Grant} from '../server/plugins/sandbox/permissions.ts'
+
+const origin='https://login.example.invalid'
+const login={type:'browser',mode:'interactive',start:origin+'/login',complete:'/done',sessionCookie:'session'} as const
+const api:Grant={type:'network.http',rules:[{origin,local:false,methods:['GET'],path:'/me',query:[]}]}
+const cookie={name:'session',value:'synthetic',secure:true,path:'/',domain:'login.example.invalid',session:true}
+
+test('browser may visit local destinations but session acceptance and forwarding stay scoped',async()=>{
+  const visited=['http://localhost/done',origin+'/done?private=ignored']
+  let requests=0
+  const profile:AuthenticationProfile={id:'fixture',async run(options,operation){
+    assert.equal(options.headless,false)
+    const page={targetId:'t',sessionId:'s',async call(method:string){
+      if(method==='Page.getFrameTree') return {frameTree:{frame:{url:visited.shift()}}}
+      assert.equal(method,'Network.getCookies')
+      assert.equal(visited.length,0)
+      requests++
+      return {cookies:[{...cookie,name:'other'},{...cookie,domain:'.example.invalid'},cookie]}
+    }}
+    return operation({call:async()=>assert.fail(),subscribe:()=>()=>{},exit:Promise.resolve(),page:async url=>{
+      assert.equal(url,login.start)
+      return page
+    }},options.signal!)
+  }}
+  const session=await signIn(profile,login,AbortSignal.timeout(3000))
+  assert.equal(requests,1)
+  assert.equal(sessionHeader([login,api],session,origin+'/me','GET'),'session=synthetic')
+  for(const url of [origin+'/other',origin+'/me?extra=yes','https://other.invalid/me']){
+    assert.equal(sessionHeader([login,api,{type:'network.connect'}],session,url,'GET'),undefined)
+  }
+  assert.equal(sessionHeader([login],session,origin+'/me','GET'),undefined)
+  assert.throws(()=>sessionHeader([api],session,origin+'/me','GET'))
+  assert.throws(()=>sessionHeader([login,api],{...session,expires:1},origin+'/me','GET'))
+  for(const change of [{complete:'/new'},{sessionCookie:'other'},{mode:'background' as const}]) {
+    assert.equal(covers([login],{...login,...change}),false)
+  }
+})
+
+test('cancellation and revocation interrupt browser attempts and discard pending results',async()=>{
+  const lifetime=new AbortController()
+  const attempts=browserAttempts(lifetime.signal)
+  const signals:AbortSignal[]=[]
+  const profile:AuthenticationProfile={id:'fixture',async run(options){
+    signals.push(options.signal!)
+    return new Promise((_,reject)=>options.signal!.addEventListener('abort',()=>reject(Error('closed'))))
+  }}
+  for(const id of ['cancel','revoke']) {
+    const result=attempts.begin(id,profile,login,{})
+    assert.ok('device' in result && result.device.browser)
+    assert.equal(JSON.stringify(result).includes(login.start),false)
+    assert.ok('wait' in attempts.poll(id))
+    if(id==='cancel') attempts.cancel(id)
+    else lifetime.abort()
+    assert.ok(signals.at(-1)?.aborted)
+    assert.throws(()=>attempts.poll(id))
+  }
+})
+
+test('managed Chromium completes a synthetic HTTPS sign-in without contacting a provider',async t=>{
+  const executable=await findBrowser(undefined,'chrome').catch(()=>undefined)
+  if(!executable || process.getuid?.()===0) return t.skip('No usable browser')
+  const dir=await mkdtemp(join(tmpdir(),'isolated-browser-'))
+  const browser=new CDP(executable,dir,{headless:true})
+  t.after(async()=>{await browser.close();await rm(dir,{recursive:true,force:true})})
+  const profile:AuthenticationProfile={id:'fixture',async run(options,operation){
+    const page=await browser.page('about:blank')
+    await page.call('Fetch.enable')
+    const off=browser.subscribe(event=>{
+      if(event.method!=='Fetch.requestPaused'||event.sessionId!==page.sessionId) return
+      const {requestId,request}=event.params
+      const start=request.url===login.start
+      void page.call('Fetch.fulfillRequest',{requestId,responseCode:start?302:200,responseHeaders:start?
+        [{name:'Location',value:origin+'/done'}]:
+        [{name:'Content-Type',value:'text/html'},{name:'Set-Cookie',value:'session=synthetic; Secure; HttpOnly; Path=/'}],body:Buffer.from(
+          `<script>sessionStorage.setItem("oidc.user:${origin}:sample", JSON.stringify({id_token:"id",refresh_token:"refresh",access_token:"hidden"}))</script>`
+        ).toString('base64')}).catch(()=>{})
+    })
+    try {
+      return await operation({call:async()=>assert.fail(),subscribe:()=>off,exit:browser.exit,page:async url=>{
+        await page.call('Page.navigate',{url})
+        return page
+      }},options.signal!)
+    } finally {off()}
+  }}
+  const session=await signIn(profile,{...login,mode:'background'},AbortSignal.timeout(12000))
+  assert.equal(session.value,'synthetic')
+  const result=await signIn(profile,{...login,sessionCookie:undefined,
+    oidc:{issuer:origin,clientIds:['sample'],secret:'account'}},AbortSignal.timeout(12000))
+  assert.deepEqual(JSON.parse(result.record!),{clientId:'sample',idToken:'id',refreshToken:'refresh'})
+})
+
+test('renewal requires an approved background procedure and a matching authorized request',async()=>{
+  const {renewSession,browserBinding}=await import('../server/plugins/sandbox/browser.ts')
+  const refresh={...login,mode:'background' as const,start:origin+'/renew'}
+  const expired={binding:browserBinding(login),value:'old',expires:1}
+  let count=0
+  const profile:AuthenticationProfile={id:'fixture',async run(options,operation){
+    count++
+    assert.equal(options.headless,true)
+    return operation({page:async url=>{
+      assert.equal(url,refresh.start)
+      return {sessionId:'s',targetId:'t',call:async method=>method==='Page.getFrameTree'?
+        {frameTree:{frame:{url:origin+'/done'}}}:{cookies:[cookie]}}
+    },call:async()=>assert.fail(),subscribe:()=>()=>{},exit:Promise.resolve()},options.signal!)
+  }}
+  const check=(grants:Grant[],path='/me',session=expired)=>renewSession(login,grants,session,origin+path,'GET',()=>profile,AbortSignal.timeout(2000))
+  assert.equal(await check([login,api]),undefined)
+  assert.equal(await check([login,refresh]),undefined)
+  assert.equal(await check([login,api,{...refresh,start:'https://other.invalid/start'}]),undefined)
+  assert.equal(await check([login,api,refresh],'/other'),undefined)
+  assert.equal(await check([login,api,refresh],'/me',{...expired,expires:Date.now()+60000}),undefined)
+  assert.equal(count,0)
+  const result=await check([login,api,refresh])
+  assert.equal(count,1)
+  assert.equal(sessionHeader([login,api],result,origin+'/me','GET'),'session=synthetic')
+})
+
+test('interactive session storage shares only named token fields with both approvals',async()=>{
+  const {runInNewContext}=await import('node:vm')
+  const {browserSecret}=await import('../server/plugins/sandbox/browser.ts')
+  const {permissionSchema}=await import('../server/plugins/sandbox/permissions.ts')
+  const oidc={secret:'account',issuer:origin,clientIds:['client']}
+  const browser={type:'browser',mode:'interactive',start:origin+'/login',complete:'/done',oidc} as const
+  const secret={type:'secrets.read',name:'account'} as const
+  const grants=[browser,secret]
+  permissionSchema.parse({version:1,required:grants})
+  for(const bad of [[browser],[{...browser,sessionCookie:'other'},secret],[{...browser,mode:'background'},secret]])
+    assert.throws(()=>permissionSchema.parse({version:1,required:bad}))
+  const profile:AuthenticationProfile={id:'fixture',async run(options,operation){
+    const page={targetId:'t',sessionId:'s',async call(method:string,params:any){
+      if(method==='Page.getFrameTree') return {frameTree:{frame:{id:'top',url:origin+'/done'}}}
+      if(method==='Page.createIsolatedWorld') {
+        assert.equal(params.frameId,'top')
+        return {executionContextId:12}
+      }
+      assert.equal(method,'Runtime.evaluate')
+      assert.equal(params.contextId,12)
+      const location={origin,pathname:'/done'}
+      const sessionStorage={getItem(key:string){
+        assert.equal(key,'oidc.user:'+origin+':client')
+        return JSON.stringify({id_token:'id',refresh_token:'refresh',access_token:'hidden'})
+      }}
+      for(const changed of [{...location,origin:'https://other.invalid'},{...location,pathname:'/else'}])
+        assert.equal(runInNewContext(params.expression,{location:changed,sessionStorage}),null)
+      return {result:{value:runInNewContext(params.expression,{location,sessionStorage})}}
+    }}
+    return operation({call:async()=>assert.fail(),subscribe:()=>()=>{},exit:Promise.resolve(),page:async()=>page},options.signal!)
+  }}
+  const session=await signIn(profile,browser,AbortSignal.timeout(3000))
+  assert.deepEqual(JSON.parse(browserSecret(grants,session,'account')!),{clientId:'client',idToken:'id',refreshToken:'refresh'})
+  const changed={...browser,oidc:{...oidc,clientIds:['other']}}
+  assert.equal(covers(grants,changed),false)
+  for(const denied of [[browser],[secret],[changed,secret]]) assert.equal(browserSecret(denied,session,'account'),undefined)
+  assert.equal(browserSecret(grants,session,'other'),undefined)
+  assert.equal(sessionHeader(grants,session,origin+'/done','GET'),undefined)
+})

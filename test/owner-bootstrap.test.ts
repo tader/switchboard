@@ -51,6 +51,7 @@ test('owner bootstrap stops at Connect without a profile, flow, connection or up
   initKey();
   initDb();
   t.after(async () => { await plugins.stop(); database.db.close(); await fs.rm(dir, { recursive: true, force: true }); });
+  await (await import('./support/approve-fixtures.ts')).approveFixtures();
   await plugins.start();
   const user = createUser('owner', 'admin');
   const peer = createPeer('Synthetic peer', user.id);

@@ -11,7 +11,71 @@ export interface ContractRequirement {
   digests: string[];
 }
 
+export interface HostApi {
+  identityPath:string
+  identityOrigin?:string
+  absolutePaths?:true
+  personalToken?:true
+  uploadOrigin?:string
+  reference?:{url:string;format:'json'|'yaml'|'redoc'}
+  signIn?:{
+    authorizeUrl:string;tokenUrl:string;deviceUrl?:string;clientCredentials?:true;basic?:true
+    offlineConsent?:true;access?:{scope:string;readOnly?:true}[]
+    confidential?:true;pkce?:false;showDialog?:true;commaSeparated?:true;scopes:string[];defaults?:string[]
+  }
+}
+
+export type IsolatedPermission =
+  | { type:'network.http'; rules:{ origin:string; hostApi?:HostApi; headers?:string[]; form?:true; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; sessionFrom?:string; shareWith?:string; duplex?:true; handler?:string; bearer?:string; local?:boolean; path:string; methods:('GET'|'HEAD'|'POST'|'PUT'|'PATCH'|'DELETE')[]; query?:string[] }[] }
+  | { type:'network.connect'|'network.local'|'storage' }
+  | { type:'filesystem'; root:string; listing?:true; clientCreate?:true; clientModify?:true; contractOnly?:true; mode:'read'|'read-write' }
+  | { type:'secrets.read'; name:string }
+  | { type:'browser'; mode:'interactive'|'background'; start:string; complete?:string; oidc?:{issuer:string;clientIds:string[];secret:string}; sessionCookie?:string }
+  | { type:'program'; name:string; repository:string; actions:string[]; background?:boolean };
+
+export interface IsolatedStore {
+  /** Read one to five keys in order from a single snapshot. Missing keys return null. */
+  getMany(keys: string[]): Promise<(string | null)[]>;
+  /** All operations commit together. A failed check rolls back the batch and returns false. */
+  batch(commands: Array<{op:'check'; key:string; value:string|null} | {op:'set'; key:string; value:string} | {op:'delete'; key:string}>): Promise<boolean>;
+  get(key:string): Promise<string|null>;
+  set(key:string,value:string): Promise<void|null>;
+  delete(key:string): Promise<void|null>;
+}
+
+export interface IsolatedContext {
+  stream():symbol;
+  upload():symbol;
+  call(dependency:string,operation:string,input:unknown):Promise<unknown>;
+  http: { fetch(url:string, options?:{method:string; body?:string; headers?:Record<string,string>}): Promise<Response> };
+  websocket: { receive(url:string): Promise<string> };
+  storage: Record<'persistent'|'private'|'cache',IsolatedStore>;
+  secrets: { read(name:string): Promise<string> };
+  filesystem: { read(root:string,name:string): Promise<string>; create(root:string,name:string,value:string): Promise<null> };
+  program: { start(name:string,action:string):Promise<null>; stop(name:string,action:string):Promise<null>; run(name:string,action:string): Promise<string> };
+}
+
+export interface IsolatedDirectory {
+  storageKey?: string;
+  clients?: { key:string; label:string; roleKey?:string }[];
+  clientRoles?: { key:string; label:string }[];
+}
+export type IsolatedRequest =
+  | { action:'local'; operation:string; input:Record<string,unknown>; storageKey:string; callerKey:string; callerRoleKey?:string; features:string[] }
+  | { action:'migrate'; storageKey:string; method:string; features:[] }
+  | { action:'initialize'; storageKey:string; features:[] }
+  | { action:'canDisconnect'; storageKey:string; features:string[] }
+  | { action:'describe'; features:string[] }
+  | { action:'collect'; checkpoint?:string; features:string[] }
+  | { action:'contract'; operation:string; input:Record<string,unknown>; idempotencyKey?:string; features:string[] }
+  | (IsolatedDirectory & { action:'render'; view:string; query:ViewValues; features:string[] })
+  | (IsolatedDirectory & { action:'command'; view:string; command:string; input:ViewValues; intentId:string; features:string[] })
+  | { action:'helper'; operation:string; input:unknown; features:[] }
+  | { action:'request'; uploadLength?:number; features:string[]; method:string; path:string; query:[string,string][]; target?:string };
+
 export interface PluginManifest {
+  /** Presence selects the isolated entry protocol. Missing declarations require explicit unrestricted approval. */
+  permissions?: {version:1; required:IsolatedPermission[]; optional?: {feature:string; reason:string; grants:IsolatedPermission[]}[]};
   kind?: 'contract';
   /** Data-only contract requirements, separate from executable dependencies. */
   contractDependencies?: ContractRequirement[];
@@ -24,6 +88,10 @@ export interface PluginManifest {
   description?: string;
   /** Entry module relative to the plugin directory. Defaults to index.ts, then index.js. */
   main?: string;
+  /** Additional relative source files included in the isolated module directory. */
+  modules?: string[];
+  /** Static GET operation descriptions for an isolated service. */
+  apiReference?: 'openapi.json';
   /** Ids of plugins whose exports this plugin uses via ctx.require(). */
   dependencies?: string[];
   /** Optional npm semver ranges, keyed by an id declared in dependencies. */
@@ -37,7 +105,7 @@ export interface PluginManifest {
 export interface Field {
   key: string;
   label: string;
-  type?: 'text' | 'secret' | 'url' | 'textarea' | 'select' | 'boolean' | 'credential-source';
+  type?: 'text' | 'secret' | 'url' | 'textarea' | 'select' | 'boolean' | 'credential-source' | 'folder';
   description?: string;
   placeholder?: string;
   required?: boolean;

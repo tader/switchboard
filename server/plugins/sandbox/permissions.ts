@@ -1,0 +1,237 @@
+import { z } from 'zod'
+
+const key = z.string().regex(/^[a-z][a-z0-9._-]{0,95}$/)
+const list = <T extends z.ZodType>(item: T) => z.array(item).min(1).max(128)
+const origin = z.string().max(512).refine(raw => {
+  try {
+    const url = new URL(raw)
+    return ['https:', 'http:', 'ws:', 'wss:'].includes(url.protocol) && url.origin === raw
+  } catch { return false }
+})
+const endpoint=z.string().max(2048).refine(raw=>{
+  const url=URL.parse(raw)
+  return !!url && url.protocol==='https:' && url.origin+url.pathname===raw &&
+    /^\/[A-Za-z0-9._~/-]*$/.test(url.pathname) && !url.pathname.includes('//')
+})
+const exactPath=z.string().max(2048).regex(/^\/[A-Za-z0-9._~\/-]*$/).refine(path =>
+    !path.includes('//') && !path.split('/').some(part => part === '.' || part === '..'))
+const oauth=z.strictObject({
+  identityPath:exactPath,
+  confidential:z.literal(true).optional(),
+  authorizeUrl:endpoint,tokenUrl:endpoint,
+  clientId:z.string().regex(/^[A-Za-z0-9._~-]{1,256}$/),
+  scopes:z.array(z.string().regex(/^[A-Za-z0-9._:/-]{1,128}$/)).min(1).max(32)
+    .refine(items=>new Set(items).size===items.length),
+}).refine(value=>URL.parse(value.authorizeUrl)?.origin===URL.parse(value.tokenUrl)?.origin &&
+  value.authorizeUrl!==value.tokenUrl)
+// Only worker requests support typed, whole-segment placeholders.
+const requestPath=z.string().max(2048).refine(path=>path.startsWith('/') &&
+  path.slice(1).split('/').every(part=>part==='{id}' || part==='{slug}' ||
+    (part!=='.' && part!=='..' && /^[A-Za-z0-9._~-]+$/.test(part))))
+const requestHeader=z.string().max(64).regex(/^(?:accept|authorization|x-[a-z0-9-]+)$/)
+  .refine(h=>!/^x-(?:forwarded|http|method|original|rewrite|real-ip|switchboard|hub|proxy|host)/.test(h))
+const publicOrigin=origin.refine(s=>s.startsWith('https://'))
+const hostScope=z.string().regex(/^[A-Za-z0-9._:/-]{1,128}$/)
+const hostApi=z.strictObject({
+  identityOrigin:publicOrigin.optional(),
+  identityPath:exactPath,
+  absolutePaths:z.literal(true).optional(),
+  personalToken:z.literal(true).optional(),
+  uploadOrigin:publicOrigin.optional(),
+  reference:z.strictObject({url:endpoint,format:z.enum(['json','yaml','redoc'])}).optional(),
+  signIn:z.strictObject({
+    authorizeUrl:endpoint,tokenUrl:endpoint,deviceUrl:endpoint.optional(),
+    clientCredentials:z.literal(true).optional(),basic:z.literal(true).optional(),
+    confidential:z.literal(true).optional(),pkce:z.literal(false).optional(),
+    showDialog:z.literal(true).optional(),commaSeparated:z.literal(true).optional(),
+    offlineConsent:z.literal(true).optional(),
+    access:z.array(z.strictObject({scope:hostScope,readOnly:z.literal(true).optional()})).min(1).max(16).optional(),
+    scopes:z.array(hostScope).max(64),
+    defaults:z.array(z.string().max(128)).max(64).optional(),
+  }).refine(o=>(!o.deviceUrl || (URL.parse(o.deviceUrl)?.origin===URL.parse(o.tokenUrl)?.origin &&
+      URL.parse(o.authorizeUrl)?.origin===URL.parse(o.tokenUrl)?.origin)) &&
+    (!o.access || (!o.defaults && !o.deviceUrl && !o.clientCredentials &&
+      new Set(o.access.map(a=>a.scope)).size===o.access.length && o.access.every(a=>!o.scopes.includes(a.scope)))) &&
+    new Set([o.authorizeUrl,o.tokenUrl,o.deviceUrl]).size===3 &&
+    (!o.defaults || o.defaults.every(scope=>o.scopes.includes(scope)))).optional(),
+}).refine(a=>a.personalToken || a.signIn)
+const httpRule = z.strictObject({
+  hostApi:hostApi.optional(),
+  origin,
+  bearer:key.optional(),
+  oauth:oauth.optional(),
+  sessionFrom:key.optional(),
+  shareWith:key.optional(),
+  duplex:z.literal(true).optional(),
+  handler:z.string().regex(/^(?:request|watch|collect|view\/[a-z0-9][a-z0-9._-]{0,63}(?:\/[a-z0-9][a-z0-9._-]{0,63})?|contract\/[a-zA-Z0-9._-]{1,128})$/).optional(),
+  local: z.boolean().default(false),
+  path:z.union([exactPath,requestPath]),
+  headers:z.array(requestHeader).max(16).optional(),
+  form:z.literal(true).optional(),
+  methods: list(z.enum(['GET','HEAD','POST','PUT','PATCH','DELETE'])),
+  query: z.array(z.string().regex(/^[A-Za-z0-9_.-]{1,80}$/)).max(64).default([]),
+})
+  .refine(r=>!r.hostApi || (r.origin.startsWith('https://') && !r.local && !r.handler && !r.oauth && !r.bearer &&
+    !r.sessionFrom && !r.shareWith && !r.query.length && r.methods.includes('GET') &&
+    (r.path==='/' || (!r.path.endsWith('/') && ((r.hostApi.identityOrigin && r.hostApi.identityOrigin!==r.origin) || r.hostApi.identityPath.startsWith(r.path+'/')))) &&
+    (!r.hostApi.signIn || ![r.origin,r.hostApi.uploadOrigin].includes(URL.parse(r.hostApi.signIn.tokenUrl)?.origin))))
+  .refine(r=>r.handler==='request'
+    ? r.origin.startsWith('https://') && !r.local && !r.bearer && !r.oauth && !r.sessionFrom && !r.shareWith &&
+      !r.query.length && r.methods.every(m=>m==='GET'||m==='POST') && (!r.form || r.methods.includes('POST'))
+    : !r.headers && !r.form && !r.path.includes('{'))
+  .refine(rule=>!rule.oauth || (!rule.bearer && !rule.handler && !rule.sessionFrom && !rule.shareWith &&
+    rule.origin.startsWith('https://') &&
+    ![rule.oauth.authorizeUrl,rule.oauth.tokenUrl].includes(rule.origin+rule.path) &&
+    ![rule.oauth.authorizeUrl,rule.oauth.tokenUrl].includes(rule.origin+rule.oauth.identityPath)))
+  .refine(rule=>!(rule.sessionFrom || rule.shareWith) ||
+  (!(rule.sessionFrom && rule.shareWith) && !rule.bearer && !rule.handler && rule.origin.startsWith('https://') &&
+    !rule.query.length && rule.methods.length===1 && rule.methods[0]==='GET'))
+  .refine(rule=>!rule.duplex || (rule.origin.startsWith('ws') && !rule.query.length))
+  .refine(rule => rule.handler==='watch'
+    ? !rule.duplex && !rule.query.length && rule.methods.length===1 && rule.methods[0]==='GET'
+    : !rule.handler || (!rule.origin.startsWith('ws') &&
+  ((rule.handler!=='collect' && !/^view\/[^/]+$/.test(rule.handler)) || rule.methods.every(m=>m==='GET'||m==='HEAD'))))
+  .refine(rule => !rule.bearer || rule.origin.startsWith('https://')).refine(rule => !rule.origin.startsWith('ws') || rule.methods.every(m => m === 'GET'))
+
+const grant = z.discriminatedUnion('type', [
+  z.strictObject({ type:z.literal('network.http'), rules:list(httpRule) }),
+  z.strictObject({ type:z.literal('network.connect') }),
+  z.strictObject({ type:z.literal('network.local') }),
+  z.strictObject({ type:z.literal('storage') }),
+  z.strictObject({ type:z.literal('filesystem'), root:key, listing:z.literal(true).optional(),
+    contractOnly:z.literal(true).optional(), clientModify:z.literal(true).optional(), clientCreate:z.literal(true).optional(), mode:z.enum(['read','read-write']) })
+    .refine(g=>!g.contractOnly || !!g.listing)
+    .refine(g=>!g.clientModify || !!g.clientCreate)
+    .refine(g=>!g.clientCreate || (g.listing && g.mode==='read-write')),
+  z.strictObject({ type:z.literal('browser'), mode:z.enum(['interactive','background']),
+    complete:z.string().max(2048).regex(/^\/[A-Za-z0-9._~\/-]*$/).refine(p=>!p.includes('//') && !p.split('/').some(s=>s==='.'||s==='..')).optional(),
+    oidc:z.strictObject({secret:key,issuer:origin.refine(s=>s.startsWith('https://')),
+      clientIds:z.array(z.string().regex(/^[A-Za-z0-9._~-]{1,128}$/)).min(1).max(8)}).optional(),
+    sessionCookie:z.string().regex(/^[A-Za-z0-9_.-]{1,128}$/).optional(), start:z.url({protocol:/^https$/}).refine(s => {
+    const url = URL.parse(s)
+    return !!url && url.protocol === 'https:' && !url.username && !url.password && !s.includes('#') && url.href === s
+  }) }).refine(g=>!g.oidc || (!g.sessionCookie && !!g.complete && g.mode==='interactive')),
+  z.strictObject({ type:z.literal('secrets.read'), name:key }),
+  z.strictObject({ type:z.literal('program'), name:key, repository:z.string().regex(/^[\w.-]+\/[\w.-]+$/), actions:list(key), background:z.boolean().default(false) }),
+])
+export const permissionSchema = z.strictObject({
+  version:z.literal(1),
+  required:z.array(grant).max(128),
+  optional:z.array(z.strictObject({ feature:key, reason:z.string().trim().min(1).max(512), grants:list(grant) })).max(64).default([]),
+}).refine(value => new Set(value.optional.map(o => o.feature)).size === value.optional.length)
+  .refine(value=>{
+    const all=[...value.required,...value.optional.flatMap(o=>o.grants)]
+    if (all.some(g=>g.type==='browser' && g.oidc &&
+      !all.some(s=>s.type==='secrets.read' && s.name===g.oidc?.secret))) return false
+    const rules=all.flatMap(g=>g.type==='network.http'?g.rules:[])
+    if (rules.some(r=>r.hostApi)) return rules.length===1 && !value.optional.length && all.length===1
+    if (rules.some(r=>r.handler==='request') && (rules.some(r=>r.handler!=='request') ||
+      all.some(g=>g.type==='network.connect'||g.type==='network.local'))) return false
+    if (rules.filter(r=>r.handler==='watch').length>1) return false
+    if (rules.some(r=>r.sessionFrom) && (rules.length!==1 || value.optional.length || all.length!==1)) return false
+    if (rules.some(r=>r.oauth)) {
+      const first=rules[0]
+      if (!first.oauth || value.optional.length || all.length!==1 || new Set(rules.map(r=>r.path)).size!==rules.length) return false
+      return rules.every(r=>r.origin===first.origin && r.local===first.local &&
+        JSON.stringify(r.oauth)===JSON.stringify(first.oauth))
+    }
+    return rules.every(r=>!r.shareWith || all.some(g=>g.type==='browser' && g.sessionCookie && new URL(g.start).origin===r.origin))
+  })
+
+export type Permissions = z.output<typeof permissionSchema>
+export type PermissionDeclaration = z.input<typeof permissionSchema>
+export type Grant = z.output<typeof grant>
+
+export function executable(grant:Grant) {
+  switch (grant.type) {
+    case 'network.http': case 'network.local': case 'network.connect':
+    case 'browser': case 'secrets.read': case 'storage': return true
+    case 'program': return true
+    case 'filesystem': return process.platform !== 'win32'
+    default: return false
+  }
+}
+
+export function selectedGrants(declaration: Permissions, features: string[]): Grant[] {
+  const selected = new Set(features)
+  const options = declaration.optional.filter(option => selected.has(option.feature))
+  if (selected.size !== options.length) throw new Error('Unknown optional feature')
+  return [...declaration.required, ...options.flatMap(option => option.grants)]
+}
+
+// A handler may only use its exact rules. Broad transport grants belong to
+// direct proxy calls, whose full request target is supplied by the caller.
+export function forHandler(grants:Grant[],handler?:string):Grant[] {
+  return grants.flatMap<Grant>(grant=>{
+    if (grant.type==='network.http') {
+      const rules=grant.rules.filter(rule=>rule.handler===handler)
+      return rules.length ? [{...grant,rules}] : []
+    }
+    if (handler && (grant.type==='network.connect'||grant.type==='network.local')) return []
+    return [grant]
+  })
+}
+
+function subset<T>(next:T[], previous:T[]) {
+  return next.every(item => previous.includes(item))
+}
+
+// Compare scopes, including individual methods and destinations, never just type names.
+export function covers(previous:Grant[], next:Grant): boolean {
+  if (next.type === 'network.http') {
+    const rules = previous.flatMap(p => p.type === next.type ? p.rules : [])
+    return next.rules.every(rule => rule.methods.every(method => rules.some(old =>
+      JSON.stringify(rule.hostApi)===JSON.stringify(old.hostApi) && JSON.stringify(rule.oauth)===JSON.stringify(old.oauth) && rule.sessionFrom===old.sessionFrom && rule.shareWith===old.shareWith &&
+      (!rule.duplex || old.duplex) && old.handler === rule.handler && (!rule.bearer || old.bearer === rule.bearer) && old.origin === rule.origin && old.local === rule.local && old.path === rule.path &&
+      rule.form===old.form && subset(rule.headers??[],old.headers??[]) && old.methods.includes(method) && subset(rule.query, old.query))))
+  }
+  return previous.some(old => {
+    switch (next.type) {
+      case 'filesystem': return old.type === next.type && next.root === old.root && (!old.contractOnly || !!next.contractOnly) && (!next.listing || !!old.listing) && (!next.clientCreate || !!old.clientCreate) && (!next.clientModify || !!old.clientModify) &&
+        (old.mode === 'read-write' || next.mode === 'read')
+      case 'browser': return old.type === next.type && next.mode === old.mode && next.start === old.start && old.complete === next.complete && old.sessionCookie === next.sessionCookie && JSON.stringify(old.oidc)===JSON.stringify(next.oidc)
+      case 'program': return old.type === next.type && next.name === old.name &&
+        next.repository === old.repository && next.background === old.background && subset(next.actions, old.actions)
+      case 'secrets.read': return old.type === next.type && next.name === old.name
+      default: return old.type === next.type
+    }
+  })
+}
+
+export interface Approval {
+  source: string
+  grants: Grant[]
+  features: string[]
+}
+
+// The server supplies a stable source identity (repository and path, excluding version).
+export function reviewUpdate(previous: Approval | undefined, source: string, next: Permissions) {
+  const same = previous && previous.source === source && source.length > 0
+  const enabled = next.optional.filter(o => same && previous.features.includes(o.feature))
+  const requested = [...next.required, ...enabled.flatMap(o => o.grants)]
+  const added = requested.filter(g => !same || !covers(previous.grants, g))
+  // Expanded options need their own opt-in, even when required permissions are accepted.
+  const features = enabled.filter(o => o.grants.every(g => !added.includes(g))).map(o => o.feature)
+  const grants = selectedGrants(next, features)
+  const removed = previous?.grants.filter(g=>!same || !covers(grants,g)) ?? []
+  return { requiresReview: !same || added.length > 0, added, removed, candidate: {source, features, grants} }
+}
+
+// This only matches request syntax. The transport must pin the checked address
+// and repeat authorization on every redirect, including WebSocket upgrades.
+function matchesPath(pattern:string,path:string) {
+  if (!pattern.includes('{')) return pattern===path
+  const parts=path.split('/'), expected=pattern.split('/')
+  return parts.length===expected.length && expected.every((p,i)=>p==='{id}' ? /^[0-9]{1,32}$/.test(parts[i]) :
+    p==='{slug}' ? /^[a-zA-Z0-9_-]{1,96}$/.test(parts[i]) : p===parts[i])
+}
+
+export function matchesHttp(grants:Grant[], raw:string, method:string, local:boolean) {
+  const url = URL.parse(raw)
+  if (!url || url.href !== raw || url.username || url.password || raw.includes('#')) return false
+  const keys = [...url.searchParams.keys()]
+  if (new Set(keys).size !== keys.length) return false
+  return grants.some(g => g.type === 'network.http' && g.rules.some(rule =>
+    !rule.hostApi && rule.origin === url.origin && rule.local === local && matchesPath(rule.path,url.pathname) &&
+    rule.methods.some(m => m === method) && subset(keys, rule.query)))
+}

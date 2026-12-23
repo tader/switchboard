@@ -27,6 +27,8 @@ export interface OAuthOptions {
   scopeSeparator?: string;
   /** How the client authenticates at the token endpoint. Default: "post". */
   tokenAuth?: Value<'post' | 'basic' | undefined>;
+  /** Host-managed transport for an approved, DNS-pinned token endpoint. */
+  exchange?: (form: URLSearchParams) => Promise<Response>;
   extraTokenHeaders?: Record<string, string>;
   /** Looks up who signed in. */
   identify?(credentials: OAuthCredentials, config: Cfg, raw: any): Promise<AccountInfo | undefined> | AccountInfo | undefined;
@@ -42,6 +44,7 @@ export interface AuthorizationCodeOptions extends OAuthOptions {
 
 export interface DeviceCodeOptions extends OAuthOptions {
   deviceAuthorizationUrl: Value<string>;
+  requestDevice?: (form: URLSearchParams) => Promise<Response>;
 }
 
 const val = <T>(v: Value<T> | undefined, cfg: Cfg): T | undefined => (typeof v === 'function' ? (v as (c: Cfg) => T)(cfg) : v);
@@ -76,7 +79,7 @@ export async function tokenRequest(o: OAuthOptions, cfg: Cfg, params: Record<str
     body.set('client_id', clientId);
     if (clientSecret) body.set('client_secret', clientSecret);
   }
-  const res = await fetch(val(o.tokenUrl, cfg)!, { method: 'POST', headers, body, ...(o.reusable ? { redirect: 'error' as const } : {}), signal: AbortSignal.timeout(30_000) }).catch(error => { if (o.reusable) throw new Error('OAuth token request failed'); throw error; });
+  const res = o.exchange ? await o.exchange(body) : await fetch(val(o.tokenUrl, cfg)!, { method: 'POST', headers, body, ...(o.reusable ? { redirect: 'error' as const } : {}), signal: AbortSignal.timeout(30_000) }).catch(error => { if (o.reusable) throw new Error('OAuth token request failed'); throw error; });
   const text = await res.text();
   let data: any;
   try {
@@ -213,7 +216,7 @@ export function deviceCode(o: DeviceCodeOptions): AuthMethod {
       const body = new URLSearchParams({ client_id: clientId });
       const scope = scopeString(o, config);
       if (scope) body.set('scope', scope);
-      const res = await fetch(val(o.deviceAuthorizationUrl, config)!, {
+      const res = o.requestDevice ? await o.requestDevice(body) : await fetch(val(o.deviceAuthorizationUrl, config)!, {
         method: 'POST',
         headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' },
         body,

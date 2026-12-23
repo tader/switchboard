@@ -1,3 +1,4 @@
+import { liveReceivers } from '../plugins/sandbox/watch.ts';
 import { plugins } from "../plugins/manager.ts";
 import { hasEventRead } from "./registry.ts";
 import { peerConnection } from "../peers.ts";
@@ -56,8 +57,7 @@ export function activityFor(connection: string) {
         !token ||
         token.audience === "mcp" ||
         (token.expires_at && token.expires_at <= now) ||
-        (token.connection_ids &&
-          !JSON.parse(token.connection_ids).includes(connection))
+        (token.connection_ids && !JSON.parse(token.connection_ids).includes(connection))
       )
         continue;
     } else if (row.principal.startsWith("session:")) {
@@ -162,7 +162,8 @@ export function pushSources() {
           );
         const { conn, service } = loadConnection(user.id, connection);
         const definition = service.contracts;
-        if (!definition?.watch) return { check: () => { actor(connection); } };
+        const enabled = liveReceivers.get(service);
+        if (!definition?.watch || (enabled && !enabled(conn))) return { check: () => { actor(connection); } };
         const binding = plugins.captureServiceContract(conn.serviceId, cancel);
         const check = () => {
           actor(connection);

@@ -1,3 +1,4 @@
+import { approveFixtures } from './support/approve-fixtures.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -37,6 +38,7 @@ test('peer HTTP wire results filter credential headers but retain challenges and
   });
   try {
     fs.cpSync(path.join(import.meta.dirname, 'fixtures/reusable-plugin'), path.join(dir, 'plugins/reusable-test'), { recursive: true });
+    await approveFixtures();
     await plugins.start();
     await new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', resolve));
     const origin = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`;

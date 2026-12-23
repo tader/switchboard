@@ -1,0 +1,169 @@
+import { modulePath } from './run.ts'
+import { config } from '../../config.ts'
+import { randomUUID, createHash } from 'node:crypto'
+import { mkdirSync, renameSync, writeFileSync, rmSync, readdirSync, lstatSync, readFileSync } from 'node:fs'
+import { relative, join } from 'node:path'
+import { z } from 'zod'
+import { now, one, db } from '../../db.ts'
+import { badRequest } from '../../http.ts'
+import { executable, permissionSchema, reviewUpdate, selectedGrants, type Approval } from './permissions.ts'
+import type { PluginManifest } from '../api.ts'
+
+type Source = { repo:string; path:string }
+export type Decision = Approval & { dependencies?:string[]; unrestricted?:true; digest:string; actor:string; at:number }
+
+// The local marker is excluded from backups. A restored database alone must
+// never revive a revoked decision or grant privileges on another machine.
+function marker(id:string) {
+  return join(config.dataDir,'isolated-private','approval-'+createHash('sha256').update(id).digest('hex'))
+}
+const fingerprint = (value:string) => createHash('sha256').update(value).digest('hex')
+
+export function reviewRevision(id:string, identity:string, digest:string) {
+  return fingerprint(JSON.stringify([id,identity,digest,readDecision(id)]))
+}
+
+export function readDecision(id:string): Decision | undefined {
+  const row = one('SELECT decision FROM plugin_approvals WHERE plugin_id = ?', id)
+  if (!row) return
+  try {
+    if (readFileSync(marker(id),'utf8') === fingerprint(row.decision)) return JSON.parse(row.decision)
+  } catch { return undefined }
+}
+
+export function saveDecision(id:string, decision?:Decision, database=db) {
+  const dir = join(config.dataDir,'isolated-private')
+  mkdirSync(dir,{recursive:true,mode:0o700})
+  if (!lstatSync(dir).isDirectory()) throw Error('Invalid private directory')
+  if (!decision) {
+    rmSync(marker(id),{force:true})
+    database.prepare('DELETE FROM plugin_approvals WHERE plugin_id = ?').run(id)
+    return
+  }
+  const value = JSON.stringify(decision)
+  const tmp = marker(id)+'-'+randomUUID()
+  try {
+    writeFileSync(tmp,fingerprint(value),{flag:'wx',mode:0o600,flush:true})
+    renameSync(tmp,marker(id))
+    database.prepare('INSERT OR REPLACE INTO plugin_approvals(plugin_id,decision) VALUES (?,?)').run(id,value)
+  } finally { rmSync(tmp,{force:true}) }
+}
+
+// Project only simple GET operation metadata. Do not follow references or
+// accept servers, credentials, callbacks or nested schemas from the document.
+const parameter=z.object({
+  name:z.string().regex(/^[A-Za-z0-9_-]{1,80}$/), in:z.enum(['path','query']),
+  required:z.boolean().optional(), description:z.string().max(2048).optional(),
+  schema:z.object({
+    type:z.enum(['integer','string','number','boolean']),format:z.string().max(64).optional(),
+    enum:z.array(z.string().max(128)).max(64).optional(),
+    minimum:z.number().optional(), maximum:z.number().optional(),
+    default:z.union([z.string().max(256),z.number(),z.boolean()]).optional(),
+  }),
+})
+const reference=z.object({
+  openapi:z.string().regex(/^3[.]\d+[.]\d+$/),
+  info:z.object({title:z.string().max(256),version:z.string().max(64)}),
+  paths:z.record(z.string().max(512).regex(/^\/[A-Za-z0-9_{}\/-]*$/),z.strictObject({
+    get:z.object({operationId:z.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,95}$/),
+      summary:z.string().max(512).optional(),description:z.string().max(4096).optional(),
+      parameters:z.array(parameter).max(64).optional()}),
+  })),
+})
+
+// Keep reviewed bytes in memory so execution never reopens installed code.
+function dependencyIds(manifest:PluginManifest) {
+  return [...new Set([...(manifest.dependencies??[]),...(manifest.contractDependencies??[]).map(edge=>edge.packageId)])]
+}
+
+export function isolatedPackage(dir:string, manifest:PluginManifest, source?:Source, prior=readDecision) {
+  const name = manifest.main ?? ['index.ts','index.js','index.mjs'].find(n => lstatSync(join(dir,n), {throwIfNoEntry:false})?.isFile())
+  if (!name || !modulePath(name) || name.includes('/')) throw badRequest('Invalid plugin entry file')
+  const extras=z.array(z.string().refine(modulePath)).max(128).default([]).parse(manifest.modules)
+  const names=[name,...extras]
+  if (new Set(names.map(n=>n.toLowerCase())).size!==names.length) throw badRequest('Duplicate plugin module')
+  function read(file:string) {
+    let parent=dir
+    for (const part of file.split('/').slice(0,-1)) {
+      parent=join(parent,part)
+      if (!lstatSync(parent).isDirectory()) throw badRequest('Invalid plugin module directory')
+    }
+    const path = join(dir,file)
+    const stat = lstatSync(path)
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 700_000) throw badRequest('Unsupported plugin file')
+    return readFileSync(path)
+  }
+  const bytes = read('plugin.json')
+  if (JSON.stringify(JSON.parse(bytes.toString())) !== JSON.stringify(manifest)) throw badRequest('Plugin manifest changed')
+  const code = read(name)
+  const hash = createHash('sha256').update(String(bytes.length)).update(':').update(bytes)
+  const files=new Map([[name,code]])
+  if (extras.length) {
+    let size=code.length
+    for (const file of extras) {
+      const data=read(file)
+      size+=data.length
+      if (size>4*1024*1024) throw badRequest('Plugin bundle too large')
+      files.set(file,data)
+    }
+    for (const [file,data] of files) hash.update(JSON.stringify([file,data.length])).update(data)
+  } else hash.update(code)
+  let apiReference
+  if (manifest.apiReference!==undefined) {
+    const file=z.literal('openapi.json').parse(manifest.apiReference)
+    const data=read(file)
+    hash.update(JSON.stringify([file,data.length])).update(data)
+    apiReference=reference.parse(JSON.parse(data.toString()))
+  }
+  const digest=hash.digest('hex')
+  const bundle=extras.length ? {entry:name,files} : undefined
+  const identity = JSON.stringify([manifest.id,source?.repo.toLowerCase(),source?.path])
+  const declaration = permissionSchema.parse('permissions' in manifest ? manifest.permissions : undefined)
+  const previous = prior(manifest.id)
+  const review = reviewUpdate(previous?.unrestricted ? undefined : previous,identity,declaration)
+  const dependencies=dependencyIds(manifest)
+  if (dependencies.some(id=>!previous?.dependencies?.includes(id))) review.requiresReview=true
+  return {digest, identity, dependencies, apiReference, bundle, code:code.toString(), declaration, previous, review}
+}
+
+export const approvals = z.array(z.strictObject({id:z.string(), unrestricted:z.literal(true).optional(), features:z.array(z.string()).max(64)})).max(256)
+  .refine(rows => new Set(rows.map(row => row.id)).size === rows.length)
+
+export function approve(pkg:ReturnType<typeof isolatedPackage>, actor:string, features?:string[]):Decision {
+  if (!features && pkg.review.requiresReview) throw badRequest('This plugin requires isolated execution and permission approval.')
+  const enabled = features ?? pkg.review.candidate.features
+  if (enabled.some(f => !pkg.declaration.optional.some(o => o.feature === f))) throw badRequest('Unknown optional feature')
+  const grants = selectedGrants(pkg.declaration,enabled)
+  if (!grants.every(executable)) throw badRequest('This runtime does not support a selected permission')
+  return {source:pkg.identity, dependencies:pkg.dependencies, digest:pkg.digest, grants, features:enabled, actor, at:now()}
+}
+
+// Hash every file that will be copied into the unrestricted module directory.
+export function legacyPackage(dir:string, manifest:PluginManifest, source?:Source, prior=readDecision) {
+  const identity = JSON.stringify([manifest.id,source?.repo.toLowerCase(),source?.path])
+  const hash = createHash('sha256')
+  function visit(root:string) {
+    for (const name of readdirSync(root).sort()) {
+      if (name === '.git') continue
+      const path = join(root,name)
+      const stat = lstatSync(path)
+      hash.update(JSON.stringify([relative(dir,path),stat.isDirectory()]))
+      if (stat.isDirectory()) visit(path)
+      else {
+        if (!stat.isFile() || stat.nlink !== 1) throw badRequest('Unsupported plugin file')
+        hash.update(createHash('sha256').update(readFileSync(path)).digest())
+      }
+    }
+  }
+  visit(dir)
+  if (JSON.stringify(JSON.parse(readFileSync(join(dir,'plugin.json'),'utf8'))) !== JSON.stringify(manifest)) throw badRequest('Plugin manifest changed')
+  const digest = hash.digest('hex')
+  const previous = prior(manifest.id)
+  const dependencies=dependencyIds(manifest)
+  const approved = !!previous?.unrestricted && previous.source === identity && dependencies.every(id=>previous.dependencies?.includes(id))
+  return { identity, digest, dependencies, approved, current: approved && previous.digest === digest }
+}
+
+export function unrestrictedDecision(pkg:ReturnType<typeof legacyPackage>,actor:string):Decision {
+  return {source:pkg.identity,dependencies:pkg.dependencies,digest:pkg.digest,actor,at:now(),features:[],grants:[],unrestricted:true}
+}

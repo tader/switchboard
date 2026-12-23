@@ -37,6 +37,7 @@ before(async () => {
     authMethods: [{id: 'fixture', name: 'Fixture', connect: () => ({credentials: {token: 'fixture-secret'}}),
       authorize: req => { req.headers.set('authorization', 'Bearer fixture-secret'); req.headers.set('x-plugin-secret', 'plugin-secret'); req.headers.set('cookie', 'session=secret'); }}]
   }] });`);
+  await (await import('./support/approve-fixtures.ts')).approveFixtures();
   await plugins.start();
   const result = await startConnect(owner, { service: 'redirect-fixture', method: 'fixture', config: {}, name: 'fixture' });
   assert.equal(result.status, 'connected');

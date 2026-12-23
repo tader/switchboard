@@ -16,7 +16,7 @@ Switchboard is an [MCP](https://modelcontextprotocol.io) server. Claude, Codex, 
 | Tool | What it does |
 |---|---|
 | `list_connections` | See the connections it may use |
-| `search_operations`, `get_operation` | Look up endpoints in a service's API reference, e.g. "messages" |
+| `search_operations`, `get_operation` | Look up local operations or endpoints in a service's API reference, e.g. "messages" |
 | `call_operation` | Call a discovered operation with validated, automatically mapped parameters |
 | `call` | Make a lower-level request for an undocumented or unusual endpoint |
 | `search_mcp_tools`, `get_mcp_tool`, `call_mcp_tool` | Discover, inspect and call tools on an MCP connection |
@@ -25,6 +25,8 @@ Switchboard is an [MCP](https://modelcontextprotocol.io) server. Claude, Codex, 
 | `list_saved_calls`, `run_saved_call` | Use the calls you saved in the console |
 
 For documented APIs, use `list_connections` → `search_operations` → `get_operation` → `call_operation`. Switchboard maps named inputs to the operation's path, query string, headers and body. Paginated operations explain how to pass `nextToken`; keep the same filters and continue until the response no longer contains one.
+
+When `list_connections` shows `localOperations: true`, use the same discovery sequence. Check `readOnly` and the input schema in `get_operation`. Send the input object in `call_operation.body` and omit `parameters`. The connection checks the client’s access on each call. The low-level HTTP tool is unavailable for these connections.
 
 Everything an assistant does is listed under [Activity](/activity?source=mcp) with source **MCP**.
 

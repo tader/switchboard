@@ -42,6 +42,14 @@ test('real gated checkout rehearses migration, preserves encrypted credentials, 
   const ext = path.join(dataDir, 'plugins', 'synthetic'); fs.mkdirSync(ext, { recursive: true });
   atomic(path.join(ext, 'plugin.json'), { id: 'synthetic', name: 'Synthetic', version: '1.0.0' });
   fs.writeFileSync(path.join(ext, 'index.ts'), "import fs from 'node:fs'; import path from 'node:path'; export default function(ctx){let rejectActive;const event=e=>fs.appendFileSync(path.join(process.env.SWITCHBOARD_DATA_DIR,'operation-events'),e+'\\n');fs.appendFileSync(path.join(process.env.SWITCHBOARD_DATA_DIR,'extension-starts'),'opened\\n');return {dispose(){event('dispose');rejectActive?.(new Error('Disposed active operation'));},services:[{id:'synthetic',name:'Synthetic',baseUrl:" + JSON.stringify(providerUrl) + ",authMethods:[{id:'key',name:'Key',connect:async()=>({credentials:{}}),authorize:async()=>{fs.writeFileSync(path.join(process.env.SWITCHBOARD_DATA_DIR,'operation-active'),'active');await new Promise((resolve,reject)=>{rejectActive=reject;setTimeout(resolve,250)});rejectActive=undefined;event('complete');}}]}]};}\n");
+  await command(process.execPath, ['--input-type=module','-e', `
+    import {initDb,db} from './server/db.ts';
+    import {legacyPackage,saveDecision,unrestrictedDecision} from './server/plugins/sandbox/approval.ts';
+    initDb();
+    const dir = process.env.SWITCHBOARD_DATA_DIR+'/plugins/synthetic';
+    const pkg = legacyPackage(dir,JSON.parse((await import('node:fs')).readFileSync(dir+'/plugin.json','utf8')));
+    saveDecision('synthetic',unrestrictedDecision(pkg,'fixture-admin'));
+    db.close();`],previous,{...process.env,SWITCHBOARD_DATA_DIR:dataDir});
   fs.mkdirSync(path.join(dataDir, 'browser-profiles', 'synthetic'), { recursive: true }); fs.writeFileSync(path.join(dataDir, 'browser-profiles', 'synthetic', 'Cookies'), 'synthetic-browser-bytes');
   const s: Settings = { instance: 'synthetic', mode: 'checkout', dataDir, stateDir, appUrl: `http://127.0.0.1:${port}`, initialRelease: previous, token, env: { SWITCHBOARD_PORT: String(port), SWITCHBOARD_HOST: '127.0.0.1', SWITCHBOARD_PUBLIC_URL: `http://127.0.0.1:${port}`, SWITCHBOARD_WATCH_PLUGINS: 'false', SWITCHBOARD_UPDATE_CHECKS: 'false' } };
   class Rehearsal extends Controller {
@@ -81,11 +89,23 @@ test('real gated checkout rehearses migration, preserves encrypted credentials, 
     await c.api('open', {});
     assert.equal((await fetch(`${s.appUrl}/readyz`)).status, 200);
     assert.equal(fs.readFileSync(path.join(dataDir, 'extension-starts'), 'utf8'), 'opened\n');
+    for (const area of ['private','persistent','cache']) {
+      const storage = path.join(dataDir,'isolated-'+area);
+      fs.mkdirSync(storage,{recursive:true});
+      fs.writeFileSync(path.join(storage,'marker'),area);
+    }
     c.exerciseDrain = true; await c.execute(job);
     assert.equal(c.drainEvidence?.status, 200, 'disposing the extension must not invalidate its in-flight authorization');
     assert.equal(c.drainEvidence.events, 'complete\ndispose\n', 'extension disposal must follow completion of its active operation');
     assert.equal(c.drainEvidence.providerCalls, 1);
     assert.equal(c.journal?.phase, 'rolled-back');
+    for (const area of ['private','cache']) {
+      assert.equal(fs.existsSync(path.join(c.journal!.backup!,'isolated-'+area)),false);
+      assert.equal(fs.existsSync(path.join(stateDir,'failed-data-synthetic-rehearsal','isolated-'+area)),false);
+    }
+    assert.equal(fs.readFileSync(path.join(dataDir,'isolated-private/marker'),'utf8'),'private');
+    assert.equal(fs.readFileSync(path.join(c.journal!.backup!,'isolated-persistent/marker'),'utf8'),'persistent');
+    assert.equal(fs.existsSync(path.join(dataDir,'isolated-cache')),false);
     const live = await c.api('ready'); assert.equal(live.build.revision, oldSha); assert.equal(live.state, 'open');
     const failedDb = new DatabaseSync(path.join(stateDir, 'failed-data-synthetic-rehearsal', 'switchboard.db'), { readOnly: true });
     assert.ok((failedDb.prepare('PRAGMA table_info(connections)').all() as any[]).some(r => r.name === 'synthetic_upgrade')); failedDb.close();

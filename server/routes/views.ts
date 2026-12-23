@@ -1,4 +1,6 @@
-import { bindingStorageKey, localClientRoles, localClients } from '../local-clients.ts';
+import { bindViewOwner } from '../plugins/sandbox/views.ts';
+import { localOperations } from '../plugins/sandbox/local.ts';
+import { bindingStorageKey, isolatedDirectory, localClientRoles, localClients } from '../local-clients.ts';
 import { Hono, type Context } from 'hono';
 import type { Env } from '../auth.ts';
 import { sessionUser } from '../users.ts';
@@ -159,7 +161,7 @@ async function dispatch(c: Context<Env>, commandId?: string) {
     }
     checkAccess();
     const ctx: ViewContext = {
-      ...(service?.localOperations
+      ...(service && (service.localOperations || localOperations.has(service))
         ? {
             clientRoles: () => {
               checkAccess();
@@ -176,6 +178,10 @@ async function dispatch(c: Context<Env>, commandId?: string) {
       checkAccess,
       request: input => boundRequest(user, id, input, signal, checkAccess, !command),
     };
+    bindViewOwner(ctx, () => {
+      const { conn } = loadConnection(user.id, id);
+      return { user: user.id, config: conn.config, session: conn.credentials?.session };
+    });
     const interrupted = new Promise<never>((_, reject) =>
       signal.addEventListener('abort', () => reject(new ViewError(504, 'view_interrupted')), { once: true }),
     );
@@ -196,8 +202,10 @@ async function dispatch(c: Context<Env>, commandId?: string) {
       status = code[result.kind];
       return c.json(result, code[result.kind]);
     }
+    const labels = new Map<string,string>();
+    if (service && localOperations.has(service)) isolatedDirectory(user.id,id,identity,labels);
     const result = {
-      ...parseScreen(view, value, effectiveConnectionPolicies(row)),
+      ...parseScreen(view, value, effectiveConnectionPolicies(row),labels),
       stamp: encrypt({ scope, expires: Date.now() + 3600000 }),
     };
     if (Buffer.byteLength(JSON.stringify(result)) > viewLimit) throw Error();

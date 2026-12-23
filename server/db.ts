@@ -9,6 +9,11 @@ import { config } from './config.ts';
 
 export let db: DatabaseSync;
 
+export const pluginApprovalSchema = `CREATE TABLE IF NOT EXISTS plugin_approvals (
+     plugin_id TEXT PRIMARY KEY,
+     decision TEXT NOT NULL
+   );`;
+
 const migrations: string[] = [
   `
   CREATE TABLE users (
@@ -429,7 +434,25 @@ const migrations: string[] = [
        SELECT json_group_array(value) FROM json_each(client_roles.connection_ids) WHERE value != OLD.id
      ) WHERE user_id = OLD.user_id AND OLD.id IN (SELECT value FROM json_each(client_roles.connection_ids));
    END;`,
+  pluginApprovalSchema,
 ];
+
+// Offline maintenance must never create a database or upgrade its schema.
+export function openCurrentDb(readOnly: boolean) {
+  const file = path.join(config.dataDir, 'switchboard.db');
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile() || stat.nlink !== 1) throw Error('Invalid database');
+  const existing = new DatabaseSync(file, { readOnly });
+  try {
+    existing.exec('PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON');
+    if (existing.prepare('PRAGMA user_version').get()?.user_version !== migrations.length)
+      throw Error('Start the matching server to upgrade the database first');
+    db = existing;
+  } catch (error) {
+    existing.close();
+    throw error;
+  }
+}
 
 export function initDb() {
   // Data from before the rename to Switchboard is moved over once.

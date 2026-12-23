@@ -1,3 +1,4 @@
+import { approveFixtures } from './support/approve-fixtures.ts';
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -25,10 +26,12 @@ after(async () => {
 });
 
 test('core-only startup and external reinstall preserve credentials, settings, disabled state and plugin data', async () => {
+  await approveFixtures();
   await plugins.start();
   assert.deepEqual([...plugins.plugins.keys()].sort(), ['api-key', 'mcp', 'oauth2']);
   assert.deepEqual([...plugins.services.keys()].sort(), ['http', 'mcp', 'oauth2']);
   installFixturePlugins(dataDir, ['github']);
+  await approveFixtures();
   await plugins.reload(['github']);
   assert.equal(plugins.get('github').origin, 'installed');
   await plugins.saveSettings('github', { clientId: 'existing-client', clientSecret: 'existing-secret' });
@@ -47,10 +50,12 @@ test('core-only startup and external reinstall preserve credentials, settings, d
   await plugins.setEnabled('github', false);
   const settings = one('SELECT settings_enc FROM plugins WHERE id = ?', 'github').settings_enc;
   fs.rmSync(path.join(dataDir, 'plugins/github'), { recursive: true });
+  await approveFixtures();
   await plugins.reload(['github']);
   assert.equal(plugins.service('github'), undefined);
   assert.equal(toView(one('SELECT * FROM connections WHERE id = ?', connectionId)).status, 'unavailable');
   installFixturePlugins(dataDir, ['github']);
+  await approveFixtures();
   await plugins.reload(['github']);
   assert.equal(plugins.get('github').status, 'disabled');
   assert.equal(one('SELECT settings_enc FROM plugins WHERE id = ?', 'github').settings_enc, settings);
