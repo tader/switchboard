@@ -98,7 +98,7 @@ test('native Windows preview store verifies objects and keeps operations bound t
       assert.deepEqual(outputs.outputCaptureAvailability(), { available: true, reason: 'ready' });
       const capture = async () => {
         const id = audit.record({ userId: owner.id, caller: { source: 'proxy', tokenId: null, tokenName: null, ip: null, userAgent: null }, method: 'GET', url: 'https://api.example.test/profile', status: 200 });
-        await outputs.observeOutput(Response.json({ account_id: 'demo-account' }), id, owner.id, { fields: { account_id: { maxBytes: 128 } } }, []).text();
+        await outputs.observeOutput(Response.json({ account_id: 'demo-account' }), id, owner.id, []).text();
         return id;
       };
       const captured = await capture();
