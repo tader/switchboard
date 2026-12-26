@@ -240,8 +240,9 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
         const option=match && api.signIn?.access?.[Number(match[1])]
         if(!option?.level || !service.authMethods.some(m=>m.id===conn.methodId && !m.unavailable)) return
         const scopes=String(conn.credentials.scope??'').split(/\s+/)
-        if(!scopes.includes(option.scope)) return
-        return {origin:rules[0].origin,access:option.level,backend:'api',scopes:[option.scope]}
+        const selected=[option.scope,...(option.additional??[])]
+        if(!selected.every(s=>scopes.includes(s))) return
+        return {origin:rules[0].origin,access:option.level,backend:'api',scopes:selected}
       })
     } else if(info.collect || info.contracts.length) throw forbidden('Missing contract permission')
     // Host API method IDs already include the source and approved rule.

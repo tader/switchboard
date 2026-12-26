@@ -238,3 +238,28 @@ test('personal clients stay separate from the installed application during refre
   await assert.rejects(async()=>personal.authorize(req,conn,{force:true}),/Unexpected OAuth permissions/)
   await assert.rejects(async()=>personal.authorize(req,{...conn,config:{...config,retainedScopes:['identity','read']}},{force:true}),/Reconnect/)
 })
+
+test('fixed profiles enforce extra scopes, exact write paths and narrow preview fields',async()=>{
+  const send={scope:'submit',level:'limited',additional:['view'],writes:[{path:'/v1/items/{id}/submit',method:'POST'}]}
+  const signIn={authorizeUrl:issuer+'/authorize',tokenUrl:issuer+'/token',confidential:true,
+    scopes:['identity'],access:[{scope:'view',level:'view',readOnly:true},send]}
+  const hostApi={identityPath:'/v1/me',signIn,preview:{path:'/v1/status',field:'state',limit:32}}
+  for(const other of [{preview:{...hostApi.preview,path:'/elsewhere'}},{preview:{...hostApi.preview,limit:999}},
+    ...[{additional:['identity']},{readOnly:true},{writes:[{path:'/other',method:'POST'}]}]
+      .map(change=>({signIn:{...signIn,access:[{...send,...change}]}}))])
+    assert.equal(permissionSchema.safeParse(declaration({hostApi:{...hostApi,...other}})).success,false)
+  const {service}=await hostService('demo','Demo',rule({hostApi}),'source',signal,'app','secret',
+    async()=>Response.json({access_token:'access',scope:'identity submit'}))
+  const method=service.authMethods[2]
+  assert.deepEqual(service.outputPreviews,[{origin,method:'GET',path:'/v1/status',fields:{state:{maxBytes:32}},
+    authMethods:service.authMethods.map(m=>m.id)}])
+  const args:any={config:{},state:'state',callbackUrl:'https://example.org/callback'}
+  const start:any=await method.connect(args)
+  assert.equal(new URL(start.redirect).searchParams.get('scope'),'identity submit view')
+  await assert.rejects(async()=>method.callback!({...args,pending:start.pending,params:{code:'value'}}),/Unexpected OAuth/)
+  const conn:any={methodId:method.id,config:{},credentials:{scope:'identity submit view',accessToken:'access'}}
+  const request=(path:string)=>method.authorize({url:new URL(origin+path),method:'POST',headers:new Headers()},conn,{})
+  await request('/v1/items/one/submit')
+  for(const path of ['/v1/items/one','/v1/items/one/remove','/v1/items/a%2Fb/submit','/v1/items/a/submit/b'])
+    await assert.rejects(async()=>request(path))
+})

@@ -441,6 +441,7 @@ export interface ApiContractPolicy {
     omit?:{backend:string;fields:string[]}[]}[]
 }
 export interface HostApi {
+  preview?:{path:string;field:string;limit:number}
   contracts?:ApiContractPolicy
   identityPath?:string
   serviceAccount?:{tokenUrl:string;access:{scope:string;readOnly?:true}[]}
@@ -451,7 +452,7 @@ export interface HostApi {
   reference?:{url:string;format:'json'|'yaml'|'redoc'}
   signIn?:{
     authorizeUrl:string;tokenUrl:string;deviceUrl?:string;clientCredentials?:true;basic?:true
-    offlineConsent?:true;access?:{scope:string;readOnly?:true;level?:string}[]
+    offlineConsent?:true;access?:{scope:string;readOnly?:true;level?:string;additional?:string[];writes?:{method:string;path:string}[]}[]
     confidential?:true;pkce?:false;showDialog?:true;commaSeparated?:true;scopes:string[];defaults?:string[]
   }
 }

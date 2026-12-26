@@ -86,6 +86,16 @@ export function checkApiTarget(rule:Rule,url:URL,method:string) {
     throw forbidden('Outside the approved API')
 }
 
+function writeAllowed(routes:{method:string;path:string}[]|undefined,url:URL,method:string) {
+  if(!routes || method==='GET' || method==='HEAD') return true
+  const path=url.pathname.split('/')
+  return routes.some(r=>{
+    const parts=r.path.split('/')
+    return r.method===method && parts.length===path.length &&
+      parts.every((p,i)=>p==='{id}' ? /^[a-zA-Z0-9_-]+$/.test(path[i]) : p===path[i])
+  })
+}
+
 export function parseReference(text:string,format:string) {
   if (format==='yaml') return YAML.parse(text,{maxAliasCount:50})
   if (format==='json') return JSON.parse(text)
@@ -128,7 +138,7 @@ export async function hostService(id:string,name:string,rule:Rule,source:string,
   }
   const methods:AuthMethod[]=[]
   const migrated:AuthMethod[]=[]
-  function add(method:AuthMethod,readOnly=false) {
+  function add(method:AuthMethod,readOnly=false,writes?:{method:string;path:string}[]) {
     const authorize=method.authorize
     // Changing source, app identity or the approved API retires prior methods.
     method.id=method.id+'-'+digest([source,rule,method.id,method.id==='token' || method.id.startsWith('personal-')?null:clientId]).slice(0,32)
@@ -138,6 +148,7 @@ export async function hostService(id:string,name:string,rule:Rule,source:string,
       if (method.unavailable || conn.methodId!==method.id) throw forbidden('Reconnect this account')
       checkApiTarget(rule,req.url,req.method)
       if (readOnly && !['GET','HEAD'].includes(req.method)) throw forbidden('Read-only connection')
+      if(!writeAllowed(writes,req.url,req.method)) throw forbidden('Outside the approved write routes')
       const result=await authorize(req,conn,opts)
       lifetime.throwIfAborted()
       return result
@@ -258,7 +269,7 @@ export async function hostService(id:string,name:string,rule:Rule,source:string,
       unavailable:clientId && (!auth.confidential || secret)?undefined:unavailable}
     if (auth.access) {
       for (const [index,option] of auth.access.entries()) {
-        const fixed=[...auth.scopes,option.scope]
+        const fixed=[...auth.scopes,option.scope,...(option.additional??[])]
         for (const personal of auth.confidential && !auth.basic?[false,true]:[false]) {
           const method=authorizationCode({...browser,id:(personal?'personal-':'oauth-')+index,
             fields:personal?[
@@ -267,7 +278,7 @@ export async function hostService(id:string,name:string,rule:Rule,source:string,
             ]:[],
             ...(personal?{clientId:(c:Record<string,string>)=>c.clientId,clientSecret:(c:Record<string,string>)=>c.clientSecret,
               unavailable:undefined}:{}),
-            name:(personal?'Personal application · ':'')+(option.readOnly?'Read only · ':'Sign in · ')+option.scope,
+            name:(personal?'Personal application · ':'')+(option.readOnly?'Read only · ':'Sign in · ')+[option.scope,...(option.additional??[])].join(', '),
             scopes:config=>{
               if (config.__credentialScopes!==undefined) throw forbidden('Unexpected scopes')
               return fixed
@@ -287,7 +298,7 @@ export async function hostService(id:string,name:string,rule:Rule,source:string,
               exchange:form=>exchange(form,false,retained)})
             return legacy.authorize(request,connection,opts)
           }
-          add(method,option.readOnly)
+          add(method,option.readOnly,option.writes)
           if (!auth.confidential || auth.basic) continue
           // The converter alone supplies the link and retained scope set. Never
           // request those broader scopes at sign-in or offer a new link.
@@ -309,6 +320,7 @@ export async function hostService(id:string,name:string,rule:Rule,source:string,
                   return !lifetime.aborted && !linked.unavailable && conn.methodId===linked.id &&
                     conn.config.fixedLink?.account===conn.account?.id && Array.isArray(conn.config.retainedScopes) &&
                     sameScopes(conn.credentials.scope,conn.config.retainedScopes) &&
+                    writeAllowed(option.writes,req.url,req.method) &&
                     (!option.readOnly || ['GET','HEAD'].includes(req.method)) &&
                     !['x-http-method-override','x-http-method','x-method-override'].some(h=>req.headers.has(h))
                 } catch {return false}
@@ -343,6 +355,8 @@ export async function hostService(id:string,name:string,rule:Rule,source:string,
   let cache:{at:number;doc:object}|undefined
   const ref=api.reference
   const service:ServiceDefinition={id,name,baseUrl,allowedHosts:[new URL(baseUrl).host,...(api.uploadOrigin?[new URL(api.uploadOrigin).host]:[])],
+    outputPreviews:api.preview?[{origin:rule.origin,method:'GET',path:api.preview.path,authMethods:methods.map(m=>m.id),
+      fields:{[api.preview.field]:{maxBytes:api.preview.limit}}}]:undefined,
     authMethods:methods,openapi:ref?async()=>{
       lifetime.throwIfAborted()
       if (cache && Date.now()-cache.at<86400000) return cache.doc

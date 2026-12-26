@@ -48,7 +48,12 @@ const xmlHeader=z.string().regex(/^[a-z]{3,48}$/).refine(name=>!reserved.test(na
 
 const publicOrigin=origin.refine(s=>s.startsWith('https://'))
 const hostScope=z.string().regex(/^[A-Za-z0-9._:/-]{1,128}$/)
+export const writeRoutes=z.array(z.strictObject({
+  method:z.enum(['POST','PUT','PATCH','DELETE']),
+  path:requestPath.refine(p=>!p.includes('{slug}')),
+})).min(1).max(128)
 const hostApi=z.strictObject({
+  preview:z.strictObject({path:exactPath,field:key,limit:z.number().int().min(1).max(256)}).optional(),
   contracts:apiContractsSchema.optional(),
   identityOrigin:publicOrigin.optional(),
   identityPath:exactPath.optional(),
@@ -67,13 +72,16 @@ const hostApi=z.strictObject({
     confidential:z.literal(true).optional(),pkce:z.literal(false).optional(),
     showDialog:z.literal(true).optional(),commaSeparated:z.literal(true).optional(),
     offlineConsent:z.literal(true).optional(),
-    access:z.array(z.strictObject({scope:hostScope,readOnly:z.literal(true).optional(),level:key.optional()})).min(1).max(16).optional(),
+    access:z.array(z.strictObject({scope:hostScope,readOnly:z.literal(true).optional(),level:key.optional(),
+      additional:z.array(hostScope).min(1).max(8).optional(),writes:writeRoutes.optional()})).min(1).max(16).optional(),
     scopes:z.array(hostScope).max(64),
     defaults:z.array(z.string().max(128)).max(64).optional(),
   }).refine(o=>(!o.deviceUrl || (URL.parse(o.deviceUrl)?.origin===URL.parse(o.tokenUrl)?.origin &&
       URL.parse(o.authorizeUrl)?.origin===URL.parse(o.tokenUrl)?.origin)) &&
     (!o.access || (!o.defaults && !o.deviceUrl && !o.clientCredentials &&
-      new Set(o.access.map(a=>a.scope)).size===o.access.length && o.access.every(a=>!o.scopes.includes(a.scope)))) &&
+      new Set(o.access.map(a=>a.scope)).size===o.access.length && o.access.every(a=>
+        !(a.readOnly && a.writes) && new Set([...o.scopes,a.scope,...(a.additional??[])]).size===
+          o.scopes.length+1+(a.additional?.length??0)))) &&
     new Set([o.authorizeUrl,o.tokenUrl,o.deviceUrl]).size===3 &&
     (!o.defaults || o.defaults.every(scope=>o.scopes.includes(scope)))).optional(),
 }).refine(a=>a.serviceAccount
@@ -357,6 +365,10 @@ export const permissionSchema = z.strictObject({
     if (rules.some(r=>r.hostApi)) {
       if (rules.length!==1 || value.optional.length || all.length!==1) return false
       const rule=rules[0],contracts=rule.hostApi?.contracts
+      const within=(path:string)=>rule.path==='/' || path===rule.path || path.startsWith(rule.path+'/')
+      const preview=rule.hostApi?.preview
+      if(preview && (!within(preview.path) || !rule.methods.includes('GET'))) return false
+      if(rule.hostApi?.signIn?.access?.some(a=>a.writes?.some(w=>!within(w.path) || !rule.methods.includes(w.method)))) return false
       if(!contracts) return true
       const levels=rule.hostApi?.signIn?.access?.map(o=>o.level)
       return !!levels && !levels.includes(undefined) && new Set(levels).size===levels.length &&

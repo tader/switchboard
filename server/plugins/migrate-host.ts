@@ -23,7 +23,7 @@ import { initKey, encrypt, decrypt, sha256 } from '../crypto.ts';
 import { lockInstance } from '../updates/instance-lock.ts';
 import { isolatedPackage } from './sandbox/approval.ts';
 import { browserBinding, formBinding, validCookie } from './sandbox/browser.ts';
-import { bindTenant, featureField, selectedGrants, workerBoundary } from './sandbox/permissions.ts';
+import { writeRoutes, bindTenant, featureField, selectedGrants, workerBoundary } from './sandbox/permissions.ts';
 import { hostFields, hostService, sameScopes, serviceKey } from './sandbox/host-api.ts';
 import { validateManifest } from './manager.ts';
 import { validateOperationState } from './sandbox/operation-browser.ts';
@@ -102,7 +102,7 @@ const policy = z.union([
     shared:z.strictObject({
       id:name,service:name,baseUrl:z.string().url(),hosts:z.array(z.string()).min(1),
       scopes:z.array(z.string()).min(1),path:z.string().regex(/^\/[a-zA-Z0-9._/-]+$/),
-      methods:z.array(z.string()).min(1),readOnly:z.boolean(),
+      methods:z.array(z.string()).min(1),readOnly:z.boolean(),writes:writeRoutes.optional(),
     }).optional(),
     digest:sessionPin.shape.digest, access:name, scope:z.string().min(1).max(128),
     retained:z.array(z.string().regex(/^[A-Za-z0-9._:/-]{1,128}$/)).min(1).max(64),
@@ -651,8 +651,10 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
     const rule=grant.rules[0],auth=rule.hostApi?.signIn;
     check(auth?.access && auth.confidential && !auth.basic);
     const index=auth.access.findIndex(option=>option.scope===scope);
-    check(index>=0 && (!auth.access[index].level || auth.access[index].level===access) && [scope,...auth.scopes].every(s=>retained.includes(s)) &&
-      auth.access.every(option=>option.scope===scope || !retained.includes(option.scope)));
+    check(index>=0 && (!auth.access[index].level || auth.access[index].level===access));
+    const selected=auth.access[index],fixed=[...auth.scopes,scope,...(selected.additional??[])];
+    check(fixed.every(s=>retained.includes(s)) &&
+      auth.access.every(option=>fixed.includes(option.scope) || !retained.includes(option.scope)));
     const cfg=decrypt(row.config_enc);
     let credentials=decrypt(row.credentials_enc),linked;
     if (shared) {
@@ -663,11 +665,14 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
         linked.config_keys==='["clientId","clientSecret"]');
       const base=new URL(shared.baseUrl);
       check(base.origin===rule.origin && !base.username && !base.password && !base.search && !base.hash &&
-        shared.hosts.includes(base.host) && [scope,...auth.scopes].every(s=>shared.scopes.includes(s)) &&
+        shared.hosts.includes(base.host) && fixed.every(s=>shared.scopes.includes(s)) &&
         (base.pathname==='/' || shared.path===base.pathname || shared.path.startsWith(base.pathname+'/')) &&
         (rule.path===shared.path || rule.path.startsWith(shared.path+'/')) &&
-        (!shared.readOnly || auth.access[index].readOnly) &&
-        rule.methods.every(m=>auth.access![index].readOnly && !['GET','HEAD'].includes(m) || shared.methods.includes(m)));
+        (!shared.readOnly || selected.readOnly) &&
+        (!shared.writes || selected.readOnly || (selected.writes && selected.writes.every(w=>
+          shared.writes!.some(old=>old.method===w.method && old.path===w.path)))) &&
+        rule.methods.every(m=>(selected.readOnly || (selected.writes && !selected.writes.some(w=>w.method===m))) &&
+          !['GET','HEAD'].includes(m) || shared.methods.includes(m)));
       const lifecycle=decrypt(linked.config_enc);
       for(const field of ['clientId','clientSecret']) {
         check(!Object.hasOwn(cfg,field) || cfg[field]===lifecycle[field]);
@@ -715,7 +720,7 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
       const original={context,baseUrl:shared.baseUrl,hosts:shared.hosts,scopes:shared.scopes};
       check(context===decrypt(linked.context_enc) &&
         JSON.stringify(original)===JSON.stringify(decrypt(row.credential_binding_enc)));
-      binding={context,baseUrl:service.baseUrl,hosts:[new URL(rule.origin).host],scopes:[...auth.scopes,scope]};
+      binding={context,baseUrl:service.baseUrl,hosts:[new URL(rule.origin).host],scopes:fixed};
     }
     const review=sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc,provider,method.id,linked]));
     if (apply!==undefined) {

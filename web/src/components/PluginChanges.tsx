@@ -246,6 +246,7 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
               <p>Signed assertions go to <code className="block">{rule.hostApi.serviceAccount.tokenUrl}</code></p>
               {rule.hostApi.serviceAccount.access.map(a=><p key={a.scope}>{a.readOnly?'Read only':'Read and write'} · <code>{a.scope}</code></p>)}
             </>}
+            {rule.hostApi.preview && <p>Activity previews may include up to {rule.hostApi.preview.limit} bytes of <code>{rule.hostApi.preview.field}</code> from GET <code>{rule.hostApi.preview.path}</code>.</p>}
             {rule.hostApi.personalToken && <p>Accept personal API tokens for this service.</p>}
             {rule.hostApi.uploadOrigin && <p><strong>Authenticated POST uploads</strong> <code className="block">{rule.hostApi.uploadOrigin}{rule.path}</code></p>}
             {rule.hostApi.reference && <p><strong>API reference without credentials</strong> <code className="block">{rule.hostApi.reference.url}</code></p>}
@@ -263,9 +264,11 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
             </div>
             {rule.hostApi.signIn.access ? <div>
               {!!rule.hostApi.signIn.scopes.length && <p><strong>Required scopes</strong> {rule.hostApi.signIn.scopes.join(', ')}</p>}
-              <p>The connection owner selects one additional scope.</p>
+              <p>The connection owner selects one access option.</p>
               <ul className="ml-4 list-disc">{rule.hostApi.signIn.access.map(choice=><li key={choice.scope}>
-                <code>{choice.scope}</code>{choice.readOnly && ' (GET and HEAD only)'}
+                <code>{[choice.scope,...(choice.additional??[])].join(', ')}</code>{choice.readOnly && ' (GET and HEAD only)'}
+                {choice.writes && <details><summary>Allowed writes ({choice.writes.length})</summary>
+                  {choice.writes.map((w,i)=><code className="block" key={i}>{w.method} {w.path}</code>)}</details>}
               </li>)}</ul>
             </div> : <div>
               <p><strong>Available scopes</strong> {rule.hostApi.signIn.scopes.join(', ') || 'None'}</p>
