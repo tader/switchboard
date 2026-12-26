@@ -280,6 +280,14 @@ test("filesystem conformance, authorization and receipts traverse two real peers
   assert.equal((await gateway.request("PATCH", `/api/admin/peers/${second.incoming}`, { disabled: true })).status, 200);
   assert.equal((await gateway.request("PATCH", `/api/admin/peers/${second.incoming}`, { disabled: false })).status, 200);
   await until(async () => (await gateway.request("GET", "/api/admin/peers")).data.some((p: any) => p.id === second.incoming && p.online));
+  // The socket opens before the new session receives its negotiated catalog.
+  // Wait for that read-only handshake before exercising upload resumption once.
+  await until(async () => {
+    const view = await driver.describe();
+    if (view.status === 501 && view.data.error?.code === "contract_peer_upgrade_required") return false;
+    assert.equal(view.status, 200, JSON.stringify(view.data));
+    return view.data.operations.some((op: any) => op.name === "filesystem.uploads.get");
+  }, "filesystem catalog on the replacement socket");
   const resumed = await driver.call("filesystem.uploads.get", upload); assert.equal(resumed.status, 200, JSON.stringify(resumed.data)); assert.equal(resumed.data.nextOffset, String(data.length));
   assert.equal((await driver.call("filesystem.uploads.chunk", chunk)).status, 200);
   assert.equal((await driver.call("filesystem.uploads.chunk", { ...chunk, offset: String(data.length) })).status, 200);
