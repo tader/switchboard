@@ -33,11 +33,12 @@ import { forwardStream } from './stream.ts'
 import { runIsolated, streamResult } from './run.ts'
 
 // Only the host can register a dispatch function. Never deserialize executable hooks.
-type Scope = {headers?:Headers;linked?:{id:string;cookie:string;lifetime:AbortSignal;beforeSend:()=>Promise<void>};upload?:Upload; sharedToken?:string; streaming?:boolean; user:string; connection:string; origin?:string; session?:Parameters<typeof sessionHeader>[1]; values?:Record<string,unknown>; body?:Uint8Array|string|null}
+type Scope = {headers?:Headers;linked?:ReturnType<typeof import('./session-link.ts').linkedSession>;upload?:Upload; sharedToken?:string; streaming?:boolean; user:string; connection:string; origin?:string; session?:Parameters<typeof sessionHeader>[1]; values?:Record<string,unknown>; body?:Uint8Array|string|null}
 type Dispatch = (url:URL, method:string, signal?:AbortSignal, scope?:Scope) => Promise<Response>
 export const localDispatch = new WeakMap<ServiceDefinition,Dispatch>()
 
 type Helper=(operation:string,input:unknown,signal:AbortSignal)=>Promise<unknown>
+const activeLinks=new Set<string>()
 const helpers=new WeakMap<PluginInstance,Helper>()
 const cancellation=new WeakMap<PluginInstance,()=>void>()
 export function cancelIsolated(instance?:PluginInstance) {
@@ -69,10 +70,10 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
   }
   const secretNames = [...new Set(grants.flatMap(g=>g.type==='secrets.read' ? [g.name] : []))]
   const rules = grants.flatMap(g => g.type === 'network.http' ? g.rules : [])
-  const origins = [...new Set(rules.filter(r=>r.handler!=='request').map(r => r.origin))]
+  const origins = [...new Set(rules.filter(r=>r.handler!=='request'||r.shareWith).map(r => r.origin))]
   const broad = grants.some(g => g.type === 'network.connect' || g.type === 'network.local')
   function selected(value:unknown, allowed:Grant[]) {
-    const active = allowed.flatMap(g=>g.type==='network.http'?g.rules.filter(r=>r.handler!=='request'):[])
+    const active = allowed.flatMap(g=>g.type==='network.http'?g.rules.filter(r=>r.handler!=='request'||r.shareWith):[])
     const any = allowed.some(g=>g.type==='network.connect'||g.type==='network.local')
     if (!active.length && !any) return undefined
     if (!any && origins.length === 1 && value === undefined) return origins[0]
@@ -96,14 +97,16 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     },
     resources:scope && grants.some(g=>g.type==='program'||g.type==='filesystem') ? resources(config.dataDir,p.id,resourceSource,grants,scope.user,scope.values ?? {},manager ? {connection:scope.connection,manager} : undefined) : undefined,
     storage:scope && grants.some(g => g.type === 'storage') ? storageFor(config.dataDir,pkg.identity,scope.user,scope.connection) : undefined,
-    source:pkg.code, bundle:pkg.bundle, args:{...args, features, target},
+    source:pkg.code, bundle:pkg.bundle, args:{...args, features, target,
+      ...(scope?.linked?.worker?{linked:{origin:scope.linked.worker.origin,account:scope.linked.worker.account}}:{})},
     secrets:scope ? Object.fromEntries(secretNames.flatMap(name=>{
       if (!grants.some(g=>g.type==='secrets.read' && g.name===name)) return []
       const value = browserSecret(grants,scope.session,name) ?? scope.values?.['secret_'+name]
       return typeof value === 'string' ? [[name,value]] : []
     })) : undefined,
+    linkedPostBudget:scope?.linked?.worker?.routes.reduce((n,r)=>r.incoming?.some(m=>m===method)?n+(r.maxPosts??0):n,0),
     handlerStatus:grants.some(g=>g.type==='network.http' && g.rules.some(r=>r.incoming)),
-    handlerRequest:scope && !target ? workerNetwork(grants,undefined,method) : undefined,
+    handlerRequest:scope && !target ? workerNetwork(grants,undefined,method,scope.linked) : undefined,
     upload:!!target && !!scope?.upload,
     get:target && !scope?.upload ? {url:target, method, execute:signal => approvedRequest(grants,target,signal,method,scope?.body,scope?.linked?.cookie ?? sessionHeader(grants,scope?.session,target,method),scope?.values,false,undefined,scope?.linked?.beforeSend)} : undefined,
     signal:signal ? AbortSignal.any([signal,lifetime.signal]) : lifetime.signal,
@@ -142,8 +145,9 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     fields.push({key:bearerKey(rule),type:'secret',required:false,label:'Bearer token for '+rule.bearer,
       description:'Sent to '+rule.methods.join(', ')+' '+rule.origin+rule.path+' for '+(rule.handler ?? 'proxy requests')+'. The endpoint may echo the token.'})
   }
-  for (const rule of rules) if (rule.sessionFrom) fields.push({key:'browserConnection',required:true,
-    label:'Browser connection from '+rule.sessionFrom,description:'Enter your connection name or ID. Its session will be used for GET '+rule.origin+rule.path+'.'})
+  const receive=rules.find(rule=>rule.sessionFrom)
+  if (receive) fields.push({key:'browserConnection',required:true,
+    label:'Browser connection from '+receive.sessionFrom,description:'Enter your connection name or ID. Its session will be used for approved routes on '+receive.origin+'.'})
   const watch=info.watch && rules.find(rule=>rule.handler==='watch')
   if (watch) fields.push({key:watchField(watch),type:'boolean',default:false,
     label:'Receive live updates from '+watch.origin+watch.path,
@@ -192,7 +196,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     }
     if (login?.sessionCookie) for (const rule of rules) {
       if (rule.shareWith && rule.origin===new URL(login.start).origin) methodFields.push({
-        key:shareField(rule),type:'boolean',default:false,label:'Let '+rule.shareWith+' use this session for GET '+rule.origin+rule.path,
+        key:shareField(rule),type:'boolean',default:false,label:'Let '+rule.shareWith+' use this session for '+rule.methods.join(', ')+' '+rule.origin+rule.path,
         description:'Only your own linked connections can use this session. The endpoint may echo credentials.'})
     }
     if (login) methodFields.push({key:'acceptBrowserNetwork',type:'boolean',label:'Allow the browser to reach internet and local network sites',description:'The browser starts at '+login.start+'. Redirects and page resources can contact other sites, including localhost.'+
@@ -228,6 +232,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
             throw forbidden('Enable folder listing and the approved creation feature first')
         }
         const bound:Record<string,any> = {...config,sourceBinding,origin:selected(config.origin,allowed)}
+        if (login && rules.some(r=>r.handler==='request' && r.shareWith)) bound.origin=new URL(login.start).origin
         if (needsBoundary(allowed))
           bound.workerBoundary=workerBoundary(pkg.identity,allowed)
         if (watch && config[watchField(watch)]===true && (watch.origin!==bound.origin ||
@@ -373,10 +378,12 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     const effective = selectedGrants(pkg.declaration,activeFeatures)
     const server = selected(scope?.origin,effective)
     const worker=rules.some(r=>r.handler==='request')
+    if (worker && rules.some(r=>r.shareWith)) throw forbidden('Use a linked connection')
+    if (worker && receive && !scope?.linked?.worker) throw forbidden('Bound browser session required')
     let body:unknown
     if (worker && scope?.upload) throw forbidden('Only buffered requests are supported')
     if (worker && method!=='GET') {
-      if (!workerNetwork(effective,undefined,method)) throw forbidden('Incoming method denied')
+      if (!workerNetwork(effective,undefined,method,scope?.linked)) throw forbidden('Incoming method denied')
       if (scope?.body!=null) {
         if (Buffer.byteLength(scope.body)>65536) throw forbidden('Request too large')
         try { body=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.from(scope.body))) }
@@ -389,11 +396,17 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     if (server && !allPaths && !rule && method !== 'GET') throw forbidden('Unsupported isolated operation')
     const target = server && (rule || allPaths) ? server + url.pathname + url.search : undefined
     if (rule?.sessionFrom && (!scope?.linked || url.search || method!=='GET')) throw forbidden('Bound browser session required')
+    const link=scope?.linked?.worker
+    const lock=scope && link && JSON.stringify([scope.user,link.origin,link.account?.id??scope.linked?.id])
+    if (lock) {
+      if (activeLinks.has(lock)) return Response.json({error:'A linked operation is already in progress.'},{status:409})
+      activeLinks.add(lock)
+    }
     const binding = new AbortController()
     const offAccess = onAccessChange(()=>binding.abort())
     const off = onConnectionChange(id=>{ if (!id || id===scope?.connection || id===scope?.linked?.id) binding.abort() })
     let handedOff=false
-    const release=()=>{off();offAccess()}
+    const release=()=>{if(lock)activeLinks.delete(lock);off();offAccess()}
     try {
       const active = AbortSignal.any([binding.signal,lifetime.signal,...(scope?.linked?[scope.linked.lifetime]:[]),...(signal?[signal]:[])])
       const result = await invoke({ action:'request', uploadLength:scope?.upload?.length, method, body, path:url.pathname, query:[...url.searchParams] },active,target,scope,method,activeFeatures,allowed)

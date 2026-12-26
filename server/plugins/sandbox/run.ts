@@ -32,6 +32,7 @@ export interface SandboxRequest {
   signal?: AbortSignal
   timeoutMs?: number
   handlerStatus?:boolean
+  linkedPostBudget?:number
   handlerRequest?: (message:unknown,signal:AbortSignal)=>Promise<Response>
   helper?: (dependency:string,operation:string,input:unknown,signal:AbortSignal)=>Promise<unknown>
   denied?: (kind:'helper'|'network'|'storage'|'secret'|'file'|'program')=>void
@@ -124,6 +125,7 @@ async function execute(request: SandboxRequest): Promise<unknown> {
       let pending = ''
       let sent = false
       const transfer = storageTransfer()
+      let linkedPosts=Math.min(100,request.linkedPostBudget??0)
       let count = 0
       child.stdout.setEncoding('utf8')
       for await (const chunk of child.stdout) {
@@ -145,7 +147,8 @@ async function execute(request: SandboxRequest): Promise<unknown> {
             return streamResult
           }
           if (msg?.type === 'result') return msg.value
-          if (++count > 32) throw new Error('Invalid plugin request')
+          if (msg?.type==='request' && msg.method==='POST' && linkedPosts>0) linkedPosts--
+          else if (++count > 32) throw new Error('Invalid plugin request')
           if (msg?.type === 'helper') {
             signal.throwIfAborted()
             let result:{value?:unknown; error?:string}

@@ -114,7 +114,7 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
       {grant.rules?.map((rule, j) => <div key={j} className="mt-1">
         <span className="font-medium">{rule.local ? 'Local network' : 'Internet'}</span>
         <code className="block">{rule.methods.join(', ')} {rule.origin}{rule.path}</code>
-        {rule.handler === 'request' && <p>During a client {(rule.incoming ?? ['GET']).join(' or ')} request, the plugin can call this route{rule.form ? ' with form data' : ''}. {rule.path.includes('{id}') && '{id} accepts digits only. '}{rule.path.includes('{slug}') && '{slug} accepts letters, digits, underscores and hyphens. '}{rule.headers?.length ? 'Allowed headers: '+rule.headers.join(', ') : ''}</p>}
+        {rule.handler === 'request' && <p>During a client {(rule.incoming ?? ['GET']).join(' or ')} request, {rule.shareWith ?? 'the plugin'} can call this route{rule.form ? ' with form data' : ''}. {rule.maxPosts && 'Up to '+rule.maxPosts+' POST requests per operation. '}{rule.path.includes('{id}') && '{id} accepts digits only. '}{rule.path.includes('{slug}') && '{slug} accepts letters, digits, underscores and hyphens. '}{rule.headers?.length ? 'Allowed headers: '+rule.headers.join(', ') : ''}</p>}
         {rule.hostApi && <div className="mt-2 space-y-3">
           <div className="space-y-1">Switchboard sends credentials to this path and all paths below it, with any query. The plugin cannot read credentials or responses.</div>
           <div className="space-y-1">
@@ -157,8 +157,8 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
           <p>Open <code>{rule.oauth.authorizeUrl}</code> in your browser.</p>
           <p>Exchange and refresh tokens with POST <code>{rule.oauth.tokenUrl}</code>. Send the access token to the route above and verify the account with GET <code>{rule.origin}{rule.oauth.identityPath}</code>. Only approve trusted endpoints.</p>
         </div>}
-        {rule.shareWith && <p>Allow {rule.shareWith} to use the browser session for this GET if the owner agrees.</p>}
-        {rule.sessionFrom && <p>Use a browser session from {rule.sessionFrom} for this GET. The owner chooses the connection.</p>}
+        {rule.shareWith && <p>Allow {rule.shareWith} to use the browser session for the route above if the owner agrees. The receiving plugin can read the response.</p>}
+        {rule.sessionFrom && <p>Use a browser session from {rule.sessionFrom} for the route above. The owner chooses the connection. The endpoint may echo credentials.</p>}
         {rule.duplex && <div className="space-y-1">Clients with access to this connection can send and receive arbitrary WebSocket messages at this address, including commands that change data.</div>}
         {rule.handler === 'collect' && <p>Check for updates in the background while a subscription is active or during a manual refresh.</p>}
         {rule.handler === 'watch' && <div className="space-y-1">Receive live messages in the background with owner approval. The plugin processes each message. Reception can continue for 15 minutes after activity ends.</div>}

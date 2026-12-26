@@ -74,6 +74,7 @@ const httpRule = z.strictObject({
   handler:z.string().regex(/^(?:request|watch|collect|view\/[a-z0-9][a-z0-9._-]{0,63}(?:\/[a-z0-9][a-z0-9._-]{0,63})?|contract\/[a-zA-Z0-9._-]{1,128})$/).optional(),
   local: z.boolean().default(false),
   path:z.union([exactPath,requestPath]),
+  maxPosts:z.number().int().min(1).max(100).optional(),
   incoming:list(z.enum(['GET','POST','PUT','PATCH','DELETE'])).optional(),
   headers:z.array(requestHeader).max(16).optional(),
   form:z.literal(true).optional(),
@@ -86,14 +87,19 @@ const httpRule = z.strictObject({
     (!r.hostApi.serviceAccount || URL.parse(r.hostApi.serviceAccount.tokenUrl)?.origin!==r.origin) &&
     (!r.hostApi.signIn || ![r.origin,r.hostApi.uploadOrigin].includes(URL.parse(r.hostApi.signIn.tokenUrl)?.origin))))
   .refine(r=>r.handler==='request'
-    ? r.origin.startsWith('https://') && !r.local && !r.bearer && !r.oauth && !r.sessionFrom && !r.shareWith &&
+    ? r.origin.startsWith('https://') && !r.local && !r.bearer && !r.oauth &&
       (!r.query.length || !!r.incoming) && r.methods.every(m=>m==='GET'||m==='POST') && (!r.form || r.methods.includes('POST'))
     : !r.incoming && !r.headers && !r.form && !r.path.includes('{'))
   .refine(rule=>!rule.oauth || (!rule.bearer && !rule.handler && !rule.sessionFrom && !rule.shareWith &&
     rule.origin.startsWith('https://') &&
     ![rule.oauth.authorizeUrl,rule.oauth.tokenUrl].includes(rule.origin+rule.path) &&
     ![rule.oauth.authorizeUrl,rule.oauth.tokenUrl].includes(rule.origin+rule.oauth.identityPath)))
+  .refine(r=>!r.maxPosts || (r.handler==='request' && !!(r.sessionFrom || r.shareWith) && r.methods.includes('POST')))
   .refine(rule=>!(rule.sessionFrom || rule.shareWith) ||
+  (rule.handler==='request' && !(rule.sessionFrom && rule.shareWith) && !!rule.incoming &&
+    !rule.path.includes('{') && !rule.headers?.includes('authorization') &&
+    !rule.query.some(k=>k.toLowerCase()==='_method') &&
+    (!rule.methods.includes('POST') || !rule.incoming.includes('GET'))) ||
   (!(rule.sessionFrom && rule.shareWith) && !rule.bearer && !rule.handler && rule.origin.startsWith('https://') &&
     !rule.query.length && rule.methods.length===1 && rule.methods[0]==='GET'))
   .refine(rule=>!rule.duplex || (rule.origin.startsWith('ws') && !rule.query.length))
@@ -138,6 +144,15 @@ export const permissionSchema = z.strictObject({
     if (rules.some(r=>r.handler==='request') && (rules.some(r=>r.handler!=='request') ||
       all.some(g=>g.type==='network.connect'||g.type==='network.local'))) return false
     if (rules.filter(r=>r.handler==='watch').length>1) return false
+    const link=rules.find(r=>r.handler==='request' && (r.sessionFrom || r.shareWith))
+    if (link) {
+      if (!rules.every(r=>r.origin===link.origin && r.sessionFrom===link.sessionFrom && r.shareWith===link.shareWith) ||
+          !value.required.some(g=>g.type==='network.http') ||
+          new Set(rules.map(r=>r.path)).size!==rules.length) return false
+      if (link.sessionFrom) return all.every(g=>g.type==='network.http')
+      return all.every(g=>g.type==='network.http' || g.type==='browser') &&
+        all.some(g=>g.type==='browser' && !!g.sessionCookie && new URL(g.start).origin===link.origin)
+    }
     if (rules.some(r=>r.sessionFrom) && (rules.length!==1 || value.optional.length || all.length!==1)) return false
     if (rules.some(r=>r.oauth)) {
       const first=rules[0]
@@ -202,7 +217,7 @@ export function covers(previous:Grant[], next:Grant): boolean {
     return next.rules.every(rule => rule.methods.every(method => rules.some(old =>
       JSON.stringify(rule.hostApi)===JSON.stringify(old.hostApi) && JSON.stringify(rule.oauth)===JSON.stringify(old.oauth) && rule.sessionFrom===old.sessionFrom && rule.shareWith===old.shareWith &&
       (!rule.duplex || old.duplex) && old.handler === rule.handler && (!rule.bearer || old.bearer === rule.bearer) && old.origin === rule.origin && old.local === rule.local && old.path === rule.path &&
-      subset(rule.incoming??['GET'],old.incoming??['GET']) && rule.form===old.form && subset(rule.headers??[],old.headers??[]) && old.methods.includes(method) && subset(rule.query, old.query))))
+      (rule.maxPosts??1)<=(old.maxPosts??1) && subset(rule.incoming??['GET'],old.incoming??['GET']) && rule.form===old.form && subset(rule.headers??[],old.headers??[]) && old.methods.includes(method) && subset(rule.query, old.query))))
   }
   return previous.some(old => {
     switch (next.type) {

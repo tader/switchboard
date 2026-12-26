@@ -121,7 +121,7 @@ export async function approvedRequest(grants:Grant[], raw:string, signal:AbortSi
       hostname:addresses[0], port:url.port || undefined, agent:false, signal,
       servername:isIP(host) ? undefined : host, headers:{...workerHeaders,host:url.host,
         ...(form ? {'content-type':'application/x-www-form-urlencoded',accept:'application/json'} : {}),
-        ...(beforeSend && body!=null ? {'content-type':'application/json'} : {}),
+        ...(beforeSend && body!=null && !workerHeaders?.['content-type'] ? {'content-type':'application/json'} : {}),
         ...(upload ? {'content-length':String(upload.length),'content-type':'application/octet-stream'} : {}),
         ...bearerHeaders(grants,raw,method,zone(addresses[0])==='local',values),...(cookie && matchesHttp(grants,raw,method,zone(addresses[0])==='local') ? {cookie} : {})},
       path:url.pathname+url.search,

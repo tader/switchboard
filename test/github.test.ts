@@ -1592,3 +1592,99 @@ test('approved host API signs in through managed settings and keeps proxy calls 
     await gh.uninstall(id);
   }finally{commit=old;}
 });
+
+test('linked worker uses the owner session through the proxy only for enabled operations',async t=>{
+  const {createUser}=await import('../server/users.ts');
+  const {plugins}=await import('../server/plugins/manager.ts');
+  const {startConnect}=await import('../server/connections.ts');
+  const {execute}=await import('../server/proxy.ts');
+  const {run}=await import('../server/db.ts');
+  const {encrypt}=await import('../server/crypto.ts');
+  const {browserBinding}=await import('../server/plugins/sandbox/browser.ts');
+  const {default:https}=await import('node:https');
+  const {EventEmitter}=await import('node:events');
+  const {Readable}=await import('node:stream');
+  const gh=await import('../server/plugins/github.ts');
+  const user=createUser('worker-owner','admin');
+  const source='sample-provider',reader='sample-consumer',old=commit;
+  const origin='https://93.184.216.34';
+  const login={type:'browser' as const,mode:'interactive' as const,start:origin+'/login',sessionCookie:'sample'};
+  const page={origin,handler:'request',path:'/page',methods:['GET'],incoming:['GET','PUT']};
+  const save={origin,handler:'request',path:'/save',methods:['POST'],incoming:['PUT'],form:true,maxPosts:100};
+  const seen:string[]=[];
+  let markStarted!:()=>void, release!:()=>void;
+  const started=new Promise<void>(resolve=>{markStarted=resolve;});
+  const resume=new Promise<void>(resolve=>{release=resolve;});
+  t.mock.method(https,'request',(options:any,done:any)=>{
+    assert.equal(options.hostname,'93.184.216.34');
+    assert.equal(options.headers.cookie,'sample=fixture-cookie');
+    seen.push(options.path);
+    return Object.assign(new EventEmitter(),{end:async(body?:string)=>{
+      if(seen.length===1){markStarted();await resume;}
+      if(options.method==='POST') {
+        assert.equal(body,'field=value');
+        assert.equal(options.headers['content-type'],'application/x-www-form-urlencoded');
+      }
+      done(Object.assign(Readable.from([Buffer.from('allowed')]),{statusCode:200,headers:{}}));
+    }});
+  });
+  try {
+    for(const id of [source,reader]) {
+      commit=id===source?'ee171':'ee172';
+      const grant=(...routes:object[])=>({type:'network.http',rules:routes.map(r=>id===source?{...r,shareWith:reader}:{...r,sessionFrom:source})});
+      const permissions=id===source?{version:1,required:[login,grant(page,save)]}:
+        {version:1,required:[grant(page)],optional:[{feature:'edit',reason:'Edit items',grants:[grant(save)]}]};
+      versions[commit]=await tarball(id,{
+        'plugins/hello/plugin.json':JSON.stringify({name:id,id,version:'1.0.0',permissions}),
+        'plugins/hello/index.ts':`export default async (ctx,args)=>{
+          if(args.action==='describe') return {name:'Sample'}
+          if(JSON.stringify(args).includes('fixture-cookie') || args.linked.account.id!=='subject') throw Error()
+          const value=await (await ctx.http.fetch('/page')).text()
+          if(args.method==='PUT') {
+            const post=()=>ctx.http.fetch('/save',{method:'POST',body:'field=value'})
+            for(let i=0;i<100;i++)await post()
+            try {await post()} catch {return value}
+            throw Error('Submission limit ignored')
+          }
+          return value
+        }`,
+      });
+      const plan=await gh.previewInstall({repo:'owner/repo',path:'plugins/hello'});
+      await gh.applyPlan(plan.planId,{},[{id,features:id===reader?['edit']:[]}]);
+    }
+    const method=plugins.service(source)!.authMethods[0];
+    const shares=method.fields!.filter(f=>f.key.startsWith('share_'));
+    assert.equal(shares.length,2);
+    const {createHash}=await import('node:crypto');
+    const {isolatedPackage}=await import('../server/plugins/sandbox/approval.ts');
+    const pkg=plugins.get(source);
+    const identity=isolatedPackage(pkg.dir,pkg.manifest,pkg.source).identity;
+    const config={origin,sourceBinding:createHash('sha256').update(identity).digest('hex'),[shares[0].key]:true};
+    const credentials={session:{binding:browserBinding(login),value:'fixture-cookie'}};
+    run(`INSERT INTO connections(id,user_id,service_id,method_id,name,account_id,account_label,config_enc,credentials_enc,status,created_at,updated_at)
+      VALUES(?,?,?,?,?,'subject','Subject',?,?,'ok',1,1)`,'worker-login',user.id,source,method.id,'worker-browser',encrypt(config),encrypt(credentials));
+    const edit=plugins.service(reader)!.authMethods[0].fields!.find(f=>f.key.startsWith('feature_'))!.key;
+    const link=(enabled:boolean)=>startConnect(user,{service:reader,name:enabled?'writer':'reader',config:{browserConnection:'worker-browser',[edit]:enabled}});
+    const read=await link(false);
+    if(read.status!=='connected')assert.fail();
+    await assert.rejects(link(true));
+    const fetchItems=()=>execute(user,read.connection.id,{method:'GET',url:'/items'});
+    const pending=fetchItems();
+    try {
+      await Promise.race([started,pending.then(()=>assert.fail('Expected a pending request'))]);
+      assert.equal((await fetchItems()).response.status,409);
+    } finally {release();}
+    assert.equal(await (await pending).response.json(),'allowed');
+    const write=(id:string)=>execute(user,id,{method:'PUT',url:'/items',body:'{}'});
+    await assert.rejects(write(read.connection.id));
+    run('UPDATE connections SET config_enc=? WHERE id=?',encrypt({...config,[shares[1].key]:true}),'worker-login');
+    const writer=await link(true);
+    if(writer.status!=='connected')assert.fail();
+    assert.equal(await (await write(writer.connection.id)).response.json(),'allowed');
+    run('UPDATE connections SET config_enc=? WHERE id=?',encrypt(config),'worker-login');
+    await assert.rejects(write(writer.connection.id));
+    assert.deepEqual(seen,['/page','/page',...Array(100).fill('/save')]);
+    await gh.uninstall(reader);
+    await gh.uninstall(source);
+  } finally {commit=old;}
+});

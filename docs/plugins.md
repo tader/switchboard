@@ -288,6 +288,14 @@ After administrator approval, the owner must explicitly allow sharing on the bro
 
 Renew expired sessions through the signing-in service. If the source connection is replaced or the approved rule changes, reconnect the reader.
 
+### Sharing routes with a request handler
+
+For a worker that processes several authenticated pages, declare `handler: "request"` and list the client methods in `incoming` on both sides. Use `shareWith` on the browser service and `sessionFrom` on the receiving service. All routes must use the same pair of services and the same public HTTPS origin. Give each route one exact path. Both plugins must agree on the path, methods, allowed query names and headers, encoding and request limits. Clients use the receiving connection.
+
+The browser connection owner approves each shared route separately. The receiving connection can select a subset through optional features. Switchboard checks all selected routes at connection time and checks the source again before sending requests. Changing the selection requires reconnecting. The worker receives the origin and any linked account ID and label in `args.linked`. It can read page content, including any credentials echoed by the server.
+
+Use a relative path such as `ctx.http.fetch('/items?offset=2')`. GET redirects can only lead to another approved GET route on the same origin. POST redirects are rejected. Only non-GET client operations can trigger POST requests. A POST route allows one submission per operation by default. For batch operations set `maxPosts` on both sides to a value from 1 to 100. An operation can submit at most 100 POST requests across all linked routes. Concurrent operations on the same linked account return HTTP 409. After an interrupted operation verify what the service saved before retrying.
+
 ### Host folders and programs
 
 Host administrators must separately configure resources in `isolated-private/plugin-resources.json` under the data directory. Restrict write access to this file. Bind each entry to the plugin ID, source (lowercase repository followed by a slash and the plugin folder, or `manual`) and local user ID. Use dedicated, stable directories under trusted parents. Never grant a folder containing server data, executables, configuration or credentials.
