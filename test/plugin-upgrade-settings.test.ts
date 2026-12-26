@@ -269,6 +269,66 @@ test('delegated account migration keeps the original key, identity and access le
   } finally {await instance.dispose?.();}
 });
 
+test('offline adapter transition preserves the encrypted session and honors previous write choices', async()=>{
+  const {mkdirSync,writeFileSync}=await import('node:fs');
+  const {db}=await import('../server/db.ts');
+  const {inspectHost}=await import('../server/plugins/migrate-host.ts');
+  const {connectionStamp}=await import('../server/plugins/upgrade-settings.ts');
+  const {approve,saveDecision,isolatedPackage}=await import('../server/plugins/sandbox/approval.ts');
+  const {adapterPolicy}=await import('../server/plugins/sandbox/auth-adapter.ts');
+  const id='adapter-example',origin='https://example.org';
+  const adapter={base:'/items/',config:['write'],credentials:['session'],headers:['authorization'],
+    requests:[{url:origin+'/login',methods:['POST']}],methods:[{id:'direct',name:'Example',fields:[]}]};
+  const read={origin,path:'/items/',methods:['GET'],adapterRoute:'prefix',adapter};
+  const write={origin,path:'/items/{id}',methods:['PUT'],adapterRoute:'exact'};
+  const permissions={version:1,required:[{type:'network.http',rules:[read]},{type:'secrets.read',name:'session'}],
+    optional:[{feature:'edit',reason:'Change an item',grants:[{type:'network.http',rules:[write]}]}]};
+  const next={id,name:'Example',version:'2.0.0',permissions} as PluginManifest;
+  const dir=join(root,'plugins',id);
+  mkdirSync(dir,{recursive:true});
+  writeFileSync(join(dir,'plugin.json'), JSON.stringify(next));
+  writeFileSync(join(dir,'index.ts'),"throw new Error('Migration must never execute plugin code')");
+  const target={...source,commit:'d'.repeat(40)};
+  const pkg=isolatedPackage(dir,next,target);
+  run("INSERT INTO users(id,username,created_at) VALUES('adapter-user','adapter-test',1)");
+  const rows=['read','edit'].map(role=>{
+    const ref='example-'+role;
+    run(`INSERT INTO connections(id,user_id,service_id,method_id,name,account_id,config_enc,credentials_enc,created_at,updated_at)
+      VALUES(?,'adapter-user',?,'direct',?,'subject',?,?,1,1)`,ref,id,ref,encrypt({write:role==='edit'}),encrypt({session:'sample-session'}));
+    return one('SELECT * FROM connections WHERE id=?',ref);
+  });
+  const settings=protectSettings({...before,manifest:{...manifest,id}}, {manifest:next,source:target},null,rows.map(connectionStamp));
+  run('INSERT INTO plugins(id,source,settings_enc) VALUES(?,?,?)',id,JSON.stringify(target),settings);
+  const pin={id,repo:source.repo,path:source.path,from:source.commit,to:target.commit,permissions,
+    adapter:{method:'direct',digest:pkg.digest,target:origin,credentials:['session'],config:['write'],
+      options:[{feature:'edit',enabledBy:'write'}]}};
+  saveDecision(id,approve(pkg,'admin',[]));
+  await assert.rejects(inspectHost(pin,rows[1].id));
+  saveDecision(id,approve(pkg,'admin',['edit']));
+  const policy=adapterPolicy(isolatedPackage(dir,next,target));
+  for (const row of rows) {
+    for(const change of [{target:'https://other.example.org'},{digest:'9'.repeat(64)},{credentials:['different']}])
+      await assert.rejects(inspectHost({...pin,adapter:{...pin.adapter,...change}},row.id));
+    const review=await inspectHost(pin,row.id);
+    assert.doesNotMatch(JSON.stringify(review),/sample-session/);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      await inspectHost(pin,row.id,review.review);
+      db.exec('COMMIT');
+    } finally {if(db.isTransaction)db.exec('ROLLBACK');}
+    const current=one('SELECT * FROM connections WHERE id=?',row.id);
+    assert.equal(current.credentials_enc,row.credentials_enc);
+    assert.equal(current.binding_revision,row.binding_revision);
+    assert.equal(current.method_id,policy.methodId('direct'));
+    const config=decrypt(current.config_enc);
+    policy.checkTarget(config,new URL('/items/1',origin),'GET');
+    const edit=()=>policy.checkTarget(config,new URL('/items/1',origin),'PUT');
+    if (row.id==='example-edit') edit();
+    else assert.throws(edit);
+    await assert.rejects(inspectHost(pin,row.id));
+  }
+});
+
 test('browser migration retains only reviewed cookies for the original account and profile',async()=>{
   const {mkdirSync,writeFileSync}=await import('node:fs');
   const {db}=await import('../server/db.ts');

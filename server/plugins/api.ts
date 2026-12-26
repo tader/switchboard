@@ -11,6 +11,18 @@ export interface ContractRequirement {
   digests: string[];
 }
 
+export interface AuthAdapter {
+  base:string
+  tenant?:string
+  headers:string[]
+  config:string[]
+  credentials:string[]
+  requests:{url:string;methods:('GET'|'POST'|'PUT')[];query?:string[];headers?:string[];form?:true;cookies?:true;location?:true}[]
+  oauth?:{authorizeUrl:string;tokenUrl:string}
+  methods:{id:string;name:string;description?:string;redirect?:true;fields:{key:string;label:string;description?:string;
+    type?:'text'|'secret'|'select';required?:boolean;advanced?:boolean;default?:string;options?:{value:string;label:string}[]}[]}[]
+}
+
 export interface HostApi {
   identityPath?:string
   serviceAccount?:{tokenUrl:string;access:{scope:string;readOnly?:true}[]}
@@ -30,7 +42,7 @@ export type XmlPart = string | {type:'identifier'|'integer'|'date-dmy'}
 export type XmlNavigation = (XmlPart | {type:'repeat';min:number;max:number;parts:XmlPart[]})[]
 
 export type IsolatedPermission =
-  | { type:'network.http'; rules:{ origin:string; hostApi?:HostApi; headers?:string[]; incoming?:string[]; maxPosts?:number; form?:true; xml?:true; navigation?:XmlNavigation; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; sessionFrom?:string; shareWith?:string; duplex?:true; handler?:string; bearer?:string; local?:boolean; path:string; methods:('GET'|'HEAD'|'POST'|'PUT'|'PATCH'|'DELETE')[]; query?:string[] }[] }
+  | { type:'network.http'; rules:{ origin:string; adapter?:AuthAdapter; adapterRoute?:"exact"|"prefix"; hostApi?:HostApi; headers?:string[]; incoming?:string[]; maxPosts?:number; form?:true; xml?:true; navigation?:XmlNavigation; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; sessionFrom?:string; shareWith?:string; duplex?:true; handler?:string; bearer?:string; local?:boolean; path:string; methods:('GET'|'HEAD'|'POST'|'PUT'|'PATCH'|'DELETE')[]; query?:string[] }[] }
   | { type:'network.connect'|'network.local'|'storage' }
   | { type:'filesystem'; root:string; listing?:true; clientCreate?:true; clientModify?:true; contractOnly?:true; mode:'read'|'read-write' }
   | { type:'secrets.read'; name:string }
@@ -70,6 +82,10 @@ export type IsolatedRequest =
   | { action:'initialize'; storageKey:string; features:[] }
   | { action:'canDisconnect'; storageKey:string; features:string[] }
   | { action:'describe'; features:string[] }
+  | { action:'connect'|'callback'; methodId:string; config:Record<string,unknown>; features:string[];
+      settings:{clientId?:string;offlineAccess?:boolean}; state?:string; callbackUrl?:string; pending?:unknown; params?:Record<string,string> }
+  | { action:'authorize'; methodId:string; method:string; url:string; config:Record<string,unknown>;
+      credentials:Record<string,unknown>; features:string[]; settings:{clientId?:string;offlineAccess?:boolean}; force:boolean }
   | { action:'collect'; checkpoint?:string; features:string[] }
   | { action:'contract'; operation:string; input:Record<string,unknown>; idempotencyKey?:string; features:string[] }
   | (IsolatedDirectory & { action:'render'; view:string; query:ViewValues; features:string[] })

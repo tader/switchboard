@@ -1,3 +1,4 @@
+import { adapterPolicy } from './sandbox/auth-adapter.ts';
 // Offline only. The operator supplies an independently reviewed transition file.
 // Never read migration policy from a plugin, a catalog, or a request.
 import { readFileSync, lstatSync } from 'node:fs';
@@ -21,6 +22,15 @@ const transition = z.strictObject({
 });
 const name = z.string().regex(/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/);
 const policy = z.union([
+  transition.extend({
+    adapter: z.strictObject({
+      digest:z.string().regex(/^[a-f0-9]{64}$/), method:name,
+      credentials:z.array(name).min(1), config:z.array(name),
+      target:z.string().url(),
+      options:z.array(z.strictObject({feature:name,enabledBy:name})),
+      application:z.literal(true).optional(),
+    }),
+  }),
   transition.extend({
     browser: z.strictObject({
       digest: z.string().regex(/^[a-f0-9]{64}$/),
@@ -67,6 +77,44 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
   check(entry.source.repo.toLowerCase() === pin.repo && entry.source.path === pin.path && entry.source.commit === pin.from &&
     entry.destination.repo.toLowerCase() === pin.repo && entry.destination.path === pin.path &&
     entry.destination.commit === pin.to && entry.connections.includes(stamp));
+  if ('adapter' in pin) {
+    const {digest,method,credentials,config,target,options,application}=pin.adapter;
+    check(digest===pkg.digest && row.method_id===method && !pkg.dependencies.length);
+    const values=decrypt(row.config_enc)??{};
+    const session=decrypt(row.credentials_enc);
+    check(session && Object.keys(session).every(key=>credentials.includes(key)));
+    check(Object.keys(values).every(key=>config.includes(key)));
+    const fields=hostFields({id:pin.id,manifest,source});
+    if (application) {
+      check(fields.length===3);
+      for (const [index,key] of ['clientId','clientSecret','offlineAccess'].entries()) {
+        const value=entry.values[key];
+        const dest=fields[index].key;
+        check(settings[dest]===undefined || settings[dest]===value);
+        if (value===undefined) continue;
+        check(index===2 ? typeof value==='boolean' : typeof value==='string' && value.length<=4096 &&
+          (index!==0 || /^[A-Za-z0-9._~-]{1,256}$/.test(value)));
+        settings[dest]=value;
+      }
+    }
+    const clientId=fields.length ? settings[fields[0].key] : undefined;
+    const policy=adapterPolicy(pkg,clientId);
+    check(policy.choose(values)===target);
+    check(policy.adapter.methods.some(m=>m.id===method && !!m.redirect===!!application));
+    check(credentials.every(key=>policy.adapter.credentials.includes(key)) && config.every(key=>policy.adapter.config.includes(key)));
+    const features=options.filter(o=>values[o.enabledBy]===true).map(o=>o.feature);
+    check(features.every(feature=>pkg.previous?.features.includes(feature)));
+    const next=policy.bind(method,values,session,features,target);
+    const review=sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc,next]));
+    if (apply!==undefined) {
+      check(db.isTransaction && apply===review);
+      if (application) run('UPDATE plugins SET settings_enc=? WHERE id=?',encrypt(settings),pin.id);
+      check(run('UPDATE connections SET method_id=?,config_enc=?,policy_identity_enc=NULL,updated_at=? WHERE id=? AND binding_revision=?',
+        next.methodId,encrypt(next.config),Date.now(),id,row.binding_revision).changes===1);
+    }
+    return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,target,credentials,config,
+      application:!!application,grants:selectedGrants(pkg.declaration,features),review};
+  }
   if ('browser' in pin) {
     const {digest,method,origin,bundle,format}=pin.browser;
     check(digest===pkg.digest && row.method_id===method && !pkg.dependencies.length);

@@ -31,6 +31,7 @@ export interface SandboxRequest {
   args?: unknown
   signal?: AbortSignal
   timeoutMs?: number
+  loginResponse?:boolean
   handlerStatus?:boolean
   linkedPostBudget?:number
   handlerRequest?: (message:unknown,signal:AbortSignal)=>Promise<Response>
@@ -48,7 +49,16 @@ async function reply(get: SandboxRequest['get'], message: any, signal: AbortSign
   return bufferedReply(await get.execute(signal))
 }
 
-async function bufferedReply(response:Response) {
+async function bufferedReply(response:Response,login=false):Promise<{headers?:string[][];status?:number;body?:string|null;error?:string}> {
+  if (login) {
+    const headers=[...response.headers.getSetCookie().map(value=>['set-cookie',value])]
+    if (response.headers.has('location')) headers.push(['location',response.headers.get('location')!])
+    if (!response.ok) {
+      await response.body?.cancel()
+      return {headers,status:response.status,body:null}
+    }
+    return {...await bufferedReply(response),headers}
+  }
   if (!response.ok || response.redirected) {
     await response.body?.cancel()
     return { error: 'upstream_rejected' }
@@ -206,7 +216,7 @@ async function execute(request: SandboxRequest): Promise<unknown> {
             signal.throwIfAborted()
             const response = await Promise.race([
               request.handlerRequest(msg,signal).then(response=>
-                request.handlerStatus && response.status>=400 && !response.body ? {status:response.status,body:null} : bufferedReply(response)),aborted,
+                request.handlerStatus && response.status>=400 && !response.body ? {status:response.status,body:null} : bufferedReply(response,request.loginResponse)),aborted,
             ]).catch(()=>{
               request.denied?.('network')
               return {error:'request_rejected'}

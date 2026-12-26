@@ -33,6 +33,13 @@ export function hostFields(p:Pick<PluginRecord,'id'|'source'|'manifest'>):Field[
   const grant=parsed.success && parsed.data.required[0]
   if (!grant || grant.type!=='network.http') return []
   const rule=grant.rules[0]
+  if (rule.adapter?.oauth) {
+    const key='sbOAuth_'+digest([p.id,p.source?.repo.toLowerCase(),p.source?.path,parsed.data])
+    return [{key:key+'_id',label:'OAuth client ID for '+rule.adapter.oauth.authorizeUrl},
+      {key:key+'_secret',label:'OAuth client secret for '+rule.adapter.oauth.tokenUrl,type:'secret',
+        description:'Added by Switchboard to the token request. Leave blank to keep the current value.'},
+      {key:key+'_offline',label:'Request offline access',type:'boolean'}]
+  }
   const auth=rule.hostApi?.signIn
   if (!auth) return []
   const key='sbOAuth_'+digest([p.id,p.source?.repo.toLowerCase(),p.source?.path,rule])

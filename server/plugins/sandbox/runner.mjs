@@ -103,7 +103,7 @@ const ctx = {
         send({ type: 'request', url, method, body, headers })
         const response = await receive()
         if (response.error) throw new Error(response.error)
-        return new Response(response.body, { status: response.status })
+        return new Response(response.body, { status: response.status, headers: response.headers })
       })
       queue = result.catch(() => {})
       return result

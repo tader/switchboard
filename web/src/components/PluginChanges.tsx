@@ -123,6 +123,20 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
             <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all">{JSON.stringify(rule.navigation,null,2)}</pre>
           </details>
         </div>}
+        {rule.adapterRoute && <p>Authenticated client requests {rule.adapterRoute==='prefix'?'to this path and all paths below it, with any query.':'to this path only, without query parameters.'}</p>}
+        {rule.adapterRoute && rule.path.includes('{slugs}') && <p>Each list can contain up to 32 comma-separated identifiers.</p>}
+        {rule.adapter && <div className="space-y-1">
+          {rule.adapter.tenant && <strong>Each connection selects one subdomain of {new URL(rule.origin).hostname} for all API and sign-in requests.</strong>}
+          <p>The isolated plugin can read these sign-in fields and stored credentials.</p>
+          {rule.adapter.methods.map(m=><p key={m.id}>{m.name} · {m.fields.map(f=>f.key).join(', ')}</p>)}
+          <p>Credentials · {rule.adapter.credentials.join(', ')}</p>
+          <p>Request headers · {rule.adapter.headers.join(', ')}</p>
+          <p>During sign-in and renewal, the plugin can call these addresses and read their responses.</p>
+          {rule.adapter.requests.map(r=><p key={r.url}><code>{r.methods.join(', ')} {r.url}</code>
+            {r.query?.length?' · Query '+r.query.join(', '):''}{r.headers?.length?' · Headers '+r.headers.join(', '):''}
+            {r.cookies?' · Read cookies':''}{r.location?' · Read redirects':''}</p>)}
+          {rule.adapter.oauth && <p>Open <code>{rule.adapter.oauth.authorizeUrl}</code> in your browser. Switchboard can add the client secret to requests to <code>{rule.adapter.oauth.tokenUrl}</code>.</p>}
+        </div>}
         {rule.hostApi && <div className="mt-2 space-y-3">
           <div className="space-y-1">Switchboard sends credentials to this path and all paths below it, with any query. The plugin cannot read credentials or responses.</div>
           <div className="space-y-1">

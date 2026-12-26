@@ -71,7 +71,7 @@ export async function relayLookup(rule:Rule,signal:AbortSignal) {
   return pinnedLookup(addresses[0])
 }
 
-export async function approvedRequest(grants:Grant[], raw:string, signal:AbortSignal, method:string, payload?:Uint8Array|string|URLSearchParams|null, cookie?:string, values?:Record<string,unknown>,stream=false,upload?:Upload,beforeSend?:()=>Promise<void>, workerHeaders?:Record<string,string>, hostResponse=false):Promise<Response> {
+export async function approvedRequest(grants:Grant[], raw:string, signal:AbortSignal, method:string, payload?:Uint8Array|string|URLSearchParams|null, cookie?:string, values?:Record<string,unknown>,stream=false,upload?:Upload,beforeSend?:()=>Promise<void>, workerHeaders?:Record<string,string>, hostResponse=false, receiveCookies=false):Promise<Response> {
   signal.throwIfAborted()
   const url = new URL(raw)
   // Form bodies are encoded by the host.
@@ -139,6 +139,7 @@ export async function approvedRequest(grants:Grant[], raw:string, signal:AbortSi
           const value=response.headers[name]
           if (typeof value==='string') headers.set(name,value)
         }
+        if (receiveCookies) for (const value of response.headers['set-cookie']??[]) headers.append('set-cookie',value)
         const empty=method==='HEAD' || [204,205,304].includes(response.statusCode)
         if (empty) response.resume()
         resolve(new Response(empty?null:Readable.toWeb(response) as ReadableStream<Uint8Array>,{status:response.statusCode,headers}))
