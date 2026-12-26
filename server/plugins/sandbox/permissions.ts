@@ -1,4 +1,5 @@
 import {pairingSchema} from './pairing-schema.ts'
+import { gateway } from './gateway-policy.ts'
 import {profileSchema} from './profile-schema.ts'
 import { navigationTemplate } from './xml-template.ts'
 import {adapterSchema} from './adapter-schema.ts'
@@ -217,7 +218,7 @@ const grant = z.discriminatedUnion('type', [
     new Set([g.sessionCookie,...g.sessionCheck.extraCookies??[]]).size===1+(g.sessionCheck.extraCookies?.length??0)))
     .refine(g=>!g.oidc || (!g.sessionCookie && !!g.complete && g.mode==='interactive')),
   z.strictObject({ type:z.literal('secrets.read'), name:key }),
-  z.strictObject({ type:z.literal('program'), name:key, repository:z.string().regex(/^[\w.-]+\/[\w.-]+$/), actions:list(key), workflow:z.strictObject({base:z.string().regex(/^\/[a-z][a-z0-9-]{0,63}$/)}).optional(), fixedCommand:z.literal(true).optional(), bridge:z.strictObject({account:z.literal(true).optional(),pairing:z.array(z.enum(['qr','phone'])).min(1).max(2).refine(a=>new Set(a).size===a.length).optional()}).optional(), background:z.boolean().default(false) }),
+  z.strictObject({ type:z.literal('program'), name:key, repository:z.string().regex(/^[\w.-]+\/[\w.-]+$/), actions:list(key), workflow:z.strictObject({base:z.string().regex(/^\/[a-z][a-z0-9-]{0,63}$/)}).optional(), fixedCommand:z.literal(true).optional(), bridge:z.strictObject({gateway:gateway.optional(),account:z.literal(true).optional(),pairing:z.array(z.enum(['qr','phone'])).min(1).max(2).refine(a=>new Set(a).size===a.length).optional()}).optional(), background:z.boolean().default(false) }),
 ])
 export const tenantTemplate='https://tenant.invalid'
 export const tenantOrigins=z.array(origin.refine(raw=>raw.startsWith('https://') &&
@@ -243,7 +244,8 @@ export const permissionSchema = z.strictObject({
       return value.required.length===1 && base.type==='program' && !!base.bridge && !value.tenant &&
         base.actions[0]==='read' && value.optional.every(o=>o.grants.length===1) &&
         all.every(g=>g.type==='program' && g.name===base.name && g.repository===base.repository &&
-          !g.workflow && !g.fixedCommand && !!g.bridge && Boolean(g.bridge.pairing)===g.background &&
+          !g.workflow && !g.fixedCommand && !!g.bridge && Boolean(g.bridge.pairing || g.bridge.gateway)===g.background &&
+          (!g.bridge.gateway || (!g.bridge.pairing && !g.bridge.account && value.optional.length<=1)) &&
           (!g.background || (!g.bridge.account && g.actions[0]!=='send')) && JSON.stringify(g.bridge)===JSON.stringify(base.bridge) &&
           g.actions.length===1 && (g===base || g.actions[0]==='write' || g.actions[0]==='send'))
     }

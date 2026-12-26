@@ -125,6 +125,10 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
       </div>}
       {grant.type === 'program' && grant.fixedCommand && <p>Run a fixed shell command with the server account’s full permissions. It can access files, credentials and networks. A host administrator must approve the exact command for each owner. Independent processes may survive revocation.</p>}
       {grant.type === 'program' && grant.bridge && <p>Allow {grant.actions?.join(', ')} access through the external program {grant.name}. {grant.bridge.pairing && 'This program runs in the background, links your device, stores local sessions and can send data over the network. '}It runs with the server account’s full permissions and can access files, credentials and networks. A host administrator must approve its files and actions for each owner. Independent processes may survive revocation.</p>}
+      {grant.type === 'program' && grant.bridge?.gateway && <div>
+        <p>Share profile keys with this background program. Use only endpoints approved by your administrator. The program can contact local and internet services.</p>
+        <p className="break-all">POST {grant.bridge.gateway[grant.actions?.[0]==='write'?'write':'read'].join(', ')}</p>
+      </div>}
       {grant.type === 'program' && !grant.bridge && !grant.fixedCommand && <div className="space-y-1">Run {grant.name} {grant.background ? 'in the background until stopped or revoked' : 'in the foreground'} from {grant.repository} with the server account’s full permissions. Actions include {grant.actions?.join(', ')}. This program can access files, credentials and networks outside the plugin’s permissions. Separate host approval is required. Independent child processes may keep running after revocation.
         {grant.workflow && <p>Transfer approved browser lookup cookies to this program. POST {grant.workflow.base}/{'{id}'}/preview starts a five-minute session. Commit requires the exact preview. Cancel closes the session.</p>}</div>}
       {grant.type === 'network.connect' && <strong>Internet access to a server chosen per connection, including all paths and methods.</strong>}

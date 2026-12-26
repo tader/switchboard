@@ -514,6 +514,13 @@ For upgrades, independently verify the new program and replace its local approva
 
 #### External programs
 
+A profile gateway can run a separately approved background program. **The program receives the selected profile keys and has the server account’s full permissions**, including access to the local network and internet. Only install a program you trust to enforce the exact operation, destination and profile and to protect stored receipts and keys. Use a small, read-only bundle outside the installed plugin folder.
+
+Declare one required `program` grant with `background: true`, `actions: ["read"]` and `bridge.gateway` containing two disjoint arrays of exact POST paths named `read` and `write`. A service may append a fixed `suffix` to its plugin ID. An optional write grant must have the same declaration with `actions: ["write"]`. The plugin worker only describes the service. Each authorized operation goes directly to the pinned program. It must independently reject read requests that would change data.
+
+Under `bridges` in the host policy, supply the plugin, source, owner, program name, repository, directory, verified bundle SHA-256, actions and `allowUnrestrictedProcess: true`. Add `gateway: { "profiles": [{"id":"sample","baseUrl":"https://service.example.invalid"}], "allowProfileTokens": true }`. Only HTTPS or loopback HTTP endpoints without credentials, queries or fragments are accepted. Each connection owner chooses from this list, enters a JSON map of profile IDs to keys and confirms the transfer separately. Reconnection is required when the approved program or policy changes. Back up the data before upgrading. An imported connection remains inactive until its owner confirms transfer. Optional writes remain off unless selected.
+
+
 **External programs run with the server account’s permissions.** They can bypass the plugin’s network and file restrictions. A foreground `program` grant lists a name, repository and actions. Each matching host entry also needs `name`, `repository`, `action`, an absolute executable `path`, its independently verified lowercase `sha256`, fixed `args` and `allowUnrestrictedProcess` set to true. Provision the executable locally. Switchboard checks the bytes before launching a temporary copy. `ctx.program.run(name, action)` returns standard output. There is no shell argument field. Use only a trusted, standalone executable that can finish within four seconds.
 
 Alternatively, replace `path` with `"release": {"tag": "v1.0.0", "asset": "worker-linux"}`. Obtain the SHA-256 digest independently. Run `npm run prepare:programs` with the instance data directory selected to download and verify the configured GitHub release assets. Repeat this step after clearing the cache.

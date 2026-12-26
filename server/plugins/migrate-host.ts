@@ -1,4 +1,7 @@
 import { passwordLogin } from './sandbox/browser-password.ts';
+import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { gatewayService } from './sandbox/gateway-service.ts';
 import { binding as routeBinding, sameRoute, shareField } from './sandbox/session-link.ts';
 import { deviceBinding,deviceCredentials } from './sandbox/device-service.ts';
 import { devicePrograms } from './sandbox/device-program.ts';
@@ -73,6 +76,9 @@ const policy = z.union([
     digest:sessionPin.shape.digest, method:name, sha256:sessionPin.shape.digest,
     mode:z.enum(['qr','phone']),access:z.enum(['read','write']),
   })}),
+  transition.extend({gateway:z.strictObject({
+    digest:sessionPin.shape.digest,method:name,service:name,sha256:sessionPin.shape.digest,ledger:z.strictObject({file:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/),sha256:sessionPin.shape.digest}),
+  })}),
   transition.extend({bridge:z.strictObject({
     digest:sessionPin.shape.digest, method:name, sha256:sessionPin.shape.digest,
     localId:z.string().min(1).max(128).optional(),
@@ -117,7 +123,7 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
   const pkg = isolatedPackage(dir, manifest, source);
   check(!pkg.review.requiresReview && pkg.previous?.digest === pkg.digest && !pkg.previous.unrestricted);
   const row = one(`SELECT * FROM connections WHERE id=? AND service_id=? AND status='ok'
-    AND peer_id IS NULL AND kind='http'`, id, 'profile' in pin?pin.profile.service:pin.id);
+    AND peer_id IS NULL AND kind='http'`, id, 'profile' in pin?pin.profile.service:'gateway' in pin?pin.gateway.service:pin.id);
   check((row?.credential_id??undefined)===('profile' in pin?pin.profile.shared:undefined));
   check(row?.binding_revision && (!!row.browser_profile_id === ('browser' in pin || 'operation' in pin)));
   check(!one('SELECT 1 FROM connection_policies WHERE connection_id=?', id));
@@ -408,6 +414,39 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
         next.method,encrypt({session,recovery}),Date.now(),id,row.binding_revision,method).changes===1);
     }
     return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,hash,review,mode,access};
+  }
+  if ('gateway' in pin) {
+    const {digest,method,sha256:hash,service}=pin.gateway
+    const [grant]=pkg.declaration.required
+    check(grant.type==='program' && grant.bridge?.gateway && !pkg.dependencies.length &&
+      digest===pkg.digest && row.method_id===method && row.account_id)
+    const dir=join(config.dataDir,'plugin-data',pin.id)
+    check(lstatSync(join(config.dataDir,'plugin-data')).isDirectory() && lstatSync(dir).isDirectory())
+    const file=join(dir,pin.gateway.ledger.file)
+    const stat=lstatSync(file)
+    check(stat.isFile() && stat.nlink===1)
+    for(const suffix of ['-journal','-wal','-shm'])check(!lstatSync(file+suffix,{throwIfNoEntry:false}))
+    const bytes=createHash('sha256')
+    for await(const chunk of createReadStream(file))bytes.update(chunk)
+    check(bytes.digest('hex')===pin.gateway.ledger.sha256)
+    const previous=decrypt(row.credentials_enc)
+    const original=decrypt(row.config_enc)
+    check(Object.keys(previous).join(',')==='tokens' && Object.keys(original).join(',')==='profiles')
+    const lifetime=new AbortController()
+    try {
+      const next=gatewayService(config.dataDir,pin.id,manifest.name,pin.repo+'/'+pin.path,pkg,lifetime.signal)
+      const {entry,session}=next.prepare(row.user_id,original.profiles,previous.tokens,false)
+      check(entry.sha256===hash && session.subject===row.account_id && next.service.id===service)
+      const review=sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc,next.method,entry]))
+      if (apply!==undefined) {
+        check(db.isTransaction && apply===review)
+        const recovery={config:row.config_enc,credentials:row.credentials_enc}
+        check(run(`UPDATE connections SET method_id=?,config_enc=?,credentials_enc=?,policy_identity_enc=NULL,updated_at=?
+          WHERE id=? AND binding_revision=? AND method_id=?`,
+          next.method,encrypt({profiles:JSON.stringify(session.profiles)}),encrypt({session,recovery}),Date.now(),id,row.binding_revision,method).changes===1)
+      }
+      return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,hash,review,actions:['read']}
+    } finally {lifetime.abort()}
   }
   if ('bridge' in pin) {
     const {digest,method,sha256:hash,localId}=pin.bridge;

@@ -81,7 +81,7 @@ function run(directory:string,state:string,input:unknown,active:AbortSignal) {
 
 export function bridgeService(data:string,id:string,name:string,source:string,pkg:ReturnType<typeof isolatedPackage>,lifetime:AbortSignal){
   const [base]=pkg.declaration.required
-  if (base?.type!=='program' || !base.bridge) throw denied()
+  if (base?.type!=='program' || !base.bridge || base.bridge.gateway) throw denied()
   const binding=sha256(JSON.stringify([id,pkg.identity,base]))
   const method='local-'+binding.slice(0,20)
   const options=pkg.declaration.optional.filter(o=>pkg.previous?.features.includes(o.feature)).map(o=>{
@@ -93,7 +93,7 @@ export function bridgeService(data:string,id:string,name:string,source:string,pk
   const fields:Field[]=options.map(o=>({key:o.field,type:'boolean',label:'Allow '+o.action+' operations',default:false}))
   if (base.bridge.account) fields.unshift({key:'account',type:'text',required:true,label:'Local account'})
   const decision=(owner:string,requested:string[])=>{
-    const matches=readPolicy(data).bridges.filter(b=>!b.device && b.user===owner && b.source===source && b.plugin===id &&
+    const matches=readPolicy(data).bridges.filter(b=>!b.device && !b.gateway && b.user===owner && b.source===source && b.plugin===id &&
       b.name===base.name && b.repository===base.repository && requested.every(action=>b.actions.some(a=>a===action)))
     if (matches.length!==1) throw denied()
     return matches[0]

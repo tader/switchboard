@@ -1,5 +1,6 @@
 import { passwordLogin } from './browser-password.ts'
 import {pairingService} from './pairing.ts'
+import {gatewayService} from './gateway-service.ts'
 import {profileServices} from './host-profile.ts'
 import { workflowPrograms } from './workflow.ts'
 import {adapterService} from './auth-adapter.ts'
@@ -159,7 +160,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     if (pkg.dependencies.length) throw forbidden('A local bridge must be independent')
     const {service,bound,dispatch}=grants[0].bridge.pairing?
       deviceService(config.dataDir,p.id,info.name,resourceSource,pkg,lifetime.signal,info.contracts):
-      bridgeService(config.dataDir,p.id,info.name,resourceSource,pkg,lifetime.signal)
+      (grants[0].bridge.gateway?gatewayService:bridgeService)(config.dataDir,p.id,info.name,resourceSource,pkg,lifetime.signal)
     connectionBindings.set(service,bound)
     localDispatch.set(service,dispatch)
     const cancel=()=>lifetime.abort()

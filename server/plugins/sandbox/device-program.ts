@@ -13,10 +13,10 @@ type Publish=(batch:unknown)=>Promise<void>
 type Waiting={resolve:(value:any)=>void;reject:()=>void;publish?:Publish}
 const denied=()=>forbidden('Device program approval required')
 
-export function devicePrograms(data:string,plugin:string,source:string,grant:{name:string;repository:string},lifetime:AbortSignal){
+export function devicePrograms(data:string,plugin:string,source:string,grant:{name:string;repository:string;gateway?:true},lifetime:AbortSignal){
   const active=new Map<string,ReturnType<typeof launch>>()
   function decision(owner:string) {
-    const matches=readPolicy(data).bridges.filter(b=>b.device && b.user===owner && b.source===source &&
+    const matches=readPolicy(data).bridges.filter(b=>(grant.gateway?!!b.gateway:!!b.device) && b.user===owner && b.source===source &&
       b.plugin===plugin && b.name===grant.name && b.repository===grant.repository && b.actions.includes('read'))
     if (matches.length!==1) throw denied()
     return matches[0]
@@ -89,7 +89,7 @@ export function devicePrograms(data:string,plugin:string,source:string,grant:{na
     })
     async function call(input:object,signal:AbortSignal,publish?:Publish){
       guard.check()
-      if (closed || waiting.size>=64 || JSON.stringify(input).length>1024*1024) throw denied()
+      if (closed || waiting.size>=64 || (grant.gateway?Buffer.byteLength(JSON.stringify(input))>7*1024*1024:JSON.stringify(input).length>1024*1024)) throw denied()
       const id=randomUUID()
       const cancel=()=>{
         if (waiting.has(id)) {send({id,cancel:true});waiting.get(id)?.reject()}
@@ -105,13 +105,15 @@ export function devicePrograms(data:string,plugin:string,source:string,grant:{na
     }
     return {signature,call,stop}
   }
-  async function call(owner:string,input:object,write=false,signal?:AbortSignal,publish?:Publish){
+  async function call(owner:string,input:object,write=false,signal?:AbortSignal,publish?:Publish,expected?:string){
     const entry=decision(owner)
+    if(expected!==undefined && JSON.stringify(entry)!==expected) throw denied()
     if(write && !entry.actions.includes('write')) throw denied()
     let process=active.get(owner)
     if (process && process.signature!==JSON.stringify(entry)) {process.stop();process=undefined}
     if (!process) {process=launch(owner,entry);active.set(owner,process)}
     return process.call(input,AbortSignal.any([lifetime,signal??lifetime,...(publish?[]:[AbortSignal.timeout(90_000)])]),publish)
   }
-  return {call,decision}
+  function stopAll(){for(const process of active.values())process.stop()}
+  return {call,decision,stopAll}
 }

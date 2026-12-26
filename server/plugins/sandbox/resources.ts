@@ -1,3 +1,4 @@
+import { endpoints } from './gateway-policy.ts'
 import {monitorPolicy} from './program-policy.ts'
 import type { backgroundPrograms } from './background.ts'
 import { cachedProgram } from './programs.ts'
@@ -13,8 +14,9 @@ const hostPath = z.string().refine(isAbsolute)
 const owner = { plugin:key, source:z.string().min(1), user:z.string().min(1) }
 export const policy = z.strictObject({
   bridges:z.array(z.strictObject({...owner,name:key,repository:z.string(),directory:hostPath,device:z.literal(true).optional(),
+    gateway:z.strictObject({profiles:endpoints,allowProfileTokens:z.literal(true)}).optional(),
     sha256:z.string().regex(/^[a-f0-9]{64}$/),actions:z.array(z.enum(['read','write','send'])).min(1).max(3),
-    allowUnrestrictedProcess:z.literal(true)})).default([]),
+    allowUnrestrictedProcess:z.literal(true)}).refine(b=>!b.gateway || (!b.device && !b.actions.includes('send')))).default([]),
   commands:z.array(z.strictObject({...owner,name:key,repository:z.string(),sha256:z.string().regex(/^[a-f0-9]{64}$/),
     allowUnrestrictedProcess:z.literal(true)})).default([]),
   folders:z.array(z.strictObject({...owner,root:key,alias:key,listing:z.literal(true).optional(),clientCreate:z.literal(true).optional(),

@@ -38,6 +38,9 @@ test('review renders distinct browser, program, API and unrestricted warnings', 
     assert.ok(program.includes(phrase));
   const fixed=render({type:'program',name:'sample',repository:'example/tool',fixedCommand:true,actions:['run']});
   assert.ok(fixed.includes('exact command') && fixed.includes('server account'));
+  const gateway=render({type:'program',name:'sample',repository:'example/tool',bridge:{gateway:{read:['/read'],write:['/edit']}},actions:['read']});
+  for (const phrase of ['Share profile keys','POST /read','administrator']) assert.ok(gateway.includes(phrase),phrase);
+  assert(!gateway.includes('/edit'));
   const bridge=render({type:'program',name:'sample',repository:'example/tool',bridge:{},actions:['write']});
   for (const phrase of ['write','external program sample','full permissions','approve its files','survive revocation'])
     assert.ok(bridge.includes(phrase),phrase);
