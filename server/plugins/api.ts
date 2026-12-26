@@ -11,6 +11,19 @@ export interface ContractRequirement {
   digests: string[];
 }
 
+type PairingMethod={id:string;label:string}
+type PairingRoute={path:string;query?:Record<string,string>}
+export interface ServerPairing {
+  account:string;publicFields:string[];registry:PairingRoute;probe:string;reference:string
+  device:PairingMethod & {start:PairingRoute;verification:string}
+  browser:PairingMethod & {start:PairingRoute;authorize:string;redirect:{client:string;code:string;callback:string;product:string}}
+  manual:PairingMethod;poll:string
+  tokenHeader:string;clientHeader:string;productHeader:string
+  response:{id:string;code:string;expires:string;token:string}
+  resources:{token:string;connections:string;url:string;name:string;kind:string;owned:string;relay:string;local:string}
+  suffixes:string[]
+}
+
 export interface IsolatedProfile {
   service:string; name:string; id:string; label:string; description?:string
   auth:'basic'|'bearer'|'oauth'; site?:'url'|'site'; subdomain?:true; chooseSite?:true; accountLabel?:true
@@ -72,7 +85,7 @@ export interface FormLogin {
 }
 
 export type IsolatedPermission =
-  | { type:'network.http'; formLogin?:FormLogin; rules:{ origin:string; profile?:IsolatedProfile; adapter?:AuthAdapter; adapterRoute?:"exact"|"prefix"; hostApi?:HostApi; headers?:string[]; incoming?:string[]; maxPosts?:number; queryBody?:QueryFields; viaBrowser?:{incomingPath?:string;singleItem?:{key:string;value:string}}; form?:true; xml?:true; navigation?:XmlNavigation; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; sessionFrom?:string; shareWith?:string; duplex?:true; handler?:string; bearer?:string; local?:boolean; path:string; methods:('GET'|'HEAD'|'POST'|'PUT'|'PATCH'|'DELETE')[]; query?:string[] }[] }
+  | { type:'network.http'; formLogin?:FormLogin; rules:{ origin:string; pairing?:ServerPairing; profile?:IsolatedProfile; adapter?:AuthAdapter; adapterRoute?:"exact"|"prefix"; hostApi?:HostApi; headers?:string[]; incoming?:string[]; maxPosts?:number; queryBody?:QueryFields; viaBrowser?:{incomingPath?:string;singleItem?:{key:string;value:string}}; form?:true; xml?:true; navigation?:XmlNavigation; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; sessionFrom?:string; shareWith?:string; duplex?:true; handler?:string; bearer?:string; local?:boolean; path:string; methods:('GET'|'HEAD'|'POST'|'PUT'|'PATCH'|'DELETE')[]; query?:string[] }[] }
   | { type:'network.connect'|'network.local'|'storage' }
   | { type:'filesystem'; root:string; listing?:true; clientCreate?:true; clientModify?:true; contractOnly?:true; mode:'read'|'read-write' }
   | { type:'secrets.read'; name:string }

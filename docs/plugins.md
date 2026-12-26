@@ -183,6 +183,14 @@ With `tenant`, each optional feature can contain one `network.connect` or `netwo
 
 A `socket` declaration specifies the endpoint and the JSON greeting, token and reply fields for WebSocket authentication. The worker supplies operation metadata via `operations` and exports `createSession(channel, signal)`. It can read and write messages on the authenticated channel. The host handles the initial credential exchange and closes the socket on revocation. Set `proxy` to true only when clients may send arbitrary frames directly.
 
+### Device pairing and server discovery
+
+Use a single `network.http` rule with `pairing` for a service that signs in at one account origin and can discover a separate server. Review the browser and device endpoints, token header, account fields, directory, server check and API description before installation. The required grant permits client requests at the account origin. Leave the optional server list and permissions empty for account-only access.
+
+Set `tenant` to true. The same optional internet and local network grants as for connection profiles can be offered independently. The owner chooses one network or the list of approved HTTPS servers. The host checks a server from the directory with its registered token, or uses the owner's manually supplied server. Only enter trusted addresses. A manually supplied server may receive the account token when the directory lacks a separate token. An administrator may allow specific public HTTPS subdomains through internet access. Those destinations also require the owner's separate opt-in.
+
+The host constructs the browser redirect and handles sign-in codes and tokens. The worker receives `rank` with server metadata and returns a list of candidate indexes. For `account` it receives the declared public fields and optional server name. Return the account ID and label. The detailed configuration is defined by `ServerPairing` in the plugin API.
+
 ### Isolated authentication adapters
 
 Use an authentication adapter when a service needs a custom sign-in and header format. The plugin can read the connection’s sign-in fields, login responses and saved session. Only approve this for a trusted plugin. Switchboard runs each step in a new isolated process, checks each login request and sends authorized client requests itself. The plugin sees the client method and URL path. It receives no client body, query or API response.
@@ -691,6 +699,8 @@ To keep a local linked connection, migrate its sign-in connection first. Have th
 For delegated connections use `"methods":["service-account"]` only after verifying that each previous access level corresponds to the same scope in the new declaration. The tool matches `readonly` or `full` to one unambiguous choice and verifies the stored subject and issuer. It cannot infer previous scopes from a private key. Compare the selected scope and token URL in the preview with the previous configuration.
 
 #### Transfer a session to an isolated authentication adapter
+
+For a device-pairing connection, replace `methods` with `pairing`. Supply the reviewed package SHA-256 `digest`, original `method`, existing device UUID as `clientId`, exact original server or account URL as `target`, and the corresponding `mode` (`account`, `approved`, `internet` or `local`). Verify the device identifier using the old installation's records. The migration leaves extra account subdomains off.
 
 For a host-managed connection profile, replace `methods` with `profile`. Include the reviewed package SHA-256 `digest`, original `service` and `method` IDs, exact existing base URL including any context path as `target`, and the approved `mode` (`fixed`, `approved`, `internet` or `local`). For an existing named static credential, also provide its original ID as `shared`. Only the same owner, format and destination can retain this link. Verify the account check paths and any OAuth application endpoints with the owner before applying. The procedure retains encrypted credentials and rebinds approved connections one at a time.
 

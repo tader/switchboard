@@ -2,6 +2,7 @@ import { passwordLogin } from './sandbox/browser-password.ts';
 import { binding as routeBinding, sameRoute, shareField } from './sandbox/session-link.ts';
 import { bridgeService } from './sandbox/program-bridge.ts';
 import { fixedService } from './sandbox/fixed-command.ts';
+import { pairingPolicy } from './sandbox/pairing.ts';
 import { profiles } from './sandbox/host-profile.ts';
 import { adapterPolicy } from './sandbox/auth-adapter.ts';
 // Offline only. The operator supplies an independently reviewed transition file.
@@ -40,6 +41,12 @@ const policy = z.union([
     digest:z.string().regex(/^[a-f0-9]{64}$/),method:name,origin:z.string().max(512),
     pageField:name,scopeField:name,subjectField:name,snapshot:z.string().regex(/^[a-f0-9]{64}$/),
   })}),
+  transition.extend({
+    pairing:z.strictObject({
+      digest:z.string().regex(/^[a-f0-9]{64}$/),method:name,clientId:z.uuid(),
+      mode:z.enum(['account','approved','internet','local']),target:z.string().url(),
+    }),
+  }),
   transition.extend({
     profile: z.strictObject({
       digest:z.string().regex(/^[a-f0-9]{64}$/), service:name, method:name,
@@ -168,6 +175,24 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
     return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,origin,review,
       page:login.operation.page,records:commands.length,cookies:login.operation.cookies,localStorage:login.operation.localStorage};
   }
+  if ('pairing' in pin) {
+    const {digest,method,mode,target,clientId}=pin.pairing;
+    check(digest===pkg.digest && row.method_id===method && !pkg.dependencies.length && row.account_id);
+    const values=z.strictObject({serverUrl:z.string().optional(),serverName:z.string().optional()}).parse(decrypt(row.config_enc)??{});
+    const key=z.string().max(16384).regex(/^[a-zA-Z0-9._~+/-]+=*$/);
+    const session=z.strictObject({token:key,serverToken:key.optional()}).parse(decrypt(row.credentials_enc));
+    check((mode==='account')===!values.serverUrl && (!session.serverToken || values.serverUrl));
+    const policy=pairingPolicy(pkg);
+    const next=policy.bind(method,{...values,mode},clientId);
+    check(policy.base(next)===target);
+    const review=sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc,next]));
+    if (apply!==undefined) {
+      check(db.isTransaction && apply===review);
+      check(run('UPDATE connections SET method_id=?,config_enc=?,policy_identity_enc=NULL,updated_at=? WHERE id=? AND binding_revision=?',
+        next.method,encrypt(next),Date.now(),id,row.binding_revision).changes===1);
+    }
+    return {plugin:pin.id,connection:id,method,mode,from:pin.from,to:pin.to,digest,target,account:policy.root,review};
+  }
   if ('profile' in pin) {
     const {digest,method,service,mode,target}=pin.profile;
     check(digest===pkg.digest && row.method_id===method && !pkg.dependencies.length);
@@ -203,6 +228,17 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
       check(JSON.stringify(decrypt(row.credential_binding_enc))===JSON.stringify(binding));
       const bundle=decrypt(linked.credentials_enc);
       session=profile.auth==='basic'?bundle:{token:bundle.secret};
+      // Earlier direct links could materialize the imported credential fields
+      // in encrypted config as well. Discard only proven duplicates.
+      for (const key of Object.keys(session)) {
+        if (!Object.hasOwn(values,key)) continue;
+        check(values[key]===session[key]);
+        delete values[key];
+      }
+      if (Object.hasOwn(values,'__credentialScopes')) {
+        check(Array.isArray(values.__credentialScopes) && !values.__credentialScopes.length);
+        delete values.__credentialScopes;
+      }
     }
     const config=[profile.site,...(profile.chooseSite?['site','cloudId']:[]),profile.accountLabel?'label':undefined,
       profile.login?.scopes.length?'scopes':undefined];

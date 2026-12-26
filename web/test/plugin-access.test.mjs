@@ -79,6 +79,12 @@ test('review renders distinct browser, program, API and unrestricted warnings', 
     profile:{name:'Example',label:'Token',auth:'bearer',checks:[{path:'/me'}],socket:{path:'/socket',proxy:true}}}]});
   for (const phrase of ['Server chosen per connection','Local HTTP sends credentials in plain text','GET https://tenant.invalid/me',
     'Plugin code can send and read messages','raw proxy access']) assert.ok(profile.includes(phrase));
+  const pairing=render({type:'network.http',rules:[{origin:'https://example.org',path:'/',methods:['GET'],query:[],
+    pairing:{tokenHeader:'x-auth',account:'/me',device:{start:{path:'/issue'},verification:'https://example.org/verify'},
+      browser:{start:{path:'/issue',query:{mode:'browser'}},authorize:'https://example.org/open'},publicFields:['name'],
+      registry:{path:'/services'},probe:'/check',poll:'/tickets',suffixes:['example.org'],reference:'https://example.org/description.yaml'}}]});
+  for (const phrase of ['POST https://example.org/issue','/issue?mode=browser','manually selected server may receive the account token',
+    'public HTTPS subdomains','GET https://example.org/services']) assert.ok(pairing.includes(phrase));
   const unrestricted = renderToStaticMarkup(createElement(UnrestrictedNotice));
   for (const phrase of ['all credentials', 'local networks', 'start other programs', 'dependency', 'independent processes'])
     assert.ok(unrestricted.includes(phrase));

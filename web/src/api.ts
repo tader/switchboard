@@ -400,6 +400,19 @@ export interface CommunityPlugin {
   path?: string;
 }
 export interface PluginCatalog { schemaVersion: 1; plugins: CommunityPlugin[]; sources?: CatalogSource[]; warnings?: string[] }
+type PairingMethod={id:string;label:string}
+type PairingRoute={path:string;query?:Record<string,string>}
+export interface ServerPairing {
+  account:string;publicFields:string[];registry:PairingRoute;probe:string;reference:string
+  device:PairingMethod & {start:PairingRoute;verification:string}
+  browser:PairingMethod & {start:PairingRoute;authorize:string;redirect:{client:string;code:string;callback:string;product:string}}
+  manual:PairingMethod;poll:string
+  tokenHeader:string;clientHeader:string;productHeader:string
+  response:{id:string;code:string;expires:string;token:string}
+  resources:{token:string;connections:string;url:string;name:string;kind:string;owned:string;relay:string;local:string}
+  suffixes:string[]
+}
+
 export interface IsolatedProfile {
   service:string; name:string; id:string; label:string; description?:string
   auth:'basic'|'bearer'|'oauth'; site?:'url'|'site'; subdomain?:true; chooseSite?:true; accountLabel?:true
@@ -449,7 +462,7 @@ export interface PluginGrant {
   formLogin?:{origin:string;issuer:string;relay?:string;sessionCookie:string;sessionCheck:{path:string;extraCookies?:string[]}};
   complete?:string; oidc?:{issuer:string;clientIds:string[];secret:string}; sessionQuery?:BrowserQuery; operation?:BrowserOperation; passwordForm?:true; sessionCheck?:{path:string;cookiePath:string;extraCookies?:string[]}; sessionCookie?:string; background?:boolean; workflow?:{base:string}; fixedCommand?:true; bridge?:{account?:true}; name?:string; root?:string; listing?:true; clientCreate?:true; clientModify?:true; contractOnly?:true; mode?:string; repository?:string; start?:string; actions?:string[];
   type: string;
-  rules?: { origin: string; profile?:IsolatedProfile; adapter?:AuthAdapter; adapterRoute?:"exact"|"prefix"; hostApi?:HostApi; headers?:string[]; incoming?:string[]; maxPosts?:number; queryBody?:QueryFields; viaBrowser?:{projectForm?:true;incomingPath?:string;singleItem?:{key:string;value:string}}; form?:true; xml?:true; navigation?:unknown[]; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; sessionFrom?: string; shareWith?: string; duplex?: true; handler?: string; bearer?: string; path: string; methods: string[]; query: string[]; local: boolean }[];
+  rules?: { origin: string; pairing?:ServerPairing; profile?:IsolatedProfile; adapter?:AuthAdapter; adapterRoute?:"exact"|"prefix"; hostApi?:HostApi; headers?:string[]; incoming?:string[]; maxPosts?:number; queryBody?:QueryFields; viaBrowser?:{projectForm?:true;incomingPath?:string;singleItem?:{key:string;value:string}}; form?:true; xml?:true; navigation?:unknown[]; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; sessionFrom?: string; shareWith?: string; duplex?: true; handler?: string; bearer?: string; path: string; methods: string[]; query: string[]; local: boolean }[];
 }
 export interface PluginPlan {
   planId: string;

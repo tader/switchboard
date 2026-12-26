@@ -809,7 +809,7 @@ export function validateManifest(m: PluginManifest, builtin = false) {
   if (m.permissions?.required.some(g => g.type === 'network.http' && g.rules.some(r => r.hostApi)) &&
       (m.settings?.length || m.dependencies?.length || m.apiReference || m.contractDependencies?.length))
     throw badRequest('Host APIs use only host-managed settings and references');
-  if (m.permissions?.required.some(g => g.type === 'network.http' && g.rules.some(r => r.adapter || r.profile)) &&
+  if (m.permissions?.required.some(g => g.type === 'network.http' && g.rules.some(r => r.adapter || r.profile || r.pairing)) &&
       (m.settings?.length || m.dependencies?.length || m.contractDependencies?.length))
     throw badRequest('Isolated authentication cannot be combined with dependencies or plugin settings');
   if (m.settings) {

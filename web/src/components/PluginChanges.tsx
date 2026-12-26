@@ -150,6 +150,16 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
             <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all">{JSON.stringify(rule.navigation,null,2)}</pre>
           </details>
         </div>}
+        {rule.pairing && <div className="space-y-1">
+          <strong>Device pairing and server discovery</strong>
+          <p>Switchboard sends the account token in {rule.pairing.tokenHeader} to this origin. Clients can request all paths with any query.</p>
+          <p>Pair with POST {rule.origin}{routeText(rule.pairing.device.start)} or {rule.origin}{routeText(rule.pairing.browser.start)}. Check the pairing code with GET {rule.origin}{rule.pairing.poll}/&lt;id&gt;.</p>
+          <p>Open {rule.pairing.browser.authorize} or {rule.pairing.device.verification} in the browser. Switchboard adds the temporary code and callback URL.</p>
+          <p>The plugin sees {rule.pairing.publicFields.join(', ')} from GET {rule.origin}{rule.pairing.account} and ranks server metadata from GET {rule.origin}{routeText(rule.pairing.registry)}.</p>
+          <p>Switchboard can check servers with GET {rule.pairing.probe}. Each connection may use one server in the approved list or an optional network, with the methods above. A manually selected server may receive the account token. Local HTTP is unencrypted.</p>
+          {!!rule.pairing.suffixes.length && <p>With internet access, owners may also send the account token to public HTTPS subdomains of {rule.pairing.suffixes.join(', ')}.</p>}
+          <p>Read the API reference without credentials at {rule.pairing.reference}</p>
+        </div>}
         {rule.profile && <div className="space-y-1">
           <strong>{rule.profile.name} · {rule.profile.label} ({rule.profile.auth})</strong>
           <p>Switchboard sends credentials to this path and all paths below it with any query. The plugin reads the account check responses.</p>
@@ -241,6 +251,11 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
   </ul>;
 }
 
+function routeText(route:{path:string;query?:Record<string,string>}) {
+  const query=new URLSearchParams(route.query).toString();
+  return route.path+(query?'?'+query:'');
+}
+
 function servers(text:string) {
   return text.trim().split(/[\s,]+/).filter(Boolean);
 }
@@ -257,10 +272,10 @@ function validServers(text:string,page=false,optional=false) {
     } catch { return false; }
   });
 }
-function ServerList({value,onChange,disabled,page}:{page?:boolean;value:string;onChange:(text:string)=>void;disabled:boolean}) {
+function ServerList({value,onChange,disabled,page,pairing}:{pairing?:boolean;page?:boolean;value:string;onChange:(text:string)=>void;disabled:boolean}) {
   return <label className="block space-y-1">
     <strong>Approved HTTPS servers</strong>
-    <span className="block">{page?'Enter one exact page per server. Its path replaces /__page__ in the routes and XML templates below.':'Each address replaces https://tenant.invalid in the permissions below.'} Users choose one server per connection. Enter up to 16 addresses separated by commas.</span>
+    <span className="block">{pairing?'Optional public HTTPS origins for server discovery.':page?'Enter one exact page per server. Its path replaces /__page__ in the routes and XML templates below.':'Each address replaces https://tenant.invalid in the permissions below.'} Users choose one server per connection. Enter up to 16 addresses separated by commas.</span>
     <Input value={value} onChange={event=>onChange(event.target.value)} disabled={disabled}
       placeholder={page?'https://one.example.org/items':'https://one.example.org, https://two.example.org'} autoComplete="off" spellCheck={false}/>
     {value && !validServers(value,page) && <span className="block">{page?'Use a unique HTTPS server with a path of letters, digits, underscores and hyphens.':'Use unique HTTPS origins without a path, trailing slash or query.'}</span>}
@@ -286,7 +301,7 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
   useEffect(() => { setChoices(new Map()); setAddresses(new Map()); }, [plan]);
   const addressText=(c:PluginPlan['changes'][number])=>addresses.get(c.id) ?? c.tenants?.join(', ') ?? '';
   const blocked = plan?.changes.some(c => (
-    (c.permissions?.tenant && !validServers(addressText(c),c.permissions.tenantPage,!!c.permissions.required[0]?.rules?.[0]?.profile)) || (c.permissions && !c.permissions.required.every(supported)) || (c.approvalRequired && !choices.has(c.id))
+    (c.permissions?.tenant && !validServers(addressText(c),c.permissions.tenantPage,!!(c.permissions.required[0]?.rules?.[0]?.profile || c.permissions.required[0]?.rules?.[0]?.pairing))) || (c.permissions && !c.permissions.required.every(supported)) || (c.approvalRequired && !choices.has(c.id))
   ));
   useEffect(() => {
     if (!request) return;
@@ -365,7 +380,7 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
             <GrantList grants={c.accessChanges.removed}/>
           </details>}
           {c.permissions && <div className="mt-3 space-y-3 border-t border-zinc-200 pt-3 text-[13px] dark:border-zinc-800">
-            {c.permissions.tenant && <ServerList page={c.permissions.tenantPage} value={addressText(c)} disabled={busy || !c.approvalRequired}
+            {c.permissions.tenant && <ServerList pairing={!!c.permissions.required[0]?.rules?.[0]?.pairing} page={c.permissions.tenantPage} value={addressText(c)} disabled={busy || !c.approvalRequired}
               onChange={text=>setAddresses(new Map(addresses).set(c.id,text))}/>}
             <div><strong>Isolated plugin</strong>
               {c.permissions.required.length ? <GrantList grants={c.permissions.required}/> : <p>No required permissions</p>}
@@ -486,7 +501,7 @@ export function AccessDialog({plugin,access,close,saved}:{
         <p className="text-xs text-zinc-500">SHA-256 {access.digest}</p>
       </div>
       {permissions ? <>
-        {permissions.tenant && <ServerList page={permissions.tenantPage} value={addresses} disabled={busy} onChange={setAddresses}/>}
+        {permissions.tenant && <ServerList pairing={!!permissions.required[0]?.rules?.[0]?.pairing} page={permissions.tenantPage} value={addresses} disabled={busy} onChange={setAddresses}/>}
         <strong>Required permissions</strong>
         {permissions.required.length ? <GrantList grants={permissions.required}/> : <p>None</p>}
         {permissions.optional.map(o => <label key={o.feature} className="flex items-start gap-2">
@@ -499,7 +514,7 @@ export function AccessDialog({plugin,access,close,saved}:{
       <div className="flex flex-wrap justify-end gap-2">
         <Button disabled={busy} onClick={close}>Cancel</Button>
         {access.approved && <Button disabled={busy} onClick={()=>submit('revoke')}>Revoke access</Button>}
-        {(permissions || !access.approved) && <Button variant="primary" disabled={busy || (permissions?.tenant && !validServers(addresses,permissions.tenantPage,!!permissions.required[0]?.rules?.[0]?.profile)) || (permissions && !permissions.required.every(supported))}
+        {(permissions || !access.approved) && <Button variant="primary" disabled={busy || (permissions?.tenant && !validServers(addresses,permissions.tenantPage,!!(permissions.required[0]?.rules?.[0]?.profile || permissions.required[0]?.rules?.[0]?.pairing))) || (permissions && !permissions.required.every(supported))}
           onClick={()=>submit(permissions?'isolated':'unrestricted')}>{permissions?approveLabel:'Allow unrestricted access'}</Button>}
       </div>
     </div>

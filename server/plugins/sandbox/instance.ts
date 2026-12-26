@@ -1,4 +1,5 @@
 import { passwordLogin } from './browser-password.ts'
+import {pairingService} from './pairing.ts'
 import {profileServices} from './host-profile.ts'
 import { workflowPrograms } from './workflow.ts'
 import {adapterService} from './auth-adapter.ts'
@@ -166,6 +167,15 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
   if (grants[0]?.type==='program' && grants[0].fixedCommand) {
     if (pkg.dependencies.length) throw forbidden('A fixed command must be independent')
     const {service,bound,dispatch}=fixedService(config.dataDir,p.id,info.name,resourceSource,sourceBinding,grants[0],lifetime.signal)
+    connectionBindings.set(service,bound)
+    localDispatch.set(service,dispatch)
+    const cancel=()=>lifetime.abort()
+    const instance={services:[service],dispose:async()=>cancel()}
+    cancellation.set(instance,cancel)
+    return instance
+  }
+  if (rules[0]?.pairing) {
+    const {service,bound,dispatch}=pairingService(p.id,info.name,pkg,lifetime.signal)
     connectionBindings.set(service,bound)
     localDispatch.set(service,dispatch)
     const cancel=()=>lifetime.abort()

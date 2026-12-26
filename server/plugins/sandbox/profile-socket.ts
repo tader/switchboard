@@ -2,7 +2,6 @@ import {z} from 'zod'
 import type {Connection,ServiceDefinition,WebSocketChannel,WebSocketSession} from '../api.ts'
 import type {Profile} from './profile-schema.ts'
 import {runIsolated,type SandboxRequest} from './run.ts'
-import {forbidden} from '../../http.ts'
 import {WS_LIMITS} from '../../websocket-schema.ts'
 import {relays} from './relay.ts'
 
@@ -58,8 +57,8 @@ function createSession(worker:Worker,channel:WebSocketChannel,signal:AbortSignal
       void (async()=>{
         while(!active.aborted) {
           const value=await channel.receive(active)
-          if(typeof value!=='string') throw rejected()
-          post({type:'frame',value})
+          const text=typeof value==='string'?value:new TextDecoder('utf-8',{fatal:true}).decode(value)
+          post({type:'frame',value:text})
         }
       })().catch(stop)
       return
@@ -135,8 +134,8 @@ export function bindProfileSocket(service:ServiceDefinition,lifetime:AbortSignal
     method.authenticateWebSocket=async (channel,conn,{signal})=>{
       const frame=async()=>{
         const value=await channel.receive(signal)
-        if(typeof value!=='string') throw forbidden('Expected text')
-        return JSON.parse(value)?.[profile.field]
+        const text=typeof value==='string'?value:new TextDecoder('utf-8',{fatal:true}).decode(value)
+        return JSON.parse(text)?.[profile.field]
       }
       if(await frame()!==profile.greeting) throw rejected()
       lifetime.throwIfAborted()
