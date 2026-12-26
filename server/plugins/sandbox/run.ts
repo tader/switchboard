@@ -18,7 +18,8 @@ export function denoBinary() {
 
 export function modulePath(name:string) {
   return typeof name==='string' && name.length<=240 &&
-    /^(?:[a-zA-Z0-9_-]+\/){0,12}[a-zA-Z0-9_-]+\.(?:m?js|ts)$/.test(name) &&
+    /^(?:[a-zA-Z0-9_-]+\/){0,12}[a-zA-Z0-9_-]+\.(?:m?js|ts|json)$/.test(name) &&
+    !/(?:^|\/)(?:package|deno|plugin|tsconfig|import_map)\.json$/i.test(name) &&
     name.split('/').every(part=>!/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(part))
 }
 
@@ -102,7 +103,7 @@ async function execute(request: SandboxRequest): Promise<unknown> {
     let entry:string|undefined
     if (request.bundle) {
       const {files,entry:name}=request.bundle
-      if (!files.has(name) || files.size>129) throw Error('Invalid plugin bundle')
+      if (name.endsWith('.json') || !files.has(name) || files.size>129) throw Error('Invalid plugin bundle')
       let size=0
       for (const [file,bytes] of files) {
         size+=bytes.length

@@ -137,7 +137,7 @@ function dependencyIds(manifest:PluginManifest) {
 
 export function isolatedPackage(dir:string, manifest:PluginManifest, source?:Source, prior=readDecision) {
   const name = manifest.main ?? ['index.ts','index.js','index.mjs'].find(n => lstatSync(join(dir,n), {throwIfNoEntry:false})?.isFile())
-  if (!name || !modulePath(name) || name.includes('/')) throw badRequest('Invalid plugin entry file')
+  if (!name || !modulePath(name) || name.endsWith('.json') || name.includes('/')) throw badRequest('Invalid plugin entry file')
   const extras=z.array(z.string().refine(modulePath)).max(128).default([]).parse(manifest.modules)
   const names=[name,...extras]
   if (new Set(names.map(n=>n.toLowerCase())).size!==names.length) throw badRequest('Duplicate plugin module')
