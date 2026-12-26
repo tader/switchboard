@@ -1,4 +1,5 @@
 import {adapterService} from './auth-adapter.ts'
+import { queryWorker } from './session-query.ts'
 import { operationWorker } from './operation-browser.ts'
 import {hostService} from './host-api.ts'
 import { connectionBindings,bindLocal,localInitializers,localDeclarations,deletionGuards,disconnecting } from './local.ts'
@@ -36,7 +37,7 @@ import { forwardStream } from './stream.ts'
 import { runIsolated, streamResult } from './run.ts'
 
 // Only the host can register a dispatch function. Never deserialize executable hooks.
-type Scope = {operation?:ReturnType<typeof operationWorker>;headers?:Headers;linked?:ReturnType<typeof import('./session-link.ts').linkedSession>;upload?:Upload; sharedToken?:string; streaming?:boolean; user:string; connection:string; origin?:string; session?:Parameters<typeof sessionHeader>[1]; values?:Record<string,unknown>; body?:Uint8Array|string|null}
+type Scope = {query?:ReturnType<typeof queryWorker>;operation?:ReturnType<typeof operationWorker>;headers?:Headers;linked?:ReturnType<typeof import('./session-link.ts').linkedSession>;upload?:Upload; sharedToken?:string; streaming?:boolean; user:string; connection:string; origin?:string; session?:Parameters<typeof sessionHeader>[1]; values?:Record<string,unknown>; body?:Uint8Array|string|null}
 type Dispatch = (url:URL, method:string, signal?:AbortSignal, scope?:Scope) => Promise<Response>
 export const localDispatch = new WeakMap<ServiceDefinition,Dispatch>()
 
@@ -74,7 +75,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     if (typeof server!=='string' || !servers?.includes(server)) throw forbidden('Choose an approved server')
     return bindTenant(allowed,server,pages.get(server))
   }
-  const needsBoundary=(allowed:Grant[])=>allowed.some(g=>g.type==='secrets.read' || g.type==='browser' && g.operation) &&
+  const needsBoundary=(allowed:Grant[])=>allowed.some(g=>g.type==='secrets.read' || g.type==='browser' && (g.operation || g.sessionQuery)) &&
     allowed.some(g=>g.type==='network.http' && g.rules.some(r=>r.incoming))
   const workerBound=(values:Record<string,unknown>)=>{
     const allowed=selectedGrants(pkg.declaration,enabled(values))
@@ -128,7 +129,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     })) : undefined,
     linkedPostBudget:scope?.linked?.worker?.routes.reduce((n,r)=>r.incoming?.some(m=>m===method)?n+(r.maxPosts??0):n,0),
     handlerStatus:grants.some(g=>g.type==='network.http' && g.rules.some(r=>r.incoming)),
-    handlerRequest:scope && !target ? scope.operation?.request ?? workerNetwork(grants,undefined,method,scope.linked) : undefined,
+    handlerRequest:scope && !target ? scope.query ?? scope.operation?.request ?? workerNetwork(grants,undefined,method,scope.linked) : undefined,
     upload:!!target && !!scope?.upload,
     get:target && !scope?.upload ? {url:target, method, execute:signal => approvedRequest(grants,target,signal,method,scope?.body,scope?.linked?.cookie ?? sessionHeader(grants,scope?.session,target,method),scope?.values,false,undefined,scope?.linked?.beforeSend)} : undefined,
     signal:signal ? AbortSignal.any([signal,lifetime.signal]) : lifetime.signal,
@@ -245,6 +246,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
           (rule.navigation && rule.incoming?.includes('GET')?' A read can send one XML POST matching the approved navigation template.':'')})
     }
     if (login) methodFields.push({key:'acceptBrowserNetwork',type:'boolean',label:'Allow the browser to reach internet and local network sites',description:'The browser starts at '+login.start+'. Redirects and page resources can contact other sites, including localhost.'+
+      (login.sessionQuery ? ' Switchboard uses '+login.sessionQuery.cookies.join(', ')+' only for approved lookups at '+login.sessionQuery.path+'. This checks access without verifying account identity.' : '')+
       (login.operation ? ' Switchboard uses a temporary browser for '+login.operation.page+' and checks the account at '+login.operation.identity.path+'. It copies these cookies: '+login.operation.cookies.join(', ')+'.'+
         (login.operation.localStorage?' It also copies these local storage entries: '+login.operation.localStorage.join(', ')+'.':'') : '')+
       (login.sessionCheck ? ' The plugin reads the account check response from '+new URL(login.sessionCheck.path,login.start).href+'.' : '')+
@@ -507,6 +509,14 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     const worker=rules.some(r=>r.handler==='request')
     if (worker && rules.some(r=>r.shareWith)) throw forbidden('Use a linked connection')
     if (worker && receive && !scope?.linked?.worker) throw forbidden('Bound browser session required')
+    const lookup=effective.find(g=>g.type==='browser' && g.sessionQuery)
+    if (lookup?.type==='browser' && lookup.sessionQuery) {
+      if (!scope?.session?.queryValues || scope.session.binding!==browserBinding(lookup) ||
+          !scope.values || !workerBound(scope.values) || scope.values.sourceBinding!==sourceBinding || scope.linked)
+        throw forbidden('Reconnect the lookup browser')
+      scope={...scope,query:queryWorker(new URL(lookup.start).origin,lookup.sessionQuery,
+        scope.session.queryValues,scope.session.expires,effective,method)}
+    }
     const browser=effective.find(g=>g.type==='browser' && g.operation)
     if (browser?.type==='browser' && browser.operation) {
       if (!scope?.session?.operation || !scope.session.subject || scope.session.binding!==browserBinding(browser) ||
@@ -519,7 +529,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     let body:unknown
     if (worker && scope?.upload) throw forbidden('Only buffered requests are supported')
     if (worker && method!=='GET') {
-      if (!scope?.operation && !workerNetwork(effective,undefined,method,scope?.linked)) throw forbidden('Incoming method denied')
+      if (!scope?.operation && !scope?.query && !workerNetwork(effective,undefined,method,scope?.linked)) throw forbidden('Incoming method denied')
       if (scope?.body!=null) {
         if (Buffer.byteLength(scope.body)>65536) throw forbidden('Request too large')
         try { body=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.from(scope.body))) }

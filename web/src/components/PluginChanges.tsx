@@ -105,6 +105,10 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
         <p>Redirects and page resources can reach the internet and local network, including localhost, even without network permissions.</p>
         {grant.complete && <p>Return path {grant.complete}</p>}
         {grant.oidc && <p>Share the ID and refresh tokens with this plugin as {grant.oidc.secret} for issuer {grant.oidc.issuer} and client IDs {grant.oidc.clientIds.join(', ')}. The plugin can retain copies.</p>}
+        {grant.sessionQuery && <>
+          <p>Use {grant.sessionQuery.cookies.join(', ')} for lookups at POST {grant.sessionQuery.path}. A lookup verifies access without establishing account identity.</p>
+          <p>Check access with <code>{JSON.stringify(grant.sessionQuery.probe)}</code>. The plugin can read the {grant.sessionQuery.result} collection.</p>
+        </>}
         {grant.operation && <>
           <p>Use a separate temporary browser at {grant.operation.page}. Switchboard checks the account at GET {grant.operation.identity.path}. The plugin receives the account ID and approved responses.</p>
           <p>Copy cookies {grant.operation.cookies.join(', ')}{grant.operation.localStorage?.length ? ' and local storage entries '+grant.operation.localStorage.join(', ') : ''} from this site.</p>
@@ -152,6 +156,7 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
             {r.cookies?' · Read cookies':''}{r.location?' · Read redirects':''}</p>)}
           {rule.adapter.oauth && <p>Open <code>{rule.adapter.oauth.authorizeUrl}</code> in your browser. Switchboard can add the client secret to requests to <code>{rule.adapter.oauth.tokenUrl}</code>.</p>}
         </div>}
+        {rule.queryBody && <p>Only these lookup fields are allowed. <code>{JSON.stringify(rule.queryBody)}</code> Text limits are in characters. Numeric fields accept 1 to 32 digits between any specified prefix and suffix.</p>}
         {rule.viaBrowser && <p>Use the temporary browser session{rule.viaBrowser.incomingPath?' only for '+rule.viaBrowser.incomingPath:''}.{rule.viaBrowser.singleItem?' Require one JSON item with '+rule.viaBrowser.singleItem.key+' set to '+rule.viaBrowser.singleItem.value+'.':''}</p>}
         {rule.hostApi && <div className="mt-2 space-y-3">
           <div className="space-y-1">Switchboard sends credentials to this path and all paths below it, with any query. The plugin cannot read credentials or responses.</div>

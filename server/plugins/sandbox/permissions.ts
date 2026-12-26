@@ -1,5 +1,6 @@
 import { navigationTemplate } from './xml-template.ts'
 import {adapterSchema} from './adapter-schema.ts'
+import { sessionQuery, queryBody, matchesQuery } from './query-policy.ts'
 import { operationPolicy, viaBrowser } from './operation-policy.ts'
 import { z } from 'zod'
 import { createHash } from 'node:crypto'
@@ -78,6 +79,7 @@ const httpRule = z.strictObject({
   origin,
   bearer:key.optional(),
   oauth:oauth.optional(),
+  queryBody:queryBody.optional(),
   viaBrowser:viaBrowser.optional(),
   sessionFrom:key.optional(),
   shareWith:key.optional(),
@@ -118,11 +120,14 @@ const httpRule = z.strictObject({
       !r.headers?.some(h=>h.startsWith('x-') || h==='authorization')
     : !r.navigation && !r.headers?.some(h=>!requestHeader.safeParse(h).success))
   .refine(r=>!r.navigation || (!r.query.length && (r.maxPosts??1)<=2))
+  .refine(r=>!r.queryBody || (r.handler==='request' && !!r.incoming && !r.headers && !r.viaBrowser &&
+    !r.shareWith && !r.sessionFrom && !r.query.length && !r.form &&
+    r.methods.length===1 && r.methods[0]==='POST' && r.incoming.every(m=>m==='GET'||m==='POST')))
   .refine(r=>!r.viaBrowser || (r.handler==='request' && !!r.incoming && !r.headers && !r.shareWith &&
     !r.sessionFrom && !r.query.some(k=>k.toLowerCase()==='_method') &&
     (r.methods.every(m=>m==='GET') || (!!r.viaBrowser.incomingPath &&
       (!r.incoming.includes('GET') || (r.methods.every(m=>m==='POST') && !r.form && !!r.viaBrowser.singleItem))))))
-  .refine(r=>!r.maxPosts || (r.handler==='request' && !!(r.sessionFrom || r.shareWith || r.viaBrowser) && r.methods.includes('POST')))
+  .refine(r=>!r.maxPosts || (r.handler==='request' && !!(r.sessionFrom || r.shareWith || r.viaBrowser || r.queryBody) && r.methods.includes('POST')))
   .refine(rule=>!(rule.sessionFrom || rule.shareWith) ||
   (rule.handler==='request' && !(rule.sessionFrom && rule.shareWith) && !!rule.incoming &&
     !rule.path.includes('{') && !rule.headers?.includes('authorization') &&
@@ -189,10 +194,11 @@ const grant = z.discriminatedUnion('type', [
     complete:z.string().max(2048).regex(/^\/[A-Za-z0-9._~\/-]*$/).refine(p=>!p.includes('//') && !p.split('/').some(s=>s==='.'||s==='..')).optional(),
     oidc:z.strictObject({secret:key,issuer:origin.refine(s=>s.startsWith('https://')),
       clientIds:z.array(z.string().regex(/^[A-Za-z0-9._~-]{1,128}$/)).min(1).max(8)}).optional(),
-    operation:operationPolicy.optional(),sessionCheck:sessionCheck.optional(), sessionCookie:cookieName.optional(), start:z.url({protocol:/^https$/}).refine(s => {
+    sessionQuery:sessionQuery.optional(),operation:operationPolicy.optional(),sessionCheck:sessionCheck.optional(), sessionCookie:cookieName.optional(), start:z.url({protocol:/^https$/}).refine(s => {
     const url = URL.parse(s)
     return !!url && url.protocol === 'https:' && !url.username && !url.password && !s.includes('#') && url.href === s
-  }) }).refine(g=>!g.operation || (!!g.complete && !g.sessionCookie && !g.oidc && !g.sessionCheck))
+  }) }).refine(g=>!g.sessionQuery || (!!g.complete && !g.sessionCookie && !g.oidc && !g.sessionCheck && !g.operation))
+    .refine(g=>!g.operation || (!!g.complete && !g.sessionCookie && !g.oidc && !g.sessionCheck))
     .refine(g=>!g.sessionCheck || (!!g.sessionCookie && !!g.complete && !g.oidc &&
     new Set([g.sessionCookie,...g.sessionCheck.extraCookies??[]]).size===1+(g.sessionCheck.extraCookies?.length??0)))
     .refine(g=>!g.oidc || (!g.sessionCookie && !!g.complete && g.mode==='interactive')),
@@ -233,6 +239,14 @@ export const permissionSchema = z.strictObject({
     if (value.tenant && (!rules.length || !all.every(g=>g.type==='network.http' ||
         (g.type==='browser' && !!g.sessionCheck && new URL(g.start).origin===tenantTemplate)) ||
         !rules.every(r=>r.origin===tenantTemplate && r.handler==='request' && !!(r.sessionFrom || r.shareWith)))) return false
+    const lookup=value.required.find(g=>g.type==='browser' && g.sessionQuery)
+    if (all.some(g=>g.type==='browser' && g.sessionQuery) || rules.some(r=>r.queryBody)) {
+      if (!lookup || lookup.type!=='browser' || lookup.mode!=='interactive' || !lookup.sessionQuery) return false
+      const {path,probe}=lookup.sessionQuery
+      return all.every(g=>g.type==='storage'||g.type==='network.http'||g===lookup) &&
+        value.required.some(g=>g.type==='network.http' && g.rules.some(r=>r.queryBody && matchesQuery(r.queryBody,probe))) &&
+        rules.every(r=>!!r.queryBody && r.origin===new URL(lookup.start).origin && r.path===path)
+    }
     const operation=value.required.find(g=>g.type==='browser' && g.operation)
     if (all.some(g=>g.type==='browser' && g.operation) || rules.some(r=>r.viaBrowser)) {
       if (!operation || operation.type!=='browser' || operation.mode!=='interactive' ||
@@ -364,7 +378,7 @@ export function covers(previous:Grant[], next:Grant): boolean {
     const rules = previous.flatMap(p => p.type === next.type ? p.rules : [])
     return next.rules.every(rule => rule.methods.every(method => rules.some(old =>
       rule.adapterRoute===old.adapterRoute && JSON.stringify(rule.adapter)===JSON.stringify(old.adapter) &&
-      JSON.stringify(rule.viaBrowser)===JSON.stringify(old.viaBrowser) && JSON.stringify(rule.hostApi)===JSON.stringify(old.hostApi) && JSON.stringify(rule.oauth)===JSON.stringify(old.oauth) && rule.sessionFrom===old.sessionFrom && rule.shareWith===old.shareWith &&
+      JSON.stringify(rule.queryBody)===JSON.stringify(old.queryBody) && JSON.stringify(rule.viaBrowser)===JSON.stringify(old.viaBrowser) && JSON.stringify(rule.hostApi)===JSON.stringify(old.hostApi) && JSON.stringify(rule.oauth)===JSON.stringify(old.oauth) && rule.sessionFrom===old.sessionFrom && rule.shareWith===old.shareWith &&
       (!rule.duplex || old.duplex) && old.handler === rule.handler && (!rule.bearer || old.bearer === rule.bearer) && old.origin === rule.origin && old.local === rule.local && old.path === rule.path &&
       old.xml===rule.xml && JSON.stringify(old.navigation)===JSON.stringify(rule.navigation) &&
       (rule.maxPosts??1)<=(old.maxPosts??1) && subset(rule.incoming??['GET'],old.incoming??['GET']) && rule.form===old.form && subset(rule.headers??[],old.headers??[]) && old.methods.includes(method) && subset(rule.query, old.query))))
@@ -373,7 +387,7 @@ export function covers(previous:Grant[], next:Grant): boolean {
     switch (next.type) {
       case 'filesystem': return old.type === next.type && next.root === old.root && (!old.contractOnly || !!next.contractOnly) && (!next.listing || !!old.listing) && (!next.clientCreate || !!old.clientCreate) && (!next.clientModify || !!old.clientModify) &&
         (old.mode === 'read-write' || next.mode === 'read')
-      case 'browser': return old.type === next.type && next.mode === old.mode && next.start === old.start && old.complete === next.complete && old.sessionCookie === next.sessionCookie && JSON.stringify(old.operation)===JSON.stringify(next.operation) && JSON.stringify(old.sessionCheck)===JSON.stringify(next.sessionCheck) && JSON.stringify(old.oidc)===JSON.stringify(next.oidc)
+      case 'browser': return old.type === next.type && next.mode === old.mode && next.start === old.start && old.complete === next.complete && old.sessionCookie === next.sessionCookie && JSON.stringify(old.sessionQuery)===JSON.stringify(next.sessionQuery) && JSON.stringify(old.operation)===JSON.stringify(next.operation) && JSON.stringify(old.sessionCheck)===JSON.stringify(next.sessionCheck) && JSON.stringify(old.oidc)===JSON.stringify(next.oidc)
       case 'program': return old.type === next.type && next.name === old.name &&
         next.repository === old.repository && next.background === old.background && subset(next.actions, old.actions)
       case 'secrets.read': return old.type === next.type && next.name === old.name

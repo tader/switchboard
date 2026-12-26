@@ -14,7 +14,7 @@ const request=z.strictObject({
 // The host selects one complete rule. Never combine header permissions across
 // destinations or use broad transport grants to satisfy a worker request.
 export function workerNetwork(grants:Grant[], send=approvedRequest, incoming='GET', linked?:ReturnType<typeof linkedSession>) {
-  const rules=grants.flatMap(g=>g.type==='network.http'?g.rules.filter(r=>r.handler==='request' && !r.viaBrowser && !r.shareWith && (r.incoming??['GET']).some(m=>m===incoming)):[])
+  const rules=grants.flatMap(g=>g.type==='network.http'?g.rules.filter(r=>r.handler==='request' && !r.queryBody && !r.viaBrowser && !r.shareWith && (r.incoming??['GET']).some(m=>m===incoming)):[])
   if (!rules.length) return
   const scoped=rules.some(r=>r.sessionFrom)
   // Page reads may prepare a write. They cannot authorize a mutation by themselves.

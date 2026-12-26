@@ -325,6 +325,23 @@ For interactive OpenID Connect sites using session storage, a browser permission
 
 The server stores the selected cookie session in encrypted connection credentials. Only explicit `network.http` rules on the same HTTPS origin can receive that cookie. A browser grant alone provides no direct request access. The isolated code receives neither browser controls nor the cookie through its API. Review the allowed endpoints carefully because a server can echo credentials in a response.
 
+### Looking up a collection after browser sign-in
+
+For a read-only JSON lookup that requires a POST, use a required interactive browser with an exact `complete` path and a `sessionQuery`. The host checks access using a fixed request. A successful response proves access to that collection only. It does not identify a person or create a reusable account.
+
+```json
+{
+  "path": "/find",
+  "cookies": ["sid"],
+  "probe": {"mode": "find", "term": "", "limit": 5},
+  "result": "rows"
+}
+```
+
+All `network.http` rules must use the same sign-in origin and lookup path, `handler: "request"`, `methods: ["POST"]` and an explicit `incoming` list. At least one required rule must permit the probe. For example, `"queryBody": {"mode":"find", "term":{"text":64}, "limit":5}` requires exactly those three fields. Scalars match exactly. A text field accepts up to the specified length. A field declared as `{"digits":true,"prefix":"item-"}` accepts its fixed prefix, 1–32 digits and any specified fixed suffix. Review the endpoint and allowed inputs to ensure the lookup cannot make changes.
+
+The worker sends JSON to the relative path. The host supplies only the named secure host-only root cookies and returns just the named result field, a map of string values. Redirects, extra fields in the request, unrecognized bodies and ambiguous permission matches are denied. A rule permits one request per invocation unless `maxPosts` specifies another limit.
+
 ### Using a separate browser for operations
 
 For services with a session-bound request header, set `complete` and an `operation` on a required interactive browser permission. For example, the following configuration checks the signed-in account on a dashboard.

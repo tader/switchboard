@@ -26,6 +26,13 @@ test('review renders distinct browser, program, API and unrestricted warnings', 
   const route=render({type:'network.http',rules:[{origin:'https://example.invalid',path:'/change',
     incoming:['POST'],handler:'request',methods:['PATCH'],query:[],viaBrowser:{incomingPath:'/commit/{uuid}'}}]});
   assert.match(route,/temporary browser session only for .commit.\{uuid\}/);
+  const lookup=render({type:'browser',mode:'interactive',start:'https://example.invalid/login',
+    sessionQuery:{cookies:['sid'],path:'/find',probe:{mode:'find'},result:'entries'}});
+  for (const phrase of ['sid','/find','mode','entries','without establishing account identity'])
+    assert.ok(lookup.includes(phrase),phrase);
+  const fields=render({type:'network.http',rules:[{origin:'https://example.invalid',path:'/find',
+    incoming:['GET'],handler:'request',methods:['POST'],query:[],queryBody:{mode:'find',term:{text:64}}}]});
+  for (const phrase of ['lookup fields','mode','term','64']) assert.ok(fields.includes(phrase),phrase);
   const program = render({ type: 'program', name: 'sample', repository: 'example/tool', actions: ['inspect'] });
   for (const phrase of ['example/tool', 'inspect', 'server account', 'Separate host approval', 'after revocation'])
     assert.ok(program.includes(phrase));
