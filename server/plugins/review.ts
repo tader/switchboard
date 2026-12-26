@@ -23,6 +23,8 @@ function show(grants:Grant[]) {
     if (grant.type==='filesystem' && grant.clientModify)
       console.log('Clients can replace and permanently delete existing files with separate host and owner approval.')
     if (grant.type==='network.http') {
+      if (grant.formLogin)
+        console.log('The host sends the username, password and generated code to the approved issuer. The owner can store both factors on this instance. Verify the issuer, relay, routes and account check.')
       if (grant.rules.some(rule=>rule.hostApi))
         console.log('The host sends authenticated requests to the approved API path and all descendants with any query. Check the upload origin, reference, OAuth endpoints and scopes above.')
       if (grant.rules.some(rule=>rule.oauth))
@@ -32,7 +34,7 @@ function show(grants:Grant[]) {
       if (grant.rules.some(rule=>rule.duplex))
         console.log('Clients can send arbitrary WebSocket commands, including changes to data, if the owner enables the relay.')
       if (grant.rules.some(rule=>rule.shareWith || rule.sessionFrom))
-        console.log('A linked connection can use a browser session for the specified GET. The endpoint may echo credentials.')
+        console.log('A linked connection can use a session for the approved routes. The endpoint may echo credentials.')
       if (grant.rules.some(rule=>rule.handler==='watch'))
         console.log('With owner approval, the plugin processes live messages in the background during subscriptions and the 15-minute idle period.')
       if (grant.rules.some(rule=>rule.handler==='collect'))

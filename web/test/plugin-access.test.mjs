@@ -17,9 +17,34 @@ test('review renders distinct browser, program, API and unrestricted warnings', 
   const browser = render({ type: 'browser', mode: 'interactive', start: 'https://login.example.org/' });
   assert.match(browser, /Redirects and page resources.*local network.*localhost/);
   assert.doesNotMatch(browser, /server account/);
+  const operation = render({ type:'browser', mode:'interactive', start:'https://example.invalid/login',
+    operation:{ page:'/dashboard', cookies:['sid'], localStorage:['selection'], subject:['viewer.id'],
+      identity:{path:'/members/{subject}',id:'member.id',label:['member.name']},
+      headers:[{name:'x-check',fields:['request.check']}] } });
+  for (const phrase of ['temporary browser','/dashboard','sid','selection','viewer.id','/members/{subject}','x-check','request.check'])
+    assert.ok(operation.includes(phrase),phrase);
+  const route=render({type:'network.http',rules:[{origin:'https://example.invalid',path:'/change',
+    incoming:['POST'],handler:'request',methods:['PATCH'],query:[],viaBrowser:{incomingPath:'/commit/{uuid}'}}]});
+  assert.match(route,/temporary browser session only for .commit.\{uuid\}/);
+  const lookup=render({type:'browser',mode:'interactive',start:'https://example.invalid/login',
+    sessionQuery:{cookies:['sid'],path:'/find',probe:{mode:'find'},result:'entries'}});
+  for (const phrase of ['sid','/find','mode','entries','without establishing account identity'])
+    assert.ok(lookup.includes(phrase),phrase);
+  const fields=render({type:'network.http',rules:[{origin:'https://example.invalid',path:'/find',
+    incoming:['GET'],handler:'request',methods:['POST'],query:[],queryBody:{mode:'find',term:{text:64}}}]});
+  for (const phrase of ['lookup fields','mode','term','64']) assert.ok(fields.includes(phrase),phrase);
   const program = render({ type: 'program', name: 'sample', repository: 'example/tool', actions: ['inspect'] });
   for (const phrase of ['example/tool', 'inspect', 'server account', 'Separate host approval', 'after revocation'])
     assert.ok(program.includes(phrase));
+  const scoped = render({type:'network.http',rules:[{
+    origin:'https://example.org',path:'/items/',methods:['GET'],query:[],adapterRoute:'prefix',
+    adapter:{tenant:'site',methods:[{id:'sample',name:'Login',fields:[{key:'code'}]}],
+      credentials:['key'],headers:['authorization'],requests:[{
+        url:'https://example.org/signin',methods:['POST'],location:true,cookies:true,
+      }]},
+  }]});
+  for (const phrase of ['one subdomain','read these sign-in fields','Login · code','Credentials · key',
+    'POST https://example.org/signin','Read cookies','Read redirects','all paths below it']) assert.ok(scoped.includes(phrase));
   const api = render({ type: 'network.http', rules: [{
     methods: ['GET'], origin: 'https://api.example.org', path: '/items', query: [], local: false,
     hostApi: {identityOrigin: 'https://identity.example.org', identityPath: '/me',
@@ -36,6 +61,12 @@ test('review renders distinct browser, program, API and unrestricted warnings', 
   }]});
   for (const phrase of ['with XML','Review XML request template','A read can send one POST','&lt;select&gt;','integer'])
     assert.ok(xml.includes(phrase),phrase);
+  const form=render({type:'network.http',rules:[],formLogin:{
+    origin:'https://example.org',issuer:'https://identity.example.org',relay:'https://relay.example.org',
+    sessionCookie:'sample',sessionCheck:{path:'/profile'},
+  }});
+  for (const phrase of ['both factors','identity.example.org','relay.example.org','example.org/profile','setup key','sample'])
+    assert.ok(form.includes(phrase),phrase);
   const unrestricted = renderToStaticMarkup(createElement(UnrestrictedNotice));
   for (const phrase of ['all credentials', 'local networks', 'start other programs', 'dependency', 'independent processes'])
     assert.ok(unrestricted.includes(phrase));

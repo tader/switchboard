@@ -154,6 +154,49 @@ For fixed access levels, set `signIn.scopes` to the required common scopes and a
 
 Leave plugin settings, dependencies, other grants and optional features out of this manifest. Review the API, upload and authentication origins carefully. Changes to the source or rule require new connections and fresh OAuth settings. Revoke old tokens at the provider when replacing connections.
 
+### Isolated authentication adapters
+
+Use an authentication adapter when a service needs a custom sign-in and header format. The plugin can read the connection’s sign-in fields, login responses and saved session. Only approve this for a trusted plugin. Switchboard runs each step in a new isolated process, checks each login request and sends authorized client requests itself. The plugin sees the client method and URL path. It receives no client body, query or API response.
+
+Declare two required grants in order. The first is `network.http` with the adapter on the first API rule. The second is `secrets.read` with the name `session`. Put optional API routes in separate `network.http` grants. The administrator approves the available routes and the connection owner enables the optional ones.
+
+```json
+{
+  "version": 1,
+  "required": [
+    {
+      "type": "network.http",
+      "rules": [{
+        "origin": "https://api.example.org",
+        "path": "/items/",
+        "methods": ["GET"],
+        "adapterRoute": "prefix",
+        "adapter": {
+          "base": "/items/",
+          "headers": ["authorization"],
+          "credentials": ["access", "renewal"],
+          "config": [],
+          "requests": [{"url": "https://login.example.org/session", "methods": ["POST"]}],
+          "methods": [{
+            "id": "direct", "name": "Connect",
+            "fields": [{"key": "code", "label": "Code", "type": "secret", "required": true}]
+          }]
+        }
+      }]
+    },
+    {"type": "secrets.read", "name": "session"}
+  ]
+}
+```
+
+All API rules must share the HTTPS origin and stay under `base`. Use `prefix` for a directory and its descendants with arbitrary queries, or `exact` for a single path without query parameters. Exact paths also accept the numeric `{id}` and alphanumeric `{slug}` segments described below. Use `{slugs}` for up to 32 comma-separated slugs. Write bodies use JSON. For a service hosted on customer subdomains, set `tenant` to a required text field name. Set the origin and every login URL to the parent domain. The connection owner picks one subdomain, which replaces that domain for all calls. Store the full selected origin under that config field and in `credentials.origin`.
+
+During sign-in and renewal, use `ctx.http.fetch` only for the exact HTTPS URLs and methods under `requests`. Each entry can list allowed `headers` and `query` names. Submit a serialized JSON object or a URL-encoded string for an endpoint marked `form: true`. The host sets the content type. Use `cookies: true` to receive Set-Cookie fields and `location: true` to read Location. Redirects require a new approved call. Responses are limited to 256 KiB. Failures expose the status without the upstream body.
+
+Return the service name from `describe`. For `connect` the worker receives `methodId`, `config` and active `features`. Return `{account: {id, label}, config, credentials}` using only the listed keys. Keep secrets out of the account and public config. For `authorize`, use the supplied session, config, method, URL and `force` flag. Return `{headers}` with only approved names. Include replacement `credentials` when renewing. Return `{reauthenticationRequired: true}` when the user must sign in again.
+
+A method with `redirect: true` uses `adapter.oauth.authorizeUrl` and `tokenUrl`. The initial `connect` step has no network access or secret fields. Return `{redirect, pending}` using the supplied state and callback URL. The `callback` step receives the returned parameters. Configure the application in plugin settings. The host can add its client secret to an authorization-code or refresh exchange at the exact reviewed form POST endpoint. Browser navigation is outside the network filter.
+
 ### OAuth sign-in and reuse
 
 Register the Switchboard callback URL with the provider. Use the authorization code flow with PKCE. The plugin must declare a single required `network.http` grant with one or more HTTPS rules and no optional features. For example, the following rule allows the plugin to retrieve a page of items.
@@ -282,6 +325,49 @@ For interactive OpenID Connect sites using session storage, a browser permission
 
 The server stores the selected cookie session in encrypted connection credentials. Only explicit `network.http` rules on the same HTTPS origin can receive that cookie. A browser grant alone provides no direct request access. The isolated code receives neither browser controls nor the cookie through its API. Review the allowed endpoints carefully because a server can echo credentials in a response.
 
+### Looking up a collection after browser sign-in
+
+For a read-only JSON lookup that requires a POST, use a required interactive browser with an exact `complete` path and a `sessionQuery`. The host checks access using a fixed request. A successful response proves access to that collection only. It does not identify a person or create a reusable account.
+
+```json
+{
+  "path": "/find",
+  "cookies": ["sid"],
+  "probe": {"mode": "find", "term": "", "limit": 5},
+  "result": "rows"
+}
+```
+
+All `network.http` rules must use the same sign-in origin and lookup path, `handler: "request"`, `methods: ["POST"]` and an explicit `incoming` list. At least one required rule must permit the probe. For example, `"queryBody": {"mode":"find", "term":{"text":64}, "limit":5}` requires exactly those three fields. Scalars match exactly. A text field accepts up to the specified length. A field declared as `{"digits":true,"prefix":"item-"}` accepts its fixed prefix, 1–32 digits and any specified fixed suffix. Review the endpoint and allowed inputs to ensure the lookup cannot make changes.
+
+The worker sends JSON to the relative path. The host supplies only the named secure host-only root cookies and returns just the named result field, a map of string values. Redirects, extra fields in the request, unrecognized bodies and ambiguous permission matches are denied. A rule permits one request per invocation unless `maxPosts` specifies another limit.
+
+### Using a separate browser for operations
+
+For services with a session-bound request header, set `complete` and an `operation` on a required interactive browser permission. For example, the following configuration checks the signed-in account on a dashboard.
+
+```json
+{
+  "page": "/dashboard",
+  "cookies": ["sid"],
+  "subject": ["viewer.id"],
+  "identity": {
+    "path": "/members/{subject}",
+    "id": "member.id",
+    "label": ["member.name"]
+  },
+  "headers": [{"name": "x-check", "fields": ["request.check"]}]
+}
+```
+
+Switchboard copies only the listed secure, host-only root cookies. If the page needs specific local storage values, list their keys in `localStorage`. The host stores the selected state with the encrypted connection credentials. A temporary browser loads the exact HTTPS page at sign-in and before the first approved network request in each invocation. It runs inline scripts only. External scripts, frames, form submissions and page-initiated network requests are blocked.
+
+The dotted names in `subject` and `headers[].fields` are ordered alternatives for reading string properties on the page. A header can specify a `path` prefix. The host checks the subject against the JSON field named by `identity.id` and selects a display name from `identity.label`. To exclude anonymous sessions, add `identity.reject` with a `field` and `value`. A missing field or a matching value fails that check.
+
+Use only same-origin `network.http` request rules with `incoming` and `viaBrowser`, plus optional connection storage. A read rule can use `"viaBrowser": {}`. For POST or PATCH, add an exact client path such as `"viaBrowser": {"incomingPath":"/changes/{uuid}"}`. The placeholder matches a lowercase UUID. A client GET can initiate a POST only for a named read operation with a `singleItem` check such as `{"key":"operation","value":"search"}`. This requires a one-element JSON array with the specified discriminator. Verify that every permitted payload is safe for that endpoint.
+
+The worker receives `linked.origin`, `linked.account.id` and `linked.operation.page` and uses relative paths in `ctx.http.fetch`. It cannot set headers, follow redirects or control the browser. Review endpoints carefully because the plugin can read successful responses. A change to the operation settings or effective routes invalidates the old connection boundary.
+
 ### Sharing one browser session endpoint
 
 On the browser service, add `"shareWith": "reader"` to a GET rule on the sign-in origin. On the receiving service, use `"sessionFrom": "login"` on the same rule. Replace `reader` and `login` with the receiving and signing-in plugin IDs. Both rules must use the same HTTPS origin, exact path and network zone. Omit query parameters, bearer tokens and handler scopes. The receiving plugin can declare only this single required rule and no optional features.
@@ -301,6 +387,14 @@ For a worker that processes several authenticated pages, declare `handler: "requ
 The browser connection owner approves each shared route separately. The receiving connection can select a subset through optional features. Switchboard checks all selected routes at connection time and checks the source again before sending requests. Changing the selection requires reconnecting. The worker receives the origin and any linked account ID and label in `args.linked`. It can read page content, including any credentials echoed by the server.
 
 Use a relative path such as `ctx.http.fetch('/items?offset=2')`. GET redirects can only lead to another approved GET route on the same origin. POST redirects are rejected. By default only non-GET client operations can trigger POST requests. A POST route allows one submission per operation by default. For batch operations set `maxPosts` on both sides to a value from 1 to 100. An operation can submit at most 100 ordinary POST requests across all linked routes. Concurrent operations on the same linked account return HTTP 409. After an interrupted operation verify what the service saved before retrying.
+
+#### Host-managed HTTP sign-in
+
+A linked session provider can offer an optional `network.http` grant with an empty `rules` array and a `formLogin` object. Put this grant in its own feature. Use separate optional features for browser sign-in and background browser renewal. Approve at least one sign-in method. The connection owner chooses one method and approves each shared route.
+
+The host follows up to 24 steps over HTTPS. It can read pages on the approved `origin`, `issuer` and optional `relay`. The service starts at `start`. Cookies are isolated by origin. The host submits the username, password and a six-digit authenticator code only to the issuer, once each, in that order. Each POST challenge declares a `kind` of `username`, `password` or `code`, an allowed `path`, and input names in `fields`. Optionally require a `formId` and hidden field names in `required`. Set `verificationField` to the hidden anti-forgery field. Return forms must contain a named field in `returns.fields` and target a path in `returns.service` or `returns.relay`. A path ending in a slash includes descendants. Check those destinations and path scopes before approval.
+
+Use `sessionCookie` and `sessionCheck` as for browser identity checks. Switchboard sends the account page to the isolated identification function. Sign-in forms, the setup key and cookie jar remain on the host. A linked endpoint may echo credentials. Choosing automatic sign-in stores the password and setup key together in the encrypted credentials on the instance. Anyone who obtains both can sign in as the account owner. Without that choice, supply both factors again on reconnect.
 
 #### Linked XML requests
 
@@ -517,7 +611,19 @@ The command keeps the connection ID and stored tokens. Shared credentials, activ
 
 For a browser connection with an existing local profile and verified account ID, the reviewed file can use a `browser` section with the approved package `digest`, original `method`, exact HTTPS `origin`, saved session field `bundle` and its `format`. This requires a matching server approval and a compatible session containing the account and named cookies. The command keeps the original profile and stores the previous encrypted data with the connection until replacement or deletion. It cannot verify a session online. Reconnect with the original account to enable sharing or background renewal. No other plugin receives access during migration.
 
+For an optional browser method, include its approved `feature` name in the `browser` section. To retain an existing password and authenticator setup key, use a `form` section instead. Alongside the package digest, method, origin, bundle, format and feature, pin the original `issuer`, any `relay`, the name of the credential object in `login` and the name of its authenticator key field in `setupKey`. Supply field names only. Never put passwords, setup keys or cookies in the policy file. The original login object must contain `username` and `password`. Switchboard checks the saved username, account, server and cookie names. No network request is made during conversion. Reconnect and explicitly approve the issuer before using the retained factors. Automatic sign-in and linked routes stay off until approved by the owner.
+
+For a service that uses a temporary browser for operations, the offline migration also needs an encrypted snapshot prepared by a separately reviewed converter. Use the converter supplied for the exact old and new formats. The review binds the snapshot to the original connection, owner scope, server, page, subject and new package digest. Check the cookie names, local storage keys and record count. Existing records must match the complete snapshot or the migration stops. If interrupted, retry with the same snapshot. Keep the backup until the original account and outstanding operations have been verified. Optional permissions remain disabled.
+
+To keep a local linked connection, migrate its sign-in connection first. Have the owner reconnect and explicitly approve each shared route. Stop the instance again. In the linked plugin’s transition file, the `linked` section pins its `digest`, original `method`, session `format`, `origin`, exact `pagePath` (omit it when both plugins use a fixed path), original configuration field for the source ID (`reference`), and the source plugin’s `provider` ID, `providerPath` and `providerDigest`. Both packages must be from the same repository and commit. Check the original `access` level against the reviewed `features` array. Use an empty array for `read`. Other levels require matching feature names in increasing order through the previous level. Use this only when each level grants exactly the same operations as before. Check every route in the preview. Switchboard retains the original connection ID and binds it to the same owner, account and specific source connection. Only the encrypted recovery snapshot retains the old cookie copy.
+
 For delegated connections use `"methods":["service-account"]` only after verifying that each previous access level corresponds to the same scope in the new declaration. The tool matches `readonly` or `full` to one unambiguous choice and verifies the stored subject and issuer. It cannot infer previous scopes from a private key. Compare the selected scope and token URL in the preview with the previous configuration.
+
+#### Transfer a session to an isolated authentication adapter
+
+Get the connection owner’s consent before sharing stored credentials with an adapter. Use the same offline procedure and independently verify the adapter code, credential keys and destinations first. Replace `methods` in the transition file with `adapter`. Supply the reviewed package SHA-256 `digest`, old `method`, exact HTTPS API origin as `target`, and the approved arrays of `credentials` and `config` keys. Check the contents of any nested values. For a redirect method, set `application` to true to preserve compatible client settings. Check the token endpoint before proceeding.
+
+Use `options: []` to leave all optional routes off. A mapping such as `{"feature":"edit","enabledBy":"allowEdit"}` in this list can preserve an existing user choice if the old config value was true and the administrator approved that option. Check the preview for each connection. An unexpected credential key, tenant or package digest blocks the transfer.
 
 #### Transfer a sign-in to an isolated worker
 

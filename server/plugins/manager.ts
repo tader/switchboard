@@ -306,7 +306,7 @@ class PluginManager {
         const ctx = this.context(p);
         return setup(ctx);
       };
-      const pending = Promise.resolve(isolated ? isolatedInstance(p,kind=>this.log(p,'warn','Denied isolated operation: '+kind),dep=>this.plugins.get(dep)?.instance,this.oauthSecret(p),this.hostSetting(p,0)) : legacy()).then((value) => {
+      const pending = Promise.resolve(isolated ? isolatedInstance(p,kind=>this.log(p,'warn','Denied isolated operation: '+kind),dep=>this.plugins.get(dep)?.instance,this.oauthSecret(p),this.hostSetting(p,0),this.hostOffline(p)) : legacy()).then((value) => {
         candidate = value ?? {};
         // A timeout does not cancel the factory. Dispose a late result instead
         // of leaving its helpers, listeners and locks outside manager ownership.
@@ -593,6 +593,11 @@ class PluginManager {
     return typeof value === 'string' && value ? value : undefined;
   }
 
+  private hostOffline(p: PluginRecord) {
+    const field = hostFields(p)[2];
+    return !!field && this.storedSettings(p.id)[field.key] === true;
+  }
+
   private oauthSecret(p: PluginRecord): string | undefined {
     const field = oauthSetting(p);
     if (!field) return this.hostSetting(p,1);
@@ -640,6 +645,10 @@ class PluginManager {
     const host = hostFields(p);
     for (const f of host) {
       const value = values[f.key];
+      if (f.type === 'boolean') {
+        if (value != null && typeof value !== 'boolean') throw badRequest('Invalid OAuth setting');
+        continue;
+      }
       if (value != null && (typeof value !== 'string' || value.length > 4096 ||
           (f.type !== 'secret' && value && !/^[a-zA-Z0-9._~-]{1,256}$/.test(value)))) throw badRequest('Invalid OAuth setting');
     }
@@ -800,6 +809,9 @@ export function validateManifest(m: PluginManifest, builtin = false) {
   if (m.permissions?.required.some(g => g.type === 'network.http' && g.rules.some(r => r.hostApi)) &&
       (m.settings?.length || m.dependencies?.length || m.apiReference || m.contractDependencies?.length))
     throw badRequest('Host APIs use only host-managed settings and references');
+  if (m.permissions?.required.some(g => g.type === 'network.http' && g.rules.some(r => r.adapter)) &&
+      (m.settings?.length || m.dependencies?.length || m.contractDependencies?.length))
+    throw badRequest('Isolated authentication cannot be combined with dependencies or plugin settings');
   if (m.settings) {
     validateFields(m.settings, 'settings');
     if (m.settings.some(field => typeof field.key !== 'string' || field.key.startsWith(oauthPrefix)))

@@ -105,6 +105,16 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
         <p>Redirects and page resources can reach the internet and local network, including localhost, even without network permissions.</p>
         {grant.complete && <p>Return path {grant.complete}</p>}
         {grant.oidc && <p>Share the ID and refresh tokens with this plugin as {grant.oidc.secret} for issuer {grant.oidc.issuer} and client IDs {grant.oidc.clientIds.join(', ')}. The plugin can retain copies.</p>}
+        {grant.sessionQuery && <>
+          <p>Use {grant.sessionQuery.cookies.join(', ')} for lookups at POST {grant.sessionQuery.path}. A lookup verifies access without establishing account identity.</p>
+          <p>Check access with <code>{JSON.stringify(grant.sessionQuery.probe)}</code>. The plugin can read the {grant.sessionQuery.result} collection.</p>
+        </>}
+        {grant.operation && <>
+          <p>Use a separate temporary browser at {grant.operation.page}. Switchboard checks the account at GET {grant.operation.identity.path}. The plugin receives the account ID and approved responses.</p>
+          <p>Copy cookies {grant.operation.cookies.join(', ')}{grant.operation.localStorage?.length ? ' and local storage entries '+grant.operation.localStorage.join(', ') : ''} from this site.</p>
+          <p>Read the account from {grant.operation.subject.join(' or ')}. Compare it with {grant.operation.identity.id} and display {grant.operation.identity.label.join(' or ')}.</p>
+          {grant.operation.headers.map(h=><p key={h.name}>Send {h.fields.join(' or ')} as {h.name}{h.path?' on paths beginning with '+h.path:''}.</p>)}
+        </>}
         {grant.sessionCheck && <p>Switchboard sends a session check to GET {grant.start && new URL(grant.start).origin}{grant.sessionCheck.path}. The plugin reads the response to identify the account. Cookie scope starts at {grant.sessionCheck.cookiePath}.{grant.sessionCheck.extraCookies?.length ? ' Additional cookies include '+grant.sessionCheck.extraCookies.join(', ')+'.' : ''}</p>}
         {grant.sessionCookie && <p>Switchboard can send the {grant.sessionCookie} cookie to approved HTTPS paths on the same origin.</p>}
       </div>}
@@ -112,6 +122,15 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
       {grant.type === 'network.connect' && <strong>Internet access to a server chosen per connection, including all paths and methods.</strong>}
       {grant.type === 'network.local' && <strong>Local network access including localhost, all paths and methods on the chosen server.</strong>}
       {grant.type === 'storage' && <p>Own storage per connection. Persistent data is backed up. Private data stays on this device. Cache may be cleared.</p>}
+      {grant.formLogin && <div className="space-y-1">
+        <strong>HTTP sign-in with a password and authenticator code</strong>
+        <p>Switchboard sends both factors to {grant.formLogin.issuer}. The connection owner can store the password and authenticator setup key together for automatic sign-in.</p>
+        <p>Sign-in can load pages on {grant.formLogin.origin}, {grant.formLogin.issuer}{grant.formLogin.relay && ' and '+grant.formLogin.relay}. The plugin reads the account page at {grant.formLogin.origin}{grant.formLogin.sessionCheck.path}.</p>
+        <details>
+          <summary className="cursor-pointer">Review sign-in destinations, form fields and cookies</summary>
+          <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all">{JSON.stringify(grant.formLogin,null,2)}</pre>
+        </details>
+      </div>}
       {grant.rules?.map((rule, j) => <div key={j} className="mt-1">
         <span className="font-medium">{rule.local ? 'Local network' : 'Internet'}</span>
         <code className="block">{rule.methods.join(', ')} {rule.origin}{rule.path}</code>
@@ -123,6 +142,22 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
             <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all">{JSON.stringify(rule.navigation,null,2)}</pre>
           </details>
         </div>}
+        {rule.adapterRoute && <p>Authenticated client requests {rule.adapterRoute==='prefix'?'to this path and all paths below it, with any query.':'to this path only, without query parameters.'}</p>}
+        {rule.adapterRoute && rule.path.includes('{slugs}') && <p>Each list can contain up to 32 comma-separated identifiers.</p>}
+        {rule.adapter && <div className="space-y-1">
+          {rule.adapter.tenant && <strong>Each connection selects one subdomain of {new URL(rule.origin).hostname} for all API and sign-in requests.</strong>}
+          <p>The isolated plugin can read these sign-in fields and stored credentials.</p>
+          {rule.adapter.methods.map(m=><p key={m.id}>{m.name} · {m.fields.map(f=>f.key).join(', ')}</p>)}
+          <p>Credentials · {rule.adapter.credentials.join(', ')}</p>
+          <p>Request headers · {rule.adapter.headers.join(', ')}</p>
+          <p>During sign-in and renewal, the plugin can call these addresses and read their responses.</p>
+          {rule.adapter.requests.map(r=><p key={r.url}><code>{r.methods.join(', ')} {r.url}</code>
+            {r.query?.length?' · Query '+r.query.join(', '):''}{r.headers?.length?' · Headers '+r.headers.join(', '):''}
+            {r.cookies?' · Read cookies':''}{r.location?' · Read redirects':''}</p>)}
+          {rule.adapter.oauth && <p>Open <code>{rule.adapter.oauth.authorizeUrl}</code> in your browser. Switchboard can add the client secret to requests to <code>{rule.adapter.oauth.tokenUrl}</code>.</p>}
+        </div>}
+        {rule.queryBody && <p>Only these lookup fields are allowed. <code>{JSON.stringify(rule.queryBody)}</code> Text limits are in characters. Numeric fields accept 1 to 32 digits between any specified prefix and suffix.</p>}
+        {rule.viaBrowser && <p>Use the temporary browser session{rule.viaBrowser.incomingPath?' only for '+rule.viaBrowser.incomingPath:''}.{rule.viaBrowser.singleItem?' Require one JSON item with '+rule.viaBrowser.singleItem.key+' set to '+rule.viaBrowser.singleItem.value+'.':''}</p>}
         {rule.hostApi && <div className="mt-2 space-y-3">
           <div className="space-y-1">Switchboard sends credentials to this path and all paths below it, with any query. The plugin cannot read credentials or responses.</div>
           <div className="space-y-1">
@@ -165,8 +200,8 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
           <p>Open <code>{rule.oauth.authorizeUrl}</code> in your browser.</p>
           <p>Exchange and refresh tokens with POST <code>{rule.oauth.tokenUrl}</code>. Send the access token to the route above and verify the account with GET <code>{rule.origin}{rule.oauth.identityPath}</code>. Only approve trusted endpoints.</p>
         </div>}
-        {rule.shareWith && <p>Allow {rule.shareWith} to use the browser session for the route above if the owner agrees. The receiving plugin can read the response.</p>}
-        {rule.sessionFrom && <p>Use a browser session from {rule.sessionFrom} for the route above. The owner chooses the connection. The endpoint may echo credentials.</p>}
+        {rule.shareWith && <p>Allow {rule.shareWith} to use the session for the route above if the owner agrees. The receiving plugin can read the response.</p>}
+        {rule.sessionFrom && <p>Use a session from {rule.sessionFrom} for the route above. The owner chooses the connection. The endpoint may echo credentials.</p>}
         {rule.duplex && <div className="space-y-1">Clients with access to this connection can send and receive arbitrary WebSocket messages at this address, including commands that change data.</div>}
         {rule.handler === 'collect' && <p>Check for updates in the background while a subscription is active or during a manual refresh.</p>}
         {rule.handler === 'watch' && <div className="space-y-1">Receive live messages in the background with owner approval. The plugin processes each message. Reception can continue for 15 minutes after activity ends.</div>}

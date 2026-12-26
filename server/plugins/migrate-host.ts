@@ -1,3 +1,5 @@
+import { binding as routeBinding, sameRoute, shareField } from './sandbox/session-link.ts';
+import { adapterPolicy } from './sandbox/auth-adapter.ts';
 // Offline only. The operator supplies an independently reviewed transition file.
 // Never read migration policy from a plugin, a catalog, or a request.
 import { readFileSync, lstatSync } from 'node:fs';
@@ -8,10 +10,12 @@ import { db, one, openCurrentDb, run } from '../db.ts';
 import { initKey, encrypt, decrypt, sha256 } from '../crypto.ts';
 import { lockInstance } from '../updates/instance-lock.ts';
 import { isolatedPackage } from './sandbox/approval.ts';
-import { browserBinding, validCookie } from './sandbox/browser.ts';
+import { browserBinding, formBinding, validCookie } from './sandbox/browser.ts';
 import { bindTenant, featureField, selectedGrants, workerBoundary } from './sandbox/permissions.ts';
 import { hostFields, hostService, serviceKey } from './sandbox/host-api.ts';
 import { validateManifest } from './manager.ts';
+import { validateOperationState } from './sandbox/operation-browser.ts';
+import { storageFor } from './sandbox/storage.ts';
 import { connectionStamp, recoveryKey } from './upgrade-settings.ts';
 
 const commit = z.string().regex(/^[0-9a-f]{40}$/);
@@ -20,16 +24,37 @@ const transition = z.strictObject({
   from: commit, to: commit, permissions: z.unknown(),
 });
 const name = z.string().regex(/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/);
+const sessionPin = z.strictObject({
+  digest: z.string().regex(/^[a-f0-9]{64}$/),
+  method: name,
+  origin: z.string().max(512),
+  bundle: name,
+  format: z.string().min(1).max(128),
+});
 const policy = z.union([
+  transition.extend({operation:z.strictObject({
+    digest:z.string().regex(/^[a-f0-9]{64}$/),method:name,origin:z.string().max(512),
+    pageField:name,scopeField:name,subjectField:name,snapshot:z.string().regex(/^[a-f0-9]{64}$/),
+  })}),
   transition.extend({
-    browser: z.strictObject({
-      digest: z.string().regex(/^[a-f0-9]{64}$/),
-      method: name,
-      origin: z.string().max(512),
-      bundle: name,
-      format: z.string().min(1).max(128),
+    adapter: z.strictObject({
+      digest:z.string().regex(/^[a-f0-9]{64}$/), method:name,
+      credentials:z.array(name).min(1), config:z.array(name),
+      target:z.string().url(),
+      options:z.array(z.strictObject({feature:name,enabledBy:name})),
+      application:z.literal(true).optional(),
     }),
   }),
+  transition.extend({linked:sessionPin.omit({bundle:true}).extend({
+    provider:z.string().regex(/^[a-z][a-z0-9-]{0,63}$/), providerPath:z.string().min(1),
+    providerDigest:sessionPin.shape.digest, reference:name, pagePath:z.string().min(2).max(512).optional(),
+    access:name, features:z.array(name).max(32),
+  })}),
+  transition.extend({browser:sessionPin.extend({feature:name.optional()})}),
+  transition.extend({form:sessionPin.extend({
+    feature:name, issuer:z.string().max(512), relay:z.string().max(512).optional(),
+    login:name, setupKey:name,
+  })}),
   transition.extend({ methods: z.array(z.enum(['token', 'oauth', 'device', 'app', 'service-account'])).min(1) }),
   transition.extend({
     worker: z.strictObject({
@@ -58,7 +83,7 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
   check(!pkg.review.requiresReview && pkg.previous?.digest === pkg.digest && !pkg.previous.unrestricted);
   const row = one(`SELECT * FROM connections WHERE id=? AND service_id=? AND status='ok'
     AND peer_id IS NULL AND credential_id IS NULL AND kind='http'`, id, pin.id);
-  check(row?.binding_revision && (!!row.browser_profile_id === ('browser' in pin)));
+  check(row?.binding_revision && (!!row.browser_profile_id === ('browser' in pin || 'operation' in pin)));
   check(!one('SELECT 1 FROM connection_policies WHERE connection_id=?', id));
   check(!one('SELECT 1 FROM connect_flows WHERE connection_id=?', id));
   const settings = decrypt(installed.settings_enc);
@@ -67,32 +92,224 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
   check(entry.source.repo.toLowerCase() === pin.repo && entry.source.path === pin.path && entry.source.commit === pin.from &&
     entry.destination.repo.toLowerCase() === pin.repo && entry.destination.path === pin.path &&
     entry.destination.commit === pin.to && entry.connections.includes(stamp));
-  if ('browser' in pin) {
-    const {digest,method,origin,bundle,format}=pin.browser;
+  if ('operation' in pin) {
+    const {digest,method,origin,pageField,scopeField,subjectField,snapshot}=pin.operation;
     check(digest===pkg.digest && row.method_id===method && !pkg.dependencies.length);
-    const endpoint=pkg.tenants?.find(raw=>new URL(raw).origin===origin);
-    check(pkg.declaration.tenant && endpoint);
-    const grants=bindTenant(pkg.declaration.required,origin,pkg.declaration.tenantPage?new URL(endpoint).pathname:undefined);
+    const grants=pkg.declaration.required;
     const login=grants.find(g=>g.type==='browser');
-    check(login?.mode==='interactive' && login.sessionCheck && login.sessionCookie && new URL(login.start).origin===origin);
+    check(login?.operation && new URL(login.start).origin===origin && grants.some(g=>g.type==='storage'));
     const profile=one('SELECT * FROM browser_profiles WHERE id=? AND user_id=?',row.browser_profile_id,row.user_id);
     check(profile && (!profile.legacy_plugin || profile.legacy_plugin===pin.id));
     const previous=decrypt(row.credentials_enc);
+    const subject=previous[subjectField],scope=previous[scopeField];
+    check(typeof subject==='string' && /^[a-zA-Z0-9_-]{1,96}$/.test(subject) && row.account_id===subject);
+    check(typeof scope==='string' && scope.length && scope.length<=128 && previous.origin===origin &&
+      typeof previous[pageField]==='string' && '/'+previous[pageField]===login.operation.page);
+    const {host,hostname}=new URL(origin);
+    const cookies=login.operation.cookies.map(name=>{
+      const choices=previous.state.cookies.filter((item:Record<string,unknown>)=>item.name===name &&
+        item.secure===true && item.domain===hostname && item.path==='/' && !item.partitionKey && !item.partitionKeyOpaque);
+      check(choices.length===1);
+      const [{value,expires}]=choices;
+      check(expires===-1 || (typeof expires==='number' && expires*1000>Date.now()));
+      return {name,value,...(expires===-1?{}:{expires})};
+    });
+    const stores=previous.state.origins.filter((item:Record<string,unknown>)=>item.origin===origin);
+    check(stores.length<=1);
+    const local=(stores[0]?.localStorage??[]).filter((item:Record<string,string>)=>login.operation!.localStorage?.includes(item.name))
+      .map((item:Record<string,string>)=>[item.name,item.value]);
+    const operation=validateOperationState(login.operation,{cookies,local,userAgent:previous.userAgent});
+    // A separately reviewed offline converter stages one encrypted snapshot. Never run plugin code here.
+    const folder=join(config.dataDir,'isolated-private');
+    check(lstatSync(folder).isDirectory());
+    const file=join(folder,'transition-'+snapshot);
+    const stat=lstatSync(file);
+    check(stat.isFile() && stat.nlink===1 && stat.size<=6*1024*1024);
+    const encrypted=readFileSync(file,'utf8');
+    check(sha256(encrypted)===snapshot);
+    const staged=decrypt(encrypted);
+    check(staged.stamp===stamp && staged.digest===digest && staged.scope===scope &&
+      staged.origin===origin && staged.subject===subject && staged.page===login.operation.page);
+    const commands=z.array(z.strictObject({op:z.literal('set'),key:z.string().min(1).max(256).regex(/^[^\0]+$/),
+      value:z.string().max(48*1024)})).min(1).max(128).parse(staged.commands);
+    check(new Set(commands.map(c=>c.key)).size===commands.length);
+    const binding=browserBinding(login),next='login-'+binding.slice(0,20);
+    const sourceBinding=sha256(pkg.identity),account=host+':'+subject;
+    const review=sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc,profile]));
+    if (apply!==undefined) {
+      check(db.isTransaction && apply===review);
+      const recovery={config:row.config_enc,credentials:row.credentials_enc};
+      const identity=JSON.stringify([pin.id,next,account,sourceBinding]);
+      check(run(`UPDATE connections SET method_id=?,account_id=?,config_enc=?,credentials_enc=?,policy_identity_enc=?,updated_at=?
+        WHERE id=? AND binding_revision=? AND method_id=?`,
+        next,account,encrypt({sourceBinding,workerBoundary:workerBoundary(pkg.identity,grants)}),
+        encrypt({session:{binding,operation,subject},recovery}),encrypt(identity),Date.now(),id,row.binding_revision,method).changes===1);
+      check(storageFor(config.dataDir,pkg.identity,row.user_id,id,true)({
+        type:'storage',area:'persistent',op:'batch',commands})===true);
+    }
+    return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,origin,review,
+      page:login.operation.page,records:commands.length,cookies:login.operation.cookies,localStorage:login.operation.localStorage};
+  }
+  if ('adapter' in pin) {
+    const {digest,method,credentials,config,target,options,application}=pin.adapter;
+    check(digest===pkg.digest && row.method_id===method && !pkg.dependencies.length);
+    const values=decrypt(row.config_enc)??{};
+    const session=decrypt(row.credentials_enc);
+    check(session && Object.keys(session).every(key=>credentials.includes(key)));
+    check(Object.keys(values).every(key=>config.includes(key)));
+    const fields=hostFields({id:pin.id,manifest,source});
+    if (application) {
+      check(fields.length===3);
+      for (const [index,key] of ['clientId','clientSecret','offlineAccess'].entries()) {
+        const value=entry.values[key];
+        const dest=fields[index].key;
+        check(settings[dest]===undefined || settings[dest]===value);
+        if (value===undefined) continue;
+        check(index===2 ? typeof value==='boolean' : typeof value==='string' && value.length<=4096 &&
+          (index!==0 || /^[A-Za-z0-9._~-]{1,256}$/.test(value)));
+        settings[dest]=value;
+      }
+    }
+    const clientId=fields.length ? settings[fields[0].key] : undefined;
+    const policy=adapterPolicy(pkg,clientId);
+    check(policy.choose(values)===target);
+    check(policy.adapter.methods.some(m=>m.id===method && !!m.redirect===!!application));
+    check(credentials.every(key=>policy.adapter.credentials.includes(key)) && config.every(key=>policy.adapter.config.includes(key)));
+    const features=options.filter(o=>values[o.enabledBy]===true).map(o=>o.feature);
+    check(features.every(feature=>pkg.previous?.features.includes(feature)));
+    const next=policy.bind(method,values,session,features,target);
+    const review=sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc,next]));
+    if (apply!==undefined) {
+      check(db.isTransaction && apply===review);
+      if (application) run('UPDATE plugins SET settings_enc=? WHERE id=?',encrypt(settings),pin.id);
+      check(run('UPDATE connections SET method_id=?,config_enc=?,policy_identity_enc=NULL,updated_at=? WHERE id=? AND binding_revision=?',
+        next.methodId,encrypt(next.config),Date.now(),id,row.binding_revision).changes===1);
+    }
+    return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,target,credentials,config,
+      application:!!application,grants:selectedGrants(pkg.declaration,features),review};
+  }
+  if ('linked' in pin) {
+    const {digest,method,origin,format,provider,providerPath,providerDigest,reference,pagePath,access,features}=pin.linked;
+    check(digest===pkg.digest && row.method_id===method && pkg.dependencies.length===1 && pkg.dependencies[0]===provider);
+    const endpoint=origin+(pagePath??'');
+    check(pkg.declaration.tenant && !!pkg.declaration.tenantPage===(pagePath!==undefined) &&
+      pkg.tenants?.includes(endpoint) && new URL(origin).origin===origin);
+    const previous=decrypt(row.credentials_enc);
+    const cfg=decrypt(row.config_enc);
+    const subject=previous?.user?.id;
+    check(previous?.format===format && previous.origin===origin && typeof subject==='string' && subject &&
+      row.account_id===new URL(origin).host+':'+subject && cfg?.access===access && cfg.pagePath===pagePath);
+    check(Object.keys(cfg).every(key=>[reference,'pagePath','access'].includes(key)) &&
+      Object.hasOwn(cfg,reference) && typeof cfg[reference]==='string');
+    // Keep a local owner-bound reference. Never resolve a name, peer or alternative account.
+    const parent=one(`SELECT * FROM connections WHERE id=? AND service_id=? AND user_id=? AND status='ok'
+      AND peer_id IS NULL AND credential_id IS NULL AND kind='http'`,cfg[reference],provider,row.user_id);
+    check(parent?.binding_revision && parent.account_id===row.account_id &&
+      !one('SELECT 1 FROM connect_flows WHERE connection_id=?',parent.id));
+    const sibling=join(config.dataDir,'plugins',provider);
+    check(lstatSync(sibling).isDirectory());
+    const siblingSource=JSON.parse(one('SELECT source FROM plugins WHERE id=? AND enabled=1',provider).source);
+    check(siblingSource.type==='github' && siblingSource.repo.toLowerCase()===pin.repo &&
+      siblingSource.path===providerPath && siblingSource.commit===pin.to);
+    const siblingManifest=JSON.parse(readFileSync(join(sibling,'plugin.json'),'utf8'));
+    validateManifest(siblingManifest);
+    check(siblingManifest.id===provider);
+    const auth=isolatedPackage(sibling,siblingManifest,siblingSource);
+    check(!auth.review.requiresReview && auth.previous?.digest===providerDigest && providerDigest===auth.digest &&
+      !auth.previous.unrestricted && auth.declaration.tenant && !!auth.declaration.tenantPage===(pagePath!==undefined) &&
+      auth.tenants?.includes(endpoint));
+    const values=decrypt(parent.config_enc);
+    const session=decrypt(parent.credentials_enc)?.session;
+    check(values?.origin===origin && values.sourceBinding===sha256(auth.identity) && session?.subject===subject);
+    const enabled=auth.declaration.optional.filter(o=>auth.previous!.features.includes(o.feature) &&
+      values[featureField(auth.identity,o)]===true).map(o=>o.feature);
+    const grants=bindTenant(selectedGrants(auth.declaration,enabled),origin,pagePath);
+    check(grants.some(g=>{
+      const key=g.type==='browser' && g.mode==='interactive'?browserBinding(g):
+        g.type==='network.http' && g.formLogin?formBinding(g.formLogin):undefined;
+      return key && key===session.binding && parent.method_id===(g.type==='browser'?'login-':'form-')+key.slice(0,20);
+    }));
+    const offers=grants.flatMap(g=>g.type==='network.http'?g.rules:[]);
+    // Only migrate a documented ordered access ladder. Its feature names must
+    // coincide with the old access values. Read access never enables options.
+    const level=access==='read'?-1:pkg.declaration.optional.findIndex(option=>option.feature===access);
+    check((access==='read' || level>=0) && features.length===level+1 &&
+      features.every((feature,i)=>pkg.declaration.optional[i].feature===feature));
+    const flags:Record<string,boolean>={};
+    for (const feature of features) {
+      const option=pkg.declaration.optional.find(o=>o.feature===feature);
+      check(option && pkg.previous.features.includes(feature));
+      flags[featureField(pkg.identity,option)]=true;
+    }
+    const selected=bindTenant(selectedGrants(pkg.declaration,features),origin,pagePath);
+    check(selected.every(g=>g.type==='network.http' && !g.formLogin));
+    const rules=selected.flatMap(g=>g.type==='network.http'?g.rules:[]);
+    check(rules.every(rule=>rule.origin===origin && rule.sessionFrom===provider && rule.handler==='request' &&
+      offers.some(offer=>offer.shareWith===pin.id && sameRoute(offer,rule) && values[shareField(offer)]===true)));
+    const next='linked-'+sha256(origin).slice(0,20);
+    const bound={sourceBinding:sha256(pkg.identity),origin,browserConnection:parent.id,
+      browserRevision:parent.binding_revision,browserRule:routeBinding(rules),...flags};
+    const review=sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc,auth.previous,connectionStamp(parent),bound]));
+    if (apply!==undefined) {
+      check(db.isTransaction && apply===review);
+      const recovery={config:row.config_enc,credentials:row.credentials_enc};
+      check(run(`UPDATE connections SET method_id=?,config_enc=?,credentials_enc=?,policy_identity_enc=NULL,updated_at=?
+        WHERE id=? AND binding_revision=? AND method_id=?`,
+        next,encrypt(bound),encrypt({recovery}),Date.now(),id,row.binding_revision,method).changes===1);
+    }
+    return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,origin,pagePath,
+      provider,providerConnection:parent.id,access,features,rules,review};
+  }
+  if ('browser' in pin || 'form' in pin) {
+    const {digest,method,origin,bundle,format,feature}='browser' in pin?pin.browser:pin.form;
+    check(digest===pkg.digest && row.method_id===method && !pkg.dependencies.length);
+    const endpoint=pkg.tenants?.find(raw=>new URL(raw).origin===origin);
+    check(pkg.declaration.tenant && endpoint);
+    const option=feature?pkg.declaration.optional.find(o=>o.feature===feature):undefined;
+    if (feature) check(option && option.grants.length===1 && pkg.previous.features.includes(feature));
+    const grants=bindTenant(option?.grants??pkg.declaration.required,origin,
+      pkg.declaration.tenantPage?new URL(endpoint).pathname:undefined);
+    const previous=decrypt(row.credentials_enc);
+    const oldConfig=decrypt(row.config_enc);
+    const sourceBinding=sha256(pkg.identity);
+    const configValues:Record<string,unknown>={sourceBinding,origin};
+    if (option) configValues[featureField(pkg.identity,option)]=true;
+    let profile, binding:string, names:string[], login;
+    if ('browser' in pin) {
+      const browser=grants.find(g=>g.type==='browser');
+      check(browser?.mode==='interactive' && browser.sessionCheck && browser.sessionCookie && new URL(browser.start).origin===origin);
+      profile=one('SELECT * FROM browser_profiles WHERE id=? AND user_id=?',row.browser_profile_id,row.user_id);
+      check(profile && (!profile.legacy_plugin || profile.legacy_plugin===pin.id));
+      binding=browserBinding(browser);
+      names=[browser.sessionCookie,...browser.sessionCheck.extraCookies??[]];
+    } else {
+      const [grant]=grants;
+      check(grant.type==='network.http' && grant.formLogin);
+      const spec=grant.formLogin;
+      check(spec.origin===origin && spec.issuer===pin.form.issuer && spec.relay===pin.form.relay);
+      const stored=previous?.[pin.form.login];
+      check(stored && Object.hasOwn(stored,pin.form.setupKey));
+      const {username,password}=stored,setupKey=stored[pin.form.setupKey];
+      check(username===oldConfig?.username && [username,password,setupKey].every(value=>
+        typeof value==='string' && value.trim() && value.length<=2048));
+      check(/^[A-Z2-7]{16,}={0,6}$/i.test(setupKey.replace(/\s/g,'')));
+      login={username,password,setupKey};
+      configValues.username=username;
+      binding=formBinding(spec);
+      names=[spec.sessionCookie,...spec.sessionCheck.extraCookies??[]];
+    }
     const saved=previous?.[bundle];
-    check(saved?.format===format && saved.origin===origin && decrypt(row.config_enc)?.origin===origin);
+    check(saved?.format===format && saved.origin===origin && oldConfig?.origin===origin);
     const subject=saved.user?.id;
     check(typeof subject==='string' && /^[A-Za-z0-9._@-]{1,160}$/.test(subject) &&
       row.account_id===new URL(origin).host+':'+subject);
     check(Array.isArray(saved.cookies) && saved.cookies.length<=100);
-    const names=[login.sessionCookie,...login.sessionCheck.extraCookies??[]];
     const [value,...extra]=names.map(name=>{
       const matches=saved.cookies.filter((item:unknown)=>typeof item==='object' && item && 'name' in item && item.name===name);
       check(matches.length===1 && validCookie(matches[0].value) && matches[0].expires===undefined);
       return matches[0].value;
     });
-    const binding=browserBinding(login);
-    const next='login-'+binding.slice(0,20);
-    const sourceBinding=sha256(pkg.identity);
+    const next=(login?'form-':'login-')+binding.slice(0,20);
     const review=sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc,profile]));
     if (apply!==undefined) {
       check(db.isTransaction && apply===review);
@@ -101,10 +318,11 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
       const identity=JSON.stringify([pin.id,next,row.account_id,sourceBinding]);
       check(run(`UPDATE connections SET method_id=?,config_enc=?,credentials_enc=?,policy_identity_enc=?,updated_at=?
         WHERE id=? AND binding_revision=? AND method_id=?`,
-        next,encrypt({sourceBinding,origin}),encrypt({session:{binding,value,extra,subject},recovery}),encrypt(identity),
+        next,encrypt(configValues),encrypt({session:{binding,value,extra,subject},recovery,login}),encrypt(identity),
         Date.now(),id,row.binding_revision,method).changes===1);
     }
     return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,origin,names,review,
+      ...('form' in pin?{issuer:pin.form.issuer,relay:pin.form.relay}:{}),
       notice:'Session retained offline. The owner must approve linked routes and background renewal separately.'};
   }
   if ('worker' in pin) {

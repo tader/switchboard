@@ -1,3 +1,6 @@
+import {adapterService} from './auth-adapter.ts'
+import { queryWorker } from './session-query.ts'
+import { operationWorker } from './operation-browser.ts'
 import {hostService} from './host-api.ts'
 import { connectionBindings,bindLocal,localInitializers,localDeclarations,deletionGuards,disconnecting } from './local.ts'
 import { isolatedDirectory } from '../../local-clients.ts'
@@ -5,7 +8,8 @@ import { approvedWatch,liveReceivers,receiveChanges,watchField } from './watch.t
 import { sharedOAuth } from './shared-oauth.ts'
 import { folderContract } from './folder-contract.ts'
 import { pluginBrowserProfiles } from '../../browser-profiles.ts'
-import { browserSecret, compatibleRefresh, renewSession, browserAttempts, browserBinding, sessionHeader } from './browser.ts'
+import { formSignIn, renewFormSession } from './form-login.ts'
+import { formBinding, browserSecret, compatibleRefresh, renewSession, browserAttempts, browserBinding, sessionHeader } from './browser.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { onAccessChange } from '../../access-events.ts'
 import { workerNetwork } from './worker-network.ts'
@@ -33,7 +37,7 @@ import { forwardStream } from './stream.ts'
 import { runIsolated, streamResult } from './run.ts'
 
 // Only the host can register a dispatch function. Never deserialize executable hooks.
-type Scope = {headers?:Headers;linked?:ReturnType<typeof import('./session-link.ts').linkedSession>;upload?:Upload; sharedToken?:string; streaming?:boolean; user:string; connection:string; origin?:string; session?:Parameters<typeof sessionHeader>[1]; values?:Record<string,unknown>; body?:Uint8Array|string|null}
+type Scope = {query?:ReturnType<typeof queryWorker>;operation?:ReturnType<typeof operationWorker>;headers?:Headers;linked?:ReturnType<typeof import('./session-link.ts').linkedSession>;upload?:Upload; sharedToken?:string; streaming?:boolean; user:string; connection:string; origin?:string; session?:Parameters<typeof sessionHeader>[1]; values?:Record<string,unknown>; body?:Uint8Array|string|null}
 type Dispatch = (url:URL, method:string, signal?:AbortSignal, scope?:Scope) => Promise<Response>
 export const localDispatch = new WeakMap<ServiceDefinition,Dispatch>()
 
@@ -45,7 +49,7 @@ export function cancelIsolated(instance?:PluginInstance) {
   if (instance) cancellation.get(instance)?.()
 }
 
-export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>void,dependency?:(id:string)=>PluginInstance|undefined,clientSecret?:string,clientId?:string):Promise<PluginInstance> {
+export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>void,dependency?:(id:string)=>PluginInstance|undefined,clientSecret?:string,clientId?:string,offlineAccess=false):Promise<PluginInstance> {
   const pkg = isolatedPackage(p.dir,p.manifest,p.source)
   if (pkg.previous?.digest !== pkg.digest || pkg.review.requiresReview) throw forbidden('Permission approval required')
   const lifetime = new AbortController()
@@ -71,7 +75,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     if (typeof server!=='string' || !servers?.includes(server)) throw forbidden('Choose an approved server')
     return bindTenant(allowed,server,pages.get(server))
   }
-  const needsBoundary=(allowed:Grant[])=>allowed.some(g=>g.type==='secrets.read') &&
+  const needsBoundary=(allowed:Grant[])=>allowed.some(g=>g.type==='secrets.read' || g.type==='browser' && (g.operation || g.sessionQuery)) &&
     allowed.some(g=>g.type==='network.http' && g.rules.some(r=>r.incoming))
   const workerBound=(values:Record<string,unknown>)=>{
     const allowed=selectedGrants(pkg.declaration,enabled(values))
@@ -117,7 +121,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     resources:scope && grants.some(g=>g.type==='program'||g.type==='filesystem') ? resources(config.dataDir,p.id,resourceSource,grants,scope.user,scope.values ?? {},manager ? {connection:scope.connection,manager} : undefined) : undefined,
     storage:scope && grants.some(g => g.type === 'storage') ? guardedStore(scope,signal) : undefined,
     source:pkg.code, bundle:pkg.bundle, args:{...args, features, target,
-      ...(scope?.linked?.worker?{linked:{origin:scope.linked.worker.origin,account:scope.linked.worker.account,pagePath:pages.get(scope.linked.worker.origin)}}:{})},
+      ...(scope?.operation?{linked:scope.operation.linked}:scope?.linked?.worker?{linked:{origin:scope.linked.worker.origin,account:scope.linked.worker.account,pagePath:pages.get(scope.linked.worker.origin)}}:{})},
     secrets:scope ? Object.fromEntries(secretNames.flatMap(name=>{
       if (!grants.some(g=>g.type==='secrets.read' && g.name===name)) return []
       const value = browserSecret(grants,scope.session,name) ?? scope.values?.['secret_'+name]
@@ -125,7 +129,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     })) : undefined,
     linkedPostBudget:scope?.linked?.worker?.routes.reduce((n,r)=>r.incoming?.some(m=>m===method)?n+(r.maxPosts??0):n,0),
     handlerStatus:grants.some(g=>g.type==='network.http' && g.rules.some(r=>r.incoming)),
-    handlerRequest:scope && !target ? workerNetwork(grants,undefined,method,scope.linked) : undefined,
+    handlerRequest:scope && !target ? scope.query ?? scope.operation?.request ?? workerNetwork(grants,undefined,method,scope.linked) : undefined,
     upload:!!target && !!scope?.upload,
     get:target && !scope?.upload ? {url:target, method, execute:signal => approvedRequest(grants,target,signal,method,scope?.body,scope?.linked?.cookie ?? sessionHeader(grants,scope?.session,target,method),scope?.values,false,undefined,scope?.linked?.beforeSend)} : undefined,
     signal:signal ? AbortSignal.any([signal,lifetime.signal]) : lifetime.signal,
@@ -143,6 +147,15 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     contracts:z.array(z.string().max(128)).max(128).default([]),
     helperOnly:z.boolean().default(false),
   }).parse(await invoke(describe))
+  if (rules[0]?.adapter) {
+    const {service,bound,dispatch}=adapterService(p.id,info.name,pkg,lifetime.signal,clientId,clientSecret,offlineAccess)
+    connectionBindings.set(service,bound)
+    localDispatch.set(service,dispatch)
+    const cancel=()=>lifetime.abort()
+    const instance={services:[service],dispose:async()=>cancel()}
+    cancellation.set(instance,cancel)
+    return instance
+  }
   if (rules[0]?.hostApi) {
     const {service,dispatch}=await hostService(p.id,info.name,rules[0],sourceBinding,lifetime.signal,clientId,clientSecret)
     // Host API method IDs already include the source and approved rule.
@@ -201,13 +214,13 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
   })
   const attempts = browserAttempts(lifetime.signal,identify)
   const logins = grants.filter(g=>g.type==='browser')
-  const browserOptions = options.filter(o=>o.grants.some(g=>g.type==='browser'))
+  const browserOptions = options.filter(o=>o.grants.some(g=>g.type==='browser' || (g.type==='network.http' && g.formLogin)))
   if (pkg.declaration.required.filter(g=>g.type==='browser').length>1 ||
       browserOptions.some(o=>o.grants.filter(g=>g.type==='browser').length>1)) {
     throw forbidden('Choose one browser procedure per sign-in method')
   }
   const methods:AuthMethod[] = []
-  const requiredLogin = pkg.declaration.required.some(g=>g.type==='browser')
+  const requiredLogin = pkg.declaration.required.some(g=>g.type==='browser') || rules.some(r=>r.handler==='request' && r.shareWith)
   const methodServers=new Map<string,string>()
   for (const server of servers ?? [undefined]) for (const template of [...(requiredLogin ? [] : [undefined]), ...logins]) {
     const login=template && server ? bindTenant([template],server)[0] as typeof template : template
@@ -233,6 +246,9 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
           (rule.navigation && rule.incoming?.includes('GET')?' A read can send one XML POST matching the approved navigation template.':'')})
     }
     if (login) methodFields.push({key:'acceptBrowserNetwork',type:'boolean',label:'Allow the browser to reach internet and local network sites',description:'The browser starts at '+login.start+'. Redirects and page resources can contact other sites, including localhost.'+
+      (login.sessionQuery ? ' Switchboard uses '+login.sessionQuery.cookies.join(', ')+' only for approved lookups at '+login.sessionQuery.path+'. This checks access without verifying account identity.' : '')+
+      (login.operation ? ' Switchboard uses a temporary browser for '+login.operation.page+' and checks the account at '+login.operation.identity.path+'. It copies these cookies: '+login.operation.cookies.join(', ')+'.'+
+        (login.operation.localStorage?' It also copies these local storage entries: '+login.operation.localStorage.join(', ')+'.':'') : '')+
       (login.sessionCheck ? ' The plugin reads the account check response from '+new URL(login.sessionCheck.path,login.start).href+'.' : '')+
       (login.oidc ? ' Enable '+login.oidc.secret+' to share ID and refresh tokens from '+login.oidc.issuer+' with the plugin.' : '')})
     const id=login ? 'login-'+browserBinding(login).slice(0,20) :
@@ -243,11 +259,11 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
       name:(login ? (option?.reason ?? 'Browser sign-in')+' ('+login.mode+')' : 'Local connection')+(server?' · '+server:''),
       fields:methodFields,
       ...(login ? {
-        browserProfile:{freshLocal:true,...(login.sessionCheck?{verifyReconnectAccount:true}:{})},
+        browserProfile:{freshLocal:true,...(login.sessionCheck || login.operation?{verifyReconnectAccount:true}:{})},
         poll:async ({state})=>attempts.poll(state),
         cancel:(pending)=>attempts.cancel(pending?.id),
       } : {}),
-      ...(info.localOperations.length || login?.sessionCheck ? { connectionPolicyTarget:()=>sourceBinding } : {}),
+      ...(info.localOperations.length || login?.sessionCheck || login?.operation ? { connectionPolicyTarget:()=>sourceBinding } : {}),
       connect:({config:input,browserProfile,state,connection}) => {
         const config:Record<string,any> = {...input}
         if (option) config[option.field]=true
@@ -314,6 +330,52 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
       },
     })
   }
+  for (const server of servers ?? [undefined]) for (const option of browserOptions) {
+    const grant=tenantGrants(option.grants,server)[0]
+    if (grant.type!=='network.http' || !grant.formLogin) continue
+    const spec=grant.formLogin
+    const binding=formBinding(spec)
+    const id='form-'+binding.slice(0,20)
+    if (server) methodServers.set(id,server)
+    const methodFields:Field[]=[
+      {key:'username',label:'Username',required:true},
+      {key:'password',label:'Password',type:'secret'},
+      {key:'setupKey',label:'Authenticator setup key',type:'secret',description:'Use a Base32 setup key. Switchboard generates a six-digit code on this device.'},
+      {key:'acceptForm',type:'boolean',label:'Send the username, password and one-time code to '+spec.issuer,
+        description:'Sign in to '+spec.origin+(spec.relay?' through '+spec.relay:'')+'. The plugin reads the account page at '+spec.origin+spec.sessionCheck.path+'.'},
+      {key:'renewForm',type:'boolean',default:false,label:'Store both factors for automatic sign-in',
+        description:'The password and authenticator setup key are encrypted together on this instance. Anyone with access to both can sign in as you.'},
+      ...fields.filter(f=>!browserOptions.some(o=>o.field===f.key)),
+    ]
+    for (const g of tenantGrants(grants,server)) if (g.type==='network.http') for (const rule of g.rules) {
+      if (!rule.shareWith) continue
+      methodFields.push({key:shareField(rule),type:'boolean',default:false,
+        label:'Let '+rule.shareWith+' use this session for '+rule.methods.join(', ')+' '+rule.origin+rule.path,
+        description:'The endpoint may echo credentials.'+(rule.navigation && rule.incoming?.includes('GET')?
+          ' A read can send one XML POST matching the approved navigation template.':'')})
+    }
+    methods.push({
+      id,name:'Password and authenticator code · '+spec.origin,fields:methodFields,
+      connectionPolicyTarget:()=>sourceBinding,
+      async connect({config,connection}) {
+        if (config.acceptForm!==true || (connection && (connection.methodId!==id ||
+            connection.config.sourceBinding!==sourceBinding || connection.config.origin!==spec.origin ||
+            connection.credentials.session?.binding!==binding || !connection.account?.id)))
+          throw forbidden('Approve this sign-in method and keep the original account and destination')
+        const {password,setupKey,...publicConfig}=config
+        const saved=connection?.credentials.login
+        if (saved && config.username!==saved.username && (!password || !setupKey))
+          throw forbidden('Enter both factors for the selected username')
+        const login={username:config.username,password:password??saved?.password,setupKey:setupKey??saved?.setupKey}
+        if (!login.password || !login.setupKey) throw forbidden('Enter a password and an authenticator setup key')
+        const {session,account}=await formSignIn(spec,login,identify,lifetime.signal,connection?.account?.id)
+        return {credentials:{session,...(config.renewForm===true?{login}:{})},account,
+          config:{...publicConfig,origin:spec.origin,sourceBinding,[option.field]:true}}
+      },
+      authorize(){ throw forbidden('Use a linked connection') },
+    })
+  }
+  if (requiredLogin && !methods.length) throw forbidden('Approve a sign-in method for this service')
   const oauth=await sharedOAuth(grants,sourceBinding,lifetime.signal,clientSecret)
   const reusable=pkg.declaration.optional.length ? undefined : oauth ?? sharedBearer(grants,sourceBinding,lifetime.signal)
   if (oauth) methods.splice(0,methods.length,oauth)
@@ -406,14 +468,23 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
   }
   registerSessionLinks(service,rules,sourceBinding,lifetime.signal,values=>tenantGrants(selectedGrants(pkg.declaration,enabled(values)),values.origin),
     async (conn,allowed,rule,signal)=>{
+      const form=allowed.flatMap(g=>g.type==='network.http' && g.formLogin?[g.formLogin]:[])
+        .find(spec=>formBinding(spec)===conn.credentials.session?.binding)
       const login=allowed.find(g=>g.type==='browser' && g.mode==='interactive' && g.sessionCheck &&
         browserBinding(g)===conn.credentials.session?.binding)
-      if (!login || login.type!=='browser' || !allowed.some(g=>compatibleRefresh(login,g) &&
-          browserBinding(g)===conn.config.renewalBinding)) return
+      if (!form && (!login || login.type!=='browser' || !allowed.some(g=>compatibleRefresh(login,g) &&
+          browserBinding(g)===conn.config.renewalBinding))) return
       const changed=new AbortController()
       const off=onConnectionChange(id=>{ if (!id || id===conn.id) changed.abort() })
       const offAccess=onAccessChange(()=>changed.abort())
       try {
+        if (form) {
+          if (conn.config.renewForm!==true || !conn.account?.id || !conn.credentials.login ||
+              conn.methodId!=='form-'+formBinding(form).slice(0,20)) return
+          return await renewFormSession(form,conn.credentials.session,conn.credentials.login,conn.account.id,identify,
+            AbortSignal.any([signal,changed.signal,lifetime.signal]))
+        }
+        if (!login || login.type!=='browser') return
         return await renewSession(login,allowed,conn.credentials.session,rule.origin+rule.path,rule.methods[0],
           ()=>pluginBrowserProfiles(p.id).forConnection(conn),
           AbortSignal.any([signal,changed.signal,lifetime.signal]),identify)
@@ -438,10 +509,27 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     const worker=rules.some(r=>r.handler==='request')
     if (worker && rules.some(r=>r.shareWith)) throw forbidden('Use a linked connection')
     if (worker && receive && !scope?.linked?.worker) throw forbidden('Bound browser session required')
+    const lookup=effective.find(g=>g.type==='browser' && g.sessionQuery)
+    if (lookup?.type==='browser' && lookup.sessionQuery) {
+      if (!scope?.session?.queryValues || scope.session.binding!==browserBinding(lookup) ||
+          !scope.values || !workerBound(scope.values) || scope.values.sourceBinding!==sourceBinding || scope.linked)
+        throw forbidden('Reconnect the lookup browser')
+      scope={...scope,query:queryWorker(new URL(lookup.start).origin,lookup.sessionQuery,
+        scope.session.queryValues,scope.session.expires,effective,method)}
+    }
+    const browser=effective.find(g=>g.type==='browser' && g.operation)
+    if (browser?.type==='browser' && browser.operation) {
+      if (!scope?.session?.operation || !scope.session.subject || scope.session.binding!==browserBinding(browser) ||
+          !scope.values || !workerBound(scope.values) || scope.values.sourceBinding!==sourceBinding || scope.linked)
+        throw forbidden('Reconnect the operation browser')
+      if (!effective.some(g=>g.type==='network.http' && g.rules.some(r=>r.incoming?.some(m=>m===method))))
+        throw forbidden('Incoming method denied')
+      scope={...scope,operation:operationWorker(browser,scope.session.operation,scope.session.subject,effective,method,url.pathname)}
+    }
     let body:unknown
     if (worker && scope?.upload) throw forbidden('Only buffered requests are supported')
     if (worker && method!=='GET') {
-      if (!workerNetwork(effective,undefined,method,scope?.linked)) throw forbidden('Incoming method denied')
+      if (!scope?.operation && !scope?.query && !workerNetwork(effective,undefined,method,scope?.linked)) throw forbidden('Incoming method denied')
       if (scope?.body!=null) {
         if (Buffer.byteLength(scope.body)>65536) throw forbidden('Request too large')
         try { body=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.from(scope.body))) }
@@ -454,7 +542,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     if (server && !allPaths && !rule && method !== 'GET') throw forbidden('Unsupported isolated operation')
     const target = server && (rule || allPaths) ? server + url.pathname + url.search : undefined
     if (rule?.sessionFrom && (!scope?.linked || url.search || method!=='GET')) throw forbidden('Bound browser session required')
-    const link=scope?.linked?.worker
+    const link=scope?.operation?.linked ?? scope?.linked?.worker
     const lock=scope && link && JSON.stringify([scope.user,link.origin,link.account?.id??scope.linked?.id])
     if (lock) {
       if (activeLinks.has(lock)) return Response.json({error:'A linked operation is already in progress.'},{status:409})
@@ -486,7 +574,10 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
         return Response.json({error:err.message},{status:err.status})
       }
       return Response.json(result)
-    } finally { if (!handedOff) release() }
+    } finally {
+      try { await scope?.operation?.close() }
+      finally { if (!handedOff) release() }
+    }
   })
   let stopped:Promise<void>|undefined
   const cancel=()=>{

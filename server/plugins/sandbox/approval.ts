@@ -56,7 +56,7 @@ const parameter=z.object({
   required:z.boolean().optional(), description:z.string().max(2048).optional(),
   schema:z.object({
     type:z.enum(['integer','string','number','boolean']),format:z.string().max(64).optional(),
-    enum:z.array(z.string().max(128)).max(64).optional(),
+    enum:z.array(z.union([z.string().max(128),z.number()])).max(64).optional(),
     minimum:z.number().optional(), maximum:z.number().optional(),
     default:z.union([z.string().max(256),z.number(),z.boolean()]).optional(),
   }),
@@ -71,30 +71,51 @@ const objectShape=z.object({
 // An object-valued field is opaque. Keep the label for the caller but never
 // walk a nested schema or resolve references supplied by the plugin.
 const opaqueObject=z.object({type:z.literal('object'),description:z.string().max(2048).optional()})
-const bodyShape=objectShape.extend({
+const simpleBody=objectShape.extend({
   properties:z.record(propertyName,z.union([scalar,opaqueObject,z.object({
     type:z.literal('array'),maxItems:z.number().int().min(1).max(1000).optional(),
     items:z.union([scalar,objectShape]),
   })])),
 })
+// Allow bounded nested object and array bodies. Do not follow references.
+function bodySchema(depth:number):z.ZodType {
+  if (!depth) return scalar
+  const child=bodySchema(depth-1)
+  return z.union([scalar,z.object({oneOf:z.array(scalar).min(1).max(4)}),z.object({
+    type:z.literal('object'),properties:z.record(propertyName,child).optional(),
+    required:z.array(propertyName).max(64).optional(),additionalProperties:z.boolean().optional(),
+    nullable:z.boolean().optional(),
+  }),z.object({
+    type:z.literal('array'),maxItems:z.number().int().min(1).max(1000).optional(),
+    items:child,nullable:z.boolean().optional(),default:z.array(z.never()).max(0).optional().catch(undefined),
+  })])
+}
+const bodyShape=bodySchema(8)
+const exampleValue=z.union([z.string().max(512),z.number(),z.boolean(),z.null()])
+const example=z.record(propertyName,z.union([exampleValue,z.record(propertyName,exampleValue)]))
+  .refine(value=>JSON.stringify(value).length<=8192)
 const operation=z.object({
   operationId:z.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,95}$/),
   summary:z.string().max(512).optional(),description:z.string().max(4096).optional(),
   parameters:z.array(parameter).max(64).optional(),
 })
-const mutation=operation.extend({
-  requestBody:z.object({
-    required:z.boolean().optional(),
-    content:z.object({'application/json':z.object({schema:bodyShape})}),
-  }).optional(),
-})
-export const isolatedReference=z.object({
-  openapi:z.string().regex(/^3[.]\d+[.]\d+$/),
-  info:z.object({title:z.string().max(256),version:z.string().max(64)}),
-  paths:z.record(z.string().max(512).regex(/^\/[A-Za-z0-9_{}\/-]*$/),z.strictObject({
-    get:operation.optional(),post:mutation.optional(),put:mutation.optional(),patch:mutation.optional(),delete:mutation.optional(),
-  }).refine(path=>Object.keys(path).length>0)),
-})
+function referenceWith<T extends z.ZodType>(body:T) {
+  const mutation=operation.extend({
+    requestBody:z.object({
+      required:z.boolean().optional(),
+      content:z.object({'application/json':z.object({schema:body,example:example.nullable().optional().catch(undefined)})}),
+    }).optional(),
+  })
+  return z.object({
+    openapi:z.string().regex(/^3[.]\d+[.]\d+$/),
+    info:z.object({title:z.string().max(256),version:z.string().max(64)}),
+    paths:z.record(z.string().max(512).regex(/^\/[A-Za-z0-9_{}\/-]*$/),z.strictObject({
+      get:operation.optional(),post:mutation.optional(),put:mutation.optional(),patch:mutation.optional(),delete:mutation.optional(),
+    }).refine(path=>Object.keys(path).length>0)),
+  })
+}
+export const isolatedReference=referenceWith(simpleBody)
+const adapterReference=referenceWith(bodyShape)
 
 // Keep reviewed bytes in memory so execution never reopens installed code.
 function dependencyIds(manifest:PluginManifest) {
@@ -138,7 +159,9 @@ export function isolatedPackage(dir:string, manifest:PluginManifest, source?:Sou
     const file=z.literal('openapi.json').parse(manifest.apiReference)
     const data=read(file)
     hash.update(JSON.stringify([file,data.length])).update(data)
-    apiReference=isolatedReference.parse(JSON.parse(data.toString()))
+    const schema=manifest.permissions?.required?.some(g=>g.type==='network.http' && g.rules.some(r=>r.adapter))
+      ? adapterReference:isolatedReference
+    apiReference=schema.parse(JSON.parse(data.toString()))
   }
   const digest=hash.digest('hex')
   const bundle=extras.length ? {entry:name,files} : undefined
@@ -165,6 +188,9 @@ export function approve(pkg:ReturnType<typeof isolatedPackage>, actor:string, fe
   const enabled = features ?? pkg.review.candidate.features
   if (enabled.some(f => !pkg.declaration.optional.some(o => o.feature === f))) throw badRequest('Unknown optional feature')
   const grants = selectedGrants(pkg.declaration,enabled)
+  if (grants.some(g=>g.type==='network.http' && g.rules.some(r=>r.handler==='request' && r.shareWith)) &&
+      !grants.some(g=>g.type==='browser' && g.mode==='interactive' || g.type==='network.http' && g.formLogin))
+    throw badRequest('Choose a sign-in method for this service')
   if (!grants.every(executable)) throw badRequest('This runtime does not support a selected permission')
   return {source:pkg.identity, tenants, dependencies:pkg.dependencies, digest:pkg.digest, grants, features:enabled, actor, at:now()}
 }
