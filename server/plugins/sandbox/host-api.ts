@@ -16,6 +16,13 @@ type Rule=Extract<Grant,{type:'network.http'}>['rules'][number]
 const digest=(data:unknown)=>createHash('sha256').update(JSON.stringify(data)).digest('hex')
 const validToken=(s:unknown):s is string=>typeof s==='string' && /^[a-zA-Z0-9._~+/-]{1,16384}=*$/.test(s) && s.length<=16384
 
+export function sameScopes(value:unknown,expected:string[]) {
+  if(typeof value!=='string') return false
+  const granted=new Set(value.split(/\s+/).filter(Boolean))
+  return granted.size===expected.length && expected.every(scope=>granted.has(scope)) &&
+    new Set(expected).size===expected.length
+}
+
 export function serviceKey(key:Record<string,unknown>,subject:string,tokenUrl:string) {
   const email=(value:unknown):value is string=>typeof value==='string' && /^[a-zA-Z0-9._+-]{1,128}@[a-zA-Z0-9.-]{1,128}$/.test(value)
   if (!key || !email(key.client_email) || !email(subject) || (key.token_uri!==undefined && key.token_uri!==tokenUrl) ||
@@ -112,7 +119,7 @@ export async function hostService(id:string,name:string,rule:Rule,source:string,
   function add(method:AuthMethod,readOnly=false) {
     const authorize=method.authorize
     // Changing source, app identity or the approved API retires prior methods.
-    method.id=method.id+'-'+digest([source,rule,method.id,method.id==='token'?null:clientId]).slice(0,32)
+    method.id=method.id+'-'+digest([source,rule,method.id,method.id==='token' || method.id.startsWith('personal-')?null:clientId]).slice(0,32)
     delete method.token
     method.authorize=async(req,conn,opts)=>{
       lifetime.throwIfAborted()
@@ -222,6 +229,7 @@ export async function hostService(id:string,name:string,rule:Rule,source:string,
           throw forbidden('Unexpected OAuth permissions')
       }
       if (!validToken(data.access_token) || data.access_token===secret ||
+          (form.has('client_secret') && (form.get('client_secret')===data.access_token || form.get('client_secret')===data.refresh_token)) ||
           (data.refresh_token!==undefined && (!validToken(data.refresh_token)||data.refresh_token===secret)) ||
           (!exact && data.scope!==undefined && (typeof data.scope!=='string'||data.scope.split(/[ ,]+/).some((s:string)=>s && !auth.scopes.includes(s)))))
         throw forbidden('Unexpected OAuth response')
@@ -239,14 +247,36 @@ export async function hostService(id:string,name:string,rule:Rule,source:string,
     if (auth.access) {
       for (const [index,option] of auth.access.entries()) {
         const fixed=[...auth.scopes,option.scope]
-        add(authorizationCode({...browser,id:'oauth-'+index,fields:[],
-          name:(option.readOnly?'Read only · ':'Sign in · ')+option.scope,
-          scopes:config=>{
-            if (config.__credentialScopes!==undefined) throw forbidden('Unexpected scopes')
-            return fixed
-          },
-          exchange:form=>exchange(form,false,fixed),
-        }),option.readOnly)
+        for (const personal of auth.confidential && !auth.basic?[false,true]:[false]) {
+          const method=authorizationCode({...browser,id:(personal?'personal-':'oauth-')+index,
+            fields:personal?[
+              {key:'clientId',label:'Personal OAuth client ID',required:true},
+              {key:'clientSecret',label:'Personal OAuth client secret',type:'secret',required:true},
+            ]:[],
+            ...(personal?{clientId:(c:Record<string,string>)=>c.clientId,clientSecret:(c:Record<string,string>)=>c.clientSecret,
+              unavailable:undefined}:{}),
+            name:(personal?'Personal application · ':'')+(option.readOnly?'Read only · ':'Sign in · ')+option.scope,
+            scopes:config=>{
+              if (config.__credentialScopes!==undefined) throw forbidden('Unexpected scopes')
+              return fixed
+            },
+            exchange:form=>exchange(form,false,fixed),
+          })
+          const authorize=method.authorize
+          method.authorize=(request,connection,opts)=>{
+            // Only the offline converter can set this field. Consent flows
+            // always request the manifest's current fixed scopes.
+            const retained=connection.config.retainedScopes
+            if (!retained) return authorize(request,connection,opts)
+            if (!Array.isArray(retained) || !fixed.every(scope=>retained.includes(scope)) ||
+                !sameScopes(connection.credentials.scope,retained)) throw forbidden('Reconnect this account')
+            const legacy=authorizationCode({...browser,
+              ...(personal?{clientId:connection.config.clientId,clientSecret:connection.config.clientSecret}:{}),
+              exchange:form=>exchange(form,false,retained)})
+            return legacy.authorize(request,connection,opts)
+          }
+          add(method,option.readOnly)
+        }
       }
     } else add(authorizationCode(browser))
     if (auth.deviceUrl) add(deviceCode({...user,clientSecret:undefined,deviceAuthorizationUrl:auth.deviceUrl,

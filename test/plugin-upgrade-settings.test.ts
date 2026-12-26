@@ -760,3 +760,61 @@ test('local program upgrade keeps the owner and ledger, requires complete packag
   writeFileSync(join(folder,'support.mjs'),"export const value='different'");
   await assert.rejects(invoke());
 });
+
+test('fixed OAuth upgrades require an unchanged application, exact grants and the original source',async()=>{
+  const {mkdirSync,writeFileSync}=await import('node:fs');
+  const {db}=await import('../server/db.ts');
+  const {inspectHost}=await import('../server/plugins/migrate-host.ts');
+  const {connectionStamp}=await import('../server/plugins/upgrade-settings.ts');
+  const {approve,isolatedPackage,saveDecision}=await import('../server/plugins/sandbox/approval.ts');
+  const {hostFields}=await import('../server/plugins/sandbox/host-api.ts');
+  const id='records',dir=join(root,'plugins',id);
+  const target={...source,path:'plugins/records',commit:'e'.repeat(40)};
+  const signIn={authorizeUrl:'https://login.example.org/auth',tokenUrl:'https://login.example.org/token',
+    confidential:true,scopes:['identity'],access:[{scope:'read',readOnly:true},{scope:'write'}]};
+  const permissions={version:1,required:[{type:'network.http',rules:[{
+    origin:'https://api.example.org',path:'/records',methods:['GET','POST'],hostApi:{identityPath:'/records/me',signIn},
+  }]}]};
+  const next={id,name:'Records',version:'2.0.0',permissions} as PluginManifest;
+  mkdirSync(dir,{recursive:true});
+  writeFileSync(join(dir,'plugin.json'),JSON.stringify(next));
+  writeFileSync(join(dir,'index.ts'),'throw Error()');
+  const pkg=isolatedPackage(dir,next,target);
+  saveDecision(id,approve(pkg,'admin',[]));
+  const app={id:'identity',path:source.path,commit:source.commit};
+  const credentials=encrypt({accessToken:'fixture-token',refreshToken:'fixture-refresh',scope:'identity read'});
+  run("INSERT INTO users(id,username,created_at) VALUES('reader-id','reader-id',1)");
+  run(`INSERT INTO connections(id,user_id,service_id,method_id,name,account_id,config_enc,credentials_enc,created_at,updated_at)
+    VALUES('fixed','reader-id',?,'oauth','records','person',?,?,1,1)`,id,encrypt({access:'view'}),credentials);
+  const read=()=>one("SELECT * FROM connections WHERE id='fixed'");
+  const original=read();
+  const settings=protectSettings({source:{...source,path:target.path},manifest:{...manifest,id}},
+    {manifest:next,source:target},null,[connectionStamp(original)]);
+  run('INSERT INTO plugins(id,source,settings_enc) VALUES(?,?,?)',id,JSON.stringify(target),settings);
+  const client={clientId:'client',clientSecret:'fixture-secret'};
+  run('INSERT INTO plugins(id,source,settings_enc) VALUES(?,?,?)',app.id,JSON.stringify(source),encrypt(client));
+  const fixedAccess={access:'view',scope:'read',digest:pkg.digest,retained:['identity','read'],application:app};
+  const pin={id,repo:source.repo,path:target.path,from:source.commit,to:target.commit,permissions,fixedAccess};
+  for(const other of [{access:'edit'},{retained:['identity']},{scope:'write'},{application:'personal'},
+    {application:{...app,path:'elsewhere'}},{application:{...app,commit:target.commit}}])
+    await assert.rejects(inspectHost({...pin,fixedAccess:{...fixedAccess,...other}},'fixed'));
+  const preview=await inspectHost(pin,'fixed');
+  assert(!JSON.stringify(preview).includes('fixture-'));
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    run('UPDATE plugins SET settings_enc=? WHERE id=?',encrypt({...client,clientSecret:'changed'}),app.id);
+    await assert.rejects(inspectHost(pin,'fixed',preview.review));
+  } finally {db.exec('ROLLBACK');}
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    await inspectHost(pin,'fixed',preview.review);
+    const migrated=read();
+    assert.match(migrated.method_id,/^oauth-0-/);
+    assert.equal(migrated.credentials_enc,credentials);
+    assert.equal(migrated.binding_revision,original.binding_revision);
+    assert.deepEqual(decrypt(migrated.config_enc),{retainedScopes:fixedAccess.retained});
+    const fields=hostFields({id,source:target,manifest:next});
+    const installed=decrypt(one('SELECT settings_enc FROM plugins WHERE id=?',id).settings_enc);
+    assert.deepEqual(fields.map(f=>installed[f.key]),[client.clientId,client.clientSecret]);
+  } finally {db.exec('ROLLBACK');}
+});

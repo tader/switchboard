@@ -17,7 +17,7 @@ import { lockInstance } from '../updates/instance-lock.ts';
 import { isolatedPackage } from './sandbox/approval.ts';
 import { browserBinding, formBinding, validCookie } from './sandbox/browser.ts';
 import { bindTenant, featureField, selectedGrants, workerBoundary } from './sandbox/permissions.ts';
-import { hostFields, hostService, serviceKey } from './sandbox/host-api.ts';
+import { hostFields, hostService, sameScopes, serviceKey } from './sandbox/host-api.ts';
 import { validateManifest } from './manager.ts';
 import { validateOperationState } from './sandbox/operation-browser.ts';
 import { storageFor } from './sandbox/storage.ts';
@@ -78,6 +78,11 @@ const policy = z.union([
   transition.extend({form:sessionPin.extend({
     feature:name, issuer:z.string().max(512), relay:z.string().max(512).optional(),
     login:name, setupKey:name,
+  })}),
+  transition.extend({fixedAccess:z.strictObject({
+    digest:sessionPin.shape.digest, access:name, scope:z.string().min(1).max(128),
+    retained:z.array(z.string().regex(/^[A-Za-z0-9._:/-]{1,128}$/)).min(1).max(64),
+    application:z.union([z.literal('personal'),z.strictObject({id:name,path:z.string().min(1),commit})]),
   })}),
   transition.extend({ methods: z.array(z.enum(['token', 'oauth', 'device', 'app', 'service-account'])).min(1) }),
   transition.extend({
@@ -534,6 +539,56 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
         encrypt(configValues),Date.now(),id,row.binding_revision,method).changes===1);
     }
     return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,transfer,grants,review};
+  }
+  if ('fixedAccess' in pin) {
+    const {digest,access,scope,retained,application}=pin.fixedAccess;
+    check(row.account_id && row.method_id==='oauth' && digest===pkg.digest && !pkg.dependencies.length);
+    const grant=pkg.declaration.required[0];
+    check(grant.type==='network.http' && grant.rules.length===1);
+    const rule=grant.rules[0],auth=rule.hostApi?.signIn;
+    check(auth?.access && auth.confidential && !auth.basic);
+    const index=auth.access.findIndex(option=>option.scope===scope);
+    check(index>=0 && [scope,...auth.scopes].every(s=>retained.includes(s)) &&
+      auth.access.every(option=>option.scope===scope || !retained.includes(option.scope)));
+    const credentials=decrypt(row.credentials_enc),cfg=decrypt(row.config_enc);
+    check(typeof credentials?.accessToken==='string' && credentials.accessToken && sameScopes(credentials.scope,retained));
+    check(cfg?.access===access && Object.keys(cfg).every(key=>['access','clientId','clientSecret'].includes(key)));
+    const personal=application==='personal';
+    let client=cfg,provider;
+    if (!personal) {
+      check(!cfg.clientId && !cfg.clientSecret && application.id!==pin.id);
+      provider=one('SELECT source,settings_enc FROM plugins WHERE id=? AND enabled=1',application.id);
+      const ref=JSON.parse(provider.source);
+      check(ref.type==='github' && ref.repo.toLowerCase()===pin.repo && ref.path===application.path &&
+        ref.commit===application.commit);
+      client=decrypt(provider.settings_enc);
+    }
+    const {clientId,clientSecret}=client;
+    check(typeof clientId==='string' && /^[a-zA-Z0-9._~-]{1,256}$/.test(clientId) &&
+      typeof clientSecret==='string' && clientSecret.length && clientSecret.length<=4096);
+    const fields=hostFields({id:pin.id,manifest,source});
+    if (!personal) {
+      check(fields.length===2);
+      for(const [i,value] of [clientId,clientSecret].entries()) {
+        const key=fields[i].key;
+        check(settings[key]===undefined || settings[key]===value);
+        settings[key]=value;
+      }
+    }
+    const {service}=await hostService(pin.id,manifest.name,rule,sha256(pkg.identity),new AbortController().signal,
+      personal?undefined:clientId,personal?undefined:clientSecret);
+    const method=service.authMethods.find(m=>m.id.startsWith((personal?'personal-':'oauth-')+index+'-') && !m.unavailable);
+    check(method);
+    const review=sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc,provider,method.id]));
+    if (apply!==undefined) {
+      check(db.isTransaction && apply===review);
+      if (!personal) run('UPDATE plugins SET settings_enc=? WHERE id=?',encrypt(settings),pin.id);
+      const values={retainedScopes:retained,...(personal?{clientId,clientSecret}:{})};
+      check(run(`UPDATE connections SET method_id=?,config_enc=?,policy_identity_enc=NULL,updated_at=?
+        WHERE id=? AND binding_revision=? AND method_id='oauth'`,
+        method.id,encrypt(values),Date.now(),id,row.binding_revision).changes===1);
+    }
+    return {plugin:pin.id,connection:id,from:pin.from,to:pin.to,application,access,scope,retained,rule,review};
   }
   check(row.account_id && pin.methods.includes(row.method_id));
   const grant = pkg.declaration.required[0];
