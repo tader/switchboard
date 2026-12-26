@@ -221,14 +221,19 @@ test('independently detached programs can outlive host revocation',async t=>{
   // The independent fixture self-terminates even if the test is interrupted.
   const independent=`
     const fs=require('node:fs')
+    // Publish only complete markers, even when the reader runs between open and write.
+    function publish(name,value){
+      fs.writeFileSync(name+'.tmp',value)
+      fs.renameSync(name+'.tmp',name)
+    }
     const timer=setInterval(()=>{
       if(fs.existsSync('released')){
-        fs.writeFileSync('done','finished')
+        publish('done','finished')
         clearInterval(timer)
       }
     },25)
     setTimeout(()=>clearInterval(timer),5000).unref()
-    fs.writeFileSync('ready','waiting')
+    publish('ready','waiting')
   `
   const parent=`
     require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(independent)}],
