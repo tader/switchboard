@@ -97,7 +97,15 @@ export type IsolatedPermission =
   | { type:'filesystem'; root:string; listing?:true; clientCreate?:true; clientModify?:true; contractOnly?:true; mode:'read'|'read-write' }
   | { type:'secrets.read'; name:string }
   | { type:'browser'; mode:'interactive'|'background'; start:string; complete?:string; oidc?:{issuer:string;clientIds:string[];secret:string}; sessionQuery?:BrowserQuery; operation?:BrowserOperation; passwordForm?:true; sessionCheck?:{path:string;cookiePath:string;extraCookies?:string[]}; sessionCookie?:string }
-  | { type:'program'; name:string; repository:string; actions:string[]; fixedCommand?:true; workflow?:{base:string}; authority?:import('./sandbox/authority-schema.ts').Authority; bridge?:{account?:true;gateway?:{suffix?:string;read:string[];write:string[]};pairing?:('qr'|'phone')[]}; background?:boolean };
+  | { type:'program'; name:string; repository:string; actions:string[]; fixedCommand?:true; workflow?:{base:string}; authority?:{
+    provider:string; consumer:string; origin:string; identity:string; cookie:string;
+    tenantField:string; userField:string; botField:string;
+    client?:{
+      readPosts:string[]; authorize:string; token:string; read:string[]; write:string[];
+      readScopes:string[]; writeScopes:string[]; userSocket:string; appSocket:string;
+      appEvents:string; socketOrigin:string;
+    };
+  }; bridge?:{account?:true;gateway?:{suffix?:string;read:string[];write:string[]};pairing?:('qr'|'phone')[]}; background?:boolean };
 
 export interface IsolatedStore {
   /** Read one to five keys in order from a single snapshot. Missing keys return null. */
