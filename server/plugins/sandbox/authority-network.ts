@@ -12,13 +12,13 @@ const bearer=(value:string)=>{
   if(typeof value!=='string'|| !/^[a-zA-Z0-9._~+/-]{1,16384}=*$/.test(value)) throw denied()
   return 'Bearer '+value
 }
-function sessionHeaders(a:Authority,c:any) {
+export function sessionHeaders(a:Authority,c:any) {
   const headers:Record<string,string>={authorization:bearer(c.accessToken)}
   if(c.kind==='web'){
     if(typeof c.cookie!=='string'|| !/^[a-zA-Z0-9._~%+/-]{1,16384}=*$/.test(c.cookie) ||
-      typeof c.userAgent!=='string'|| !/^[ -~]{1,1024}$/.test(c.userAgent)) throw denied()
+      typeof c.userAgent!=='string'|| !/^[ -~]{0,1024}$/.test(c.userAgent)) throw denied()
     headers.cookie=a.cookie+'='+c.cookie
-    headers['user-agent']=c.userAgent
+    if(c.userAgent) headers['user-agent']=c.userAgent
   }
   return headers
 }
@@ -64,7 +64,8 @@ export function authorityNetwork(a:Authority,c:any,signal:AbortSignal,write:bool
       signal.throwIfAborted()
       const headers=sessionHeaders(a,c)
       const socket=ws=new WebSocket(url,{lookup,followRedirects:false,perMessageDeflate:false,maxPayload:1024*1024,
-        handshakeTimeout:20000,headers:appToken?{}:{cookie:headers.cookie,origin:policy.socketOrigin,'user-agent':headers['user-agent']}})
+        handshakeTimeout:20000,headers:appToken?{}:{cookie:headers.cookie,origin:policy.socketOrigin,
+          ...(headers['user-agent']?{'user-agent':headers['user-agent']}:{})}})
       socket.on('message',(data,binary)=>{if(binary) socket.terminate();else notify({type:'message',data:data.toString()})})
       socket.on('error',()=>notify({type:'error'}))
       socket.on('close',()=>notify({type:'close'}))

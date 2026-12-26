@@ -217,6 +217,8 @@ export function authorityService(data:string,id:string,name:string,source:string
   }
   const origin='https://isolated.invalid'
   const service:ServiceDefinition={id,name,baseUrl:origin,allowedHosts:['isolated.invalid'],authMethods:methods,contracts,
+    outputPreviews:client?.preview?[{origin,method:'GET',path:client.preview.path,authMethods:methods.map(m=>m.id),
+      fields:{[client.preview.field]:{maxBytes:client.preview.maxBytes}}}]:undefined,
     openapi:pkg.apiReference && {...pkg.apiReference,servers:[{url:origin}]}}
   async function dispatch(url:URL,verb:string,signal?:AbortSignal,ctx?:{user:string;connection:string;session?:unknown;upload?:unknown;values?:Record<string,unknown>;body?:string|Uint8Array|null}){
     if(!ctx || !ctx.values || ctx.upload || url.origin!==origin || !['GET','HEAD','POST','PATCH','DELETE'].includes(verb) ||
