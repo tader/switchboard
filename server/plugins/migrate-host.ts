@@ -70,8 +70,9 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
   if ('browser' in pin) {
     const {digest,method,origin,bundle,format}=pin.browser;
     check(digest===pkg.digest && row.method_id===method && !pkg.dependencies.length);
-    check(pkg.declaration.tenant && pkg.tenants?.includes(origin));
-    const grants=bindTenant(pkg.declaration.required,origin);
+    const endpoint=pkg.tenants?.find(raw=>new URL(raw).origin===origin);
+    check(pkg.declaration.tenant && endpoint);
+    const grants=bindTenant(pkg.declaration.required,origin,pkg.declaration.tenantPage?new URL(endpoint).pathname:undefined);
     const login=grants.find(g=>g.type==='browser');
     check(login?.mode==='interactive' && login.sessionCheck && login.sessionCookie && new URL(login.start).origin===origin);
     const profile=one('SELECT * FROM browser_profiles WHERE id=? AND user_id=?',row.browser_profile_id,row.user_id);
