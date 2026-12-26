@@ -481,6 +481,17 @@ Alternatively, replace `path` with `"release": {"tag": "v1.0.0", "asset": "worke
 
 For an ongoing task, set `"background": true` in both the program grant and the host entry. Use `await ctx.program.start(name, action)` and `await ctx.program.stop(name, action)`. Repeated starts reuse the same running action for that connection. Output is discarded. Switchboard stops the direct child on connection changes, access revocation or plugin unload. On macOS and Linux, Switchboard also stops processes in the same process group when the direct child stops. Independent descendants can survive, including children that start a new session. On Windows only the direct child is stopped. Switchboard watches the host policy and checks it every 250 milliseconds as a fallback. Removing or changing the matching approval stops the direct child. Stop the program first when you need it to exit before an edit.
 
+#### Reviewed workflows
+
+An optional program for an interactive browser lookup may use `"workflow":{"base":"/drafts"}`, `"background":true` and exactly `"actions":["preview","commit","cancel"]`. Put this program alone in its optional feature and require storage. The connection owner must opt in separately. The trusted executable receives **all approved lookup cookies**. It runs with the server account’s permissions. Do not approve it if it could log credentials, execute caller-provided code or leave detached processes. This mode is unavailable on Windows.
+
+Provision one self-contained executable and add a single matching entry under `workflows` in the host policy. Supply `plugin`, `source`, `user`, `name`, `repository`, `base`, exact HTTPS `origin`, ordered `cookies`, absolute `path`, verified `sha256`, `allowUnrestrictedProcess: true` and `allowSessionTransfer: true`. No command arguments are accepted.
+
+Use POST to the base followed by a UUID and the action, without query parameters. Call `ctx.program.workflow(name, stage, data)`. An empty preview request allows stage `preview` with a structured draft containing the exact `id`. This opens one session for up to five minutes. An empty cancel request allows `cancel`. Commit requires exactly `{"confirm": <preview>}` matching the trusted program’s preview. Inspect the current state via `inspect` and then call `commit` or `cancel` on that request. Only preview accepts data. Save the pending outcome before every irreversible step. Never replay a missing result. Review outstanding external state manually after a process exit, recovery or interruption.
+
+The executable exchanges one line of JSON at a time over standard input and output. Every input includes version 1, a fresh nonce, stage and ID. Preview includes the origin, cookie pairs and draft data. Commit includes the confirmed preview. Reply within 20 seconds with a single line of at most 48 KiB containing the same nonce and a `value` object for the worker. Include a separate `preview` object only on preview. The executable must check the intended targets, show the complete preview, verify it again before submitting and stop when its input closes. Never return credentials. The host rejects a second preview or submission for the same ID using local private markers. These markers do not survive a fresh installation. Reconcile outstanding drafts before using restored data.
+
+
 ## Unrestricted plugin API
 
 A plugin is a directory with a `plugin.json` and an entry module. It can provide services (things users connect to), export helpers for other plugins, or both.

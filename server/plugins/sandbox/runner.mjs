@@ -82,6 +82,7 @@ const ctx = {
     create:(root,name,value)=>resource({type:'file',op:'create',root,name,value}),
   },
   program:{
+    workflow:(name,stage,data)=>resource({type:'program',op:'workflow',name,stage,data}),
     start:(name,action)=>resource({type:'program',op:'start',name,action}),
     stop:(name,action)=>resource({type:'program',op:'stop',name,action}),
     run:(name,action)=>resource({type:'program',name,action})},

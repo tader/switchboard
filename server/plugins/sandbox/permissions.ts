@@ -209,7 +209,7 @@ const grant = z.discriminatedUnion('type', [
     new Set([g.sessionCookie,...g.sessionCheck.extraCookies??[]]).size===1+(g.sessionCheck.extraCookies?.length??0)))
     .refine(g=>!g.oidc || (!g.sessionCookie && !!g.complete && g.mode==='interactive')),
   z.strictObject({ type:z.literal('secrets.read'), name:key }),
-  z.strictObject({ type:z.literal('program'), name:key, repository:z.string().regex(/^[\w.-]+\/[\w.-]+$/), actions:list(key), fixedCommand:z.literal(true).optional(), background:z.boolean().default(false) }),
+  z.strictObject({ type:z.literal('program'), name:key, repository:z.string().regex(/^[\w.-]+\/[\w.-]+$/), actions:list(key), workflow:z.strictObject({base:z.string().regex(/^\/[a-z][a-z0-9-]{0,63}$/)}).optional(), fixedCommand:z.literal(true).optional(), background:z.boolean().default(false) }),
 ])
 export const tenantTemplate='https://tenant.invalid'
 export const tenantOrigins=z.array(origin.refine(raw=>raw.startsWith('https://') &&
@@ -232,7 +232,7 @@ export const permissionSchema = z.strictObject({
     const all=[...value.required,...value.optional.flatMap(o=>o.grants)]
     if (all.some(g=>g.type==='program' && g.fixedCommand)) {
       const [program]=value.required
-      return all.length===1 && program?.type==='program' && !program.background &&
+      return all.length===1 && program?.type==='program' && !program.workflow && !program.background &&
         program.actions.length===1 && program.actions[0]==='run' && !value.tenant
     }
     if (all.some(g=>g.type==='browser' && g.oidc &&
@@ -260,11 +260,19 @@ export const permissionSchema = z.strictObject({
     if (value.tenant && (!rules.length || !all.every(g=>g.type==='network.http' ||
         (g.type==='browser' && !!g.sessionCheck && new URL(g.start).origin===tenantTemplate)) ||
         !rules.every(r=>r.origin===tenantTemplate && r.handler==='request' && !!(r.sessionFrom || r.shareWith)))) return false
+    const workflows=all.filter(g=>g.type==='program' && g.workflow)
     const lookup=value.required.find(g=>g.type==='browser' && g.sessionQuery)
+    if (workflows.length) {
+      const [flow]=workflows
+      if (!lookup || workflows.length!==1 || flow.type!=='program' || !flow.background ||
+          !value.required.some(g=>g.type==='storage') ||
+          !value.optional.some(o=>o.grants.length===1 && o.grants[0]===flow) ||
+          flow.actions.join(',')!=='preview,commit,cancel') return false
+    }
     if (all.some(g=>g.type==='browser' && g.sessionQuery) || rules.some(r=>r.queryBody)) {
       if (!lookup || lookup.type!=='browser' || lookup.mode!=='interactive' || !lookup.sessionQuery) return false
       const {path,probe}=lookup.sessionQuery
-      return all.every(g=>g.type==='storage'||g.type==='network.http'||g===lookup) &&
+      return all.every(g=>g.type==='storage'||g.type==='network.http'||g===lookup||g===workflows[0]) &&
         value.required.some(g=>g.type==='network.http' && g.rules.some(r=>r.queryBody && matchesQuery(r.queryBody,probe))) &&
         rules.every(r=>!!r.queryBody && r.origin===new URL(lookup.start).origin && r.path===path)
     }
@@ -412,7 +420,7 @@ export function covers(previous:Grant[], next:Grant): boolean {
         (old.mode === 'read-write' || next.mode === 'read')
       case 'browser': return old.type === next.type && next.mode === old.mode && next.start === old.start && old.complete === next.complete && old.sessionCookie === next.sessionCookie && JSON.stringify(old.sessionQuery)===JSON.stringify(next.sessionQuery) && JSON.stringify(old.operation)===JSON.stringify(next.operation) && JSON.stringify(old.sessionCheck)===JSON.stringify(next.sessionCheck) && JSON.stringify(old.oidc)===JSON.stringify(next.oidc)
       case 'program': return old.type === next.type && next.name === old.name &&
-        next.fixedCommand === old.fixedCommand && next.repository === old.repository && next.background === old.background && subset(next.actions, old.actions)
+        JSON.stringify(next.workflow)===JSON.stringify(old.workflow) && next.fixedCommand === old.fixedCommand && next.repository === old.repository && next.background === old.background && subset(next.actions, old.actions)
       case 'secrets.read': return old.type === next.type && next.name === old.name
       default: return old.type === next.type
     }

@@ -1,4 +1,5 @@
 import {profileServices} from './host-profile.ts'
+import { workflowPrograms } from './workflow.ts'
 import {adapterService} from './auth-adapter.ts'
 import { queryWorker } from './session-query.ts'
 import { operationWorker } from './operation-browser.ts'
@@ -39,7 +40,7 @@ import { forwardStream } from './stream.ts'
 import { runIsolated, streamResult } from './run.ts'
 
 // Only the host can register a dispatch function. Never deserialize executable hooks.
-type Scope = {query?:ReturnType<typeof queryWorker>;operation?:ReturnType<typeof operationWorker>;headers?:Headers;linked?:ReturnType<typeof import('./session-link.ts').linkedSession>;upload?:Upload; sharedToken?:string; streaming?:boolean; user:string; connection:string; origin?:string; session?:Parameters<typeof sessionHeader>[1]; values?:Record<string,unknown>; body?:Uint8Array|string|null}
+type Scope = {workflow?:ReturnType<ReturnType<typeof workflowPrograms>['bind']>;query?:ReturnType<typeof queryWorker>;operation?:ReturnType<typeof operationWorker>;headers?:Headers;linked?:ReturnType<typeof import('./session-link.ts').linkedSession>;upload?:Upload; sharedToken?:string; streaming?:boolean; user:string; connection:string; origin?:string; session?:Parameters<typeof sessionHeader>[1]; values?:Record<string,unknown>; body?:Uint8Array|string|null}
 type Dispatch = (url:URL, method:string, signal?:AbortSignal, scope?:Scope) => Promise<Response>
 export const localDispatch = new WeakMap<ServiceDefinition,Dispatch>()
 
@@ -98,6 +99,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
         (!any && !active.some(r=>r.origin===parsed.origin))) throw forbidden('Choose an approved server origin')
     return parsed.origin
   }
+  let workflows:ReturnType<typeof workflowPrograms>|undefined
   let manager:ReturnType<typeof backgroundPrograms>|undefined
   const guardedStore = (scope:Scope,signal?:AbortSignal)=>{
     const store=storageFor(config.dataDir,pkg.identity,scope.user,scope.connection)
@@ -120,7 +122,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
       if (!call) throw forbidden('Unavailable helper')
       return call(operation,input,signal)
     },
-    resources:scope && grants.some(g=>g.type==='program'||g.type==='filesystem') ? resources(config.dataDir,p.id,resourceSource,grants,scope.user,scope.values ?? {},manager ? {connection:scope.connection,manager} : undefined) : undefined,
+    resources:scope && grants.some(g=>g.type==='program'||g.type==='filesystem') ? resources(config.dataDir,p.id,resourceSource,grants,scope.user,scope.values ?? {},manager ? {connection:scope.connection,manager,workflow:scope.workflow} : undefined) : undefined,
     storage:scope && grants.some(g => g.type === 'storage') ? guardedStore(scope,signal) : undefined,
     source:pkg.code, bundle:pkg.bundle, args:{...args, features, target,
       ...(scope?.operation?{linked:scope.operation.linked}:scope?.linked?.worker?{linked:{origin:scope.linked.worker.origin,account:scope.linked.worker.account,pagePath:pages.get(scope.linked.worker.origin)}}:{})},
@@ -214,7 +216,8 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
   for (const rule of duplex) fields.push({key:relayField(rule),type:'boolean',default:false,
     label:'Allow two-way WebSocket messages at '+rule.origin+rule.path,
     description:'Clients with this connection can send arbitrary commands, including changes to data. Select at most one relay.'})
-  for (const option of options) fields.push({key:option.field,type:'boolean',label:option.reason,default:false})
+  for (const option of options) fields.push({key:option.field,type:'boolean',label:option.reason,default:false,
+    ...(option.grants.some(g=>g.type==='program' && g.workflow)?{description:'Share approved browser cookies with a native program running with full server permissions. This program can submit changes.'}:{})})
   for (const root of new Set(grants.flatMap(g=>g.type==='filesystem' ? [g.root] : []))) {
     fields.push({key:'folder_'+root,label:'Folder alias for '+root,required:pkg.declaration.required.some(g=>g.type==='filesystem' && g.root===root),description:'Use the alias assigned by your administrator.'})
   }
@@ -514,6 +517,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
       } finally {off();offAccess()}
     },methodServers)
   if (duplex.length) bindRelay(service,lifetime.signal,sourceBinding,values=>selectedGrants(pkg.declaration,enabled(values)))
+  if (grants.some(g=>g.type==='program' && g.workflow)) workflows=workflowPrograms(config.dataDir,p.id,resourceSource)
   if (grants.some(g=>g.type==='program' && g.background)) manager=backgroundPrograms()
   localDispatch.set(service,async (url,method,signal,scope) => {
     if (info.localOperations.length) throw forbidden('Use local operations')
@@ -558,6 +562,10 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
         try { body=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.from(scope.body))) }
         catch { throw forbidden('Expected JSON') }
       }
+    }
+    if (scope?.query && scope.session?.queryValues && workflows) {
+      scope.workflow=workflows.bind(effective,{user:scope.user,connection:scope.connection,method,url,body,
+        values:scope.session.queryValues,expires:scope.session.expires})
     }
     const allowed = forHandler(effective,worker?'request':undefined)
     const allPaths = allowed.some(g=>g.type==='network.connect'||g.type==='network.local')
@@ -605,7 +613,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
   let stopped:Promise<void>|undefined
   const cancel=()=>{
     lifetime.abort()
-    stopped ??= manager?.dispose()
+    stopped ??= Promise.all([manager?.dispose(),workflows?.dispose()]).then(()=>undefined)
   }
   const instance:PluginInstance={services:info.helperOnly ? [] : [service],dispose:async()=>{ cancel(); await stopped }}
   if (info.helpers.length) helpers.set(instance,async (operation,input,signal)=>{
