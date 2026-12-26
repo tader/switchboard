@@ -130,6 +130,9 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
         <p className="break-all">POST {grant.bridge.gateway[grant.actions?.[0]==='write'?'write':'read'].join(', ')}</p>
       </div>}
       {grant.type === 'program' && !grant.bridge && !grant.fixedCommand && <div className="space-y-1">Run {grant.name} {grant.background ? 'in the background until stopped or revoked' : 'in the foreground'} from {grant.repository} with the server account’s full permissions. Actions include {grant.actions?.join(', ')}. This program can access files, credentials and networks outside the plugin’s permissions. Separate host approval is required. Independent child processes may keep running after revocation.
+        {grant.authority && <p>Use a session from {grant.authority.provider} for {grant.authority.consumer}. Verify the account at {grant.authority.origin}{grant.authority.identity}. The external sign-in program handles session credentials. Browser sign-in can reach both public and local networks. Desktop import reads local application files and a macOS Keychain item.</p>}
+        {grant.authority?.client && <p>Switchboard sends credentials to {grant.authority.origin}. Approved paths and scopes by action</p>}
+        {grant.authority?.client && <pre className="whitespace-pre-wrap break-all">{JSON.stringify(grant.authority.client,null,2)}</pre>}
         {grant.workflow && <p>Transfer approved browser lookup cookies to this program. POST {grant.workflow.base}/{'{id}'}/preview starts a five-minute session. Commit requires the exact preview. Cancel closes the session.</p>}</div>}
       {grant.type === 'network.connect' && <strong>Internet access to a server chosen per connection, including all paths and methods.</strong>}
       {grant.type === 'network.local' && <strong>Local network access including localhost, all paths and methods on the chosen server.</strong>}

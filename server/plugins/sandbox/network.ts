@@ -65,6 +65,11 @@ function pinnedLookup(address:string):NonNullable<http.ClientRequestArgs['lookup
   }
 }
 
+export async function publicSocketLookup(url:URL,signal:AbortSignal) {
+  const addresses=await checkedAddresses([{type:'network.connect'}],'https://'+url.host+'/','GET',signal)
+  return pinnedLookup(addresses[0])
+}
+
 export async function relayLookup(rule:Rule,signal:AbortSignal) {
   if (!rule.duplex || !rule.origin.startsWith('ws') || rule.query.length) throw forbidden('Relay denied')
   const addresses=await checkedAddresses([{type:'network.http',rules:[rule]}],rule.origin+rule.path,'GET',signal)

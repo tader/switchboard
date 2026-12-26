@@ -306,7 +306,7 @@ class PluginManager {
         const ctx = this.context(p);
         return setup(ctx);
       };
-      const pending = Promise.resolve(isolated ? isolatedInstance(p,kind=>this.log(p,'warn','Denied isolated operation: '+kind),dep=>this.plugins.get(dep)?.instance,this.oauthSecret(p),this.hostSetting(p,0),this.hostOffline(p),this.hostSetting(p,2)) : legacy()).then((value) => {
+      const pending = Promise.resolve(isolated ? isolatedInstance(p,kind=>this.log(p,'warn','Denied isolated operation: '+kind),dep=>this.plugins.get(dep)?.instance,this.oauthSecret(p),this.hostSetting(p,0),this.hostOffline(p),this.hostSetting(p,2),this.hostSetting(p,3),this.hostSetting(p,4)) : legacy()).then((value) => {
         candidate = value ?? {};
         // A timeout does not cancel the factory. Dispose a late result instead
         // of leaving its helpers, listeners and locks outside manager ownership.

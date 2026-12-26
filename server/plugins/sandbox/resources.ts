@@ -13,6 +13,9 @@ const key = z.string().regex(/^[a-z][a-z0-9._-]{0,95}$/)
 const hostPath = z.string().refine(isAbsolute)
 const owner = { plugin:key, source:z.string().min(1), user:z.string().min(1) }
 export const policy = z.strictObject({
+  authorities:z.array(z.strictObject({...owner,name:key,repository:z.string(),directory:hostPath,
+    sha256:z.string().regex(/^[a-f0-9]{64}$/),actions:z.array(z.enum(['read','write','source','desktop','browser','oauth','stream'])).min(1).max(7),
+    allowUnrestrictedProcess:z.literal(true)})).optional(),
   bridges:z.array(z.strictObject({...owner,name:key,repository:z.string(),directory:hostPath,device:z.literal(true).optional(),
     gateway:z.strictObject({profiles:endpoints,allowProfileTokens:z.literal(true)}).optional(),
     sha256:z.string().regex(/^[a-f0-9]{64}$/),actions:z.array(z.enum(['read','write','send'])).min(1).max(3),
@@ -50,7 +53,7 @@ export function resources(dataDir:string, plugin:string, source:string, grants:G
     if (task.success) {
       const {name,action,op} = task.data
       const select=(policy:typeof config)=>policy.programs.filter(p=>p.user===user && p.plugin===plugin && p.source===source && p.name===name && p.action===action &&
-        grants.some(g=>g.type==='program' && !g.bridge && !g.workflow && !g.fixedCommand && g.background===!!op && p.background===!!op && g.name===name && g.repository===p.repository && g.actions.includes(action)))
+        grants.some(g=>g.type==='program' && !g.authority && !g.bridge && !g.workflow && !g.fixedCommand && g.background===!!op && p.background===!!op && g.name===name && g.repository===p.repository && g.actions.includes(action)))
       const matches=select(config)
       if (matches.length!==1) throw Error('Program denied')
       const entry = matches[0]

@@ -1,5 +1,7 @@
 import { inspectWebApi, webTransition } from './migrate-web-api.ts';
 import { webBinding } from './sandbox/web-account.ts';
+import {peerConnection} from '../peers.ts';
+import {authorityBinding} from './sandbox/authority.ts';
 import { passwordLogin } from './sandbox/browser-password.ts';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
@@ -78,6 +80,10 @@ const policy = z.union([
     provider:z.string().regex(/^[a-z][a-z0-9-]{0,63}$/), providerPath:z.string().min(1),
     providerDigest:sessionPin.shape.digest, reference:name, pagePath:z.string().min(2).max(512).optional(),
     access:name, features:z.array(name).max(32),
+  })}),
+  transition.extend({authority:z.strictObject({
+    digest:sessionPin.shape.digest,sha256:sessionPin.shape.digest,method:name,
+    mode:z.enum(['desktop','browser','oauth','source']),reference:name.optional(),access:z.enum(['read','write']).optional(),
   })}),
   transition.extend({device:z.strictObject({
     digest:sessionPin.shape.digest, method:name, sha256:sessionPin.shape.digest,
@@ -421,6 +427,72 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
     }
     return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,origin,pagePath,
       provider,providerConnection:parent.id,access,features,rules,review};
+  }
+  if ('authority' in pin) {
+    const {digest,method,sha256:hash,mode,access,reference}=pin.authority;
+    const [grant]=pkg.declaration.required;
+    check(grant.type==='program' && grant.authority && !pkg.dependencies.length &&
+      digest===pkg.digest && row.method_id===method && row.account_id &&
+      method===(mode==='source'?'authentication-source':mode) && pin.repo===grant.repository &&
+      pin.path==='plugins/'+pin.id);
+    const credentials=decrypt(row.credentials_enc);
+    const values=decrypt(row.config_enc);
+    const next=authorityBinding(pkg,mode);
+    const program=devicePrograms(config.dataDir,pin.id,pin.repo+'/'+pin.path,grant,new AbortController().signal,true);
+    const local=program.decision(row.user_id);
+    check(local.sha256===hash && bridgeDigest(local.directory)===hash && local.actions.some(v=>v===mode));
+    const a=grant.authority;
+    let sourceStamp:string|undefined,verifySource=false;
+    if(a.client){
+      check(pin.id===a.consumer && (mode==='oauth'||mode==='source') && access && values.access===access &&
+        Object.keys(values).every(key=>key==='access'||key==='authenticationSource'));
+      if(access==='write') check(local.actions.includes('write') &&
+        pkg.review.candidate.grants.some(g=>g.type==='program' && g.actions[0]==='write'));
+      if(mode==='source'){
+        check(reference==='authenticationSource' && credentials.kind==='web' && values.authenticationSource);
+        const parent=one('SELECT * FROM connections WHERE id=? AND user_id=? AND status=?',values.authenticationSource,row.user_id,'ok');
+        check(parent && parent.id===values.authenticationSource);
+        if(parent.peer_id){
+          const remote=peerConnection(row.user_id,parent.peer_id,parent.remote_connection_id);
+          check(remote.route.length===1 && remote.status==='ok' && remote.serviceId===a.provider &&
+            remote.credentialProvider?.format===next.format);
+          sourceStamp=sha256(JSON.stringify([connectionStamp(parent),parent.peer_id,parent.remote_connection_id,remote]));
+          // No local account metadata is available on direct peer descriptors.
+          verifySource=true;
+        }else{
+          check(parent.service_id===a.provider && parent.account_id===row.account_id &&
+            decrypt(parent.credentials_enc)?.session?.owner===row.user_id);
+          sourceStamp=connectionStamp(parent);
+        }
+      }else check(!reference && !values.authenticationSource && credentials.clientId && credentials.clientId===entry.values.clientId);
+      const fields=hostFields({id:pin.id,manifest,source});
+      check(fields.length===5);
+      for (const [index,key] of ['clientId','clientSecret','socketMode','socketAppId','socketAppToken'].entries()){
+        const value=entry.values[key],dest=fields[index].key;
+        if(value===undefined) continue;
+        check((settings[dest]===undefined || settings[dest]===value) &&
+          (index===2?typeof value==='boolean':typeof value==='string' && value.length<=8192));
+        settings[dest]=value;
+      }
+    }else{
+      check(pin.id===a.provider && !access && !reference && (mode==='browser'||mode==='desktop') &&
+        credentials.bundle?.kind==='web' && credentials.selected?.url===values.workspaceUrl &&
+        new URL(values.workspaceUrl).protocol==='https:' && new URL(values.workspaceUrl).hostname.endsWith('.'+new URL(a.origin).hostname) &&
+        Object.keys(values).length===1 && z.string().uuid().safeParse(credentials.profile).success);
+    }
+    const current=a.client?credentials:credentials.bundle;
+    check(current.teamId+':'+current.userId===row.account_id && current.accessToken);
+    const review=sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc,next.method,local,values.authenticationSource,sourceStamp]));
+    if (apply!==undefined) {
+      check(db.isTransaction && apply===review);
+      if(a.client) run('UPDATE plugins SET settings_enc=? WHERE id=?',encrypt(settings),pin.id);
+      const recovery={config:row.config_enc,credentials:row.credentials_enc};
+      const session={owner:row.user_id,mode,binding:next.binding,credentials,account:row.account_id,ref:values.authenticationSource,verifySource};
+      check(run(`UPDATE connections SET method_id=?,credentials_enc=?,policy_identity_enc=NULL,updated_at=?
+        WHERE id=? AND binding_revision=? AND method_id=?`,
+        next.method,encrypt({session,recovery}),Date.now(),id,row.binding_revision,method).changes===1);
+    }
+    return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,hash,review,mode,access,origin:a.origin};
   }
   if ('device' in pin) {
     const {digest,method,sha256:hash,mode,access}=pin.device;

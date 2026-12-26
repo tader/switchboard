@@ -1,6 +1,7 @@
 import {apiContracts} from './api-contracts.ts'
 import {webApiService} from './web-api.ts'
 import {webAccountService} from './web-account.ts'
+import {authorityService} from './authority.ts'
 import { passwordLogin } from './browser-password.ts'
 import {pairingService} from './pairing.ts'
 import {gatewayService} from './gateway-service.ts'
@@ -60,7 +61,7 @@ export function cancelIsolated(instance?:PluginInstance) {
   if (instance) cancellation.get(instance)?.()
 }
 
-export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>void,dependency?:(id:string)=>PluginInstance|undefined,clientSecret?:string,clientId?:string,offlineAccess=false,tenant?:string):Promise<PluginInstance> {
+export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>void,dependency?:(id:string)=>PluginInstance|undefined,clientSecret?:string,clientId?:string,offlineAccess=false,tenant?:string,appId?:string,appToken?:string):Promise<PluginInstance> {
   const pkg = isolatedPackage(p.dir,p.manifest,p.source)
   if (pkg.previous?.digest !== pkg.digest || pkg.review.requiresReview) throw forbidden('Permission approval required')
   const lifetime = new AbortController()
@@ -159,11 +160,13 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     contracts:z.array(z.string().max(128)).max(128).default([]),
     helperOnly:z.boolean().default(false),
   }).parse(await invoke(describe))
-  if (grants[0]?.type==='program' && grants[0].bridge) {
+  if (grants[0]?.type==='program' && (grants[0].bridge||grants[0].authority)) {
     if (pkg.dependencies.length) throw forbidden('A local bridge must be independent')
-    const {service,bound,dispatch}=grants[0].bridge.pairing?
+    const {service,bound,dispatch}=grants[0].authority?
+      authorityService(config.dataDir,p.id,info.name,resourceSource,pkg,lifetime.signal,info.contracts,{clientId,clientSecret,events:offlineAccess,appId,appToken}):
+      grants[0].bridge!.pairing?
       deviceService(config.dataDir,p.id,info.name,resourceSource,pkg,lifetime.signal,info.contracts):
-      (grants[0].bridge.gateway?gatewayService:bridgeService)(config.dataDir,p.id,info.name,resourceSource,pkg,lifetime.signal)
+      (grants[0].bridge!.gateway?gatewayService:bridgeService)(config.dataDir,p.id,info.name,resourceSource,pkg,lifetime.signal)
     connectionBindings.set(service,bound)
     localDispatch.set(service,dispatch)
     const cancel=()=>lifetime.abort()

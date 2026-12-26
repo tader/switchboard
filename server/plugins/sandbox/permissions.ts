@@ -1,6 +1,7 @@
 import {apiContractsSchema} from './api-contract-policy.ts'
 import {webApiSchema} from './web-api-policy.ts'
 import {webAccountSchema} from './web-account-schema.ts'
+import {authoritySchema} from './authority-schema.ts'
 import {pairingSchema} from './pairing-schema.ts'
 import { gateway } from './gateway-policy.ts'
 import {profileSchema} from './profile-schema.ts'
@@ -242,7 +243,7 @@ const grant = z.discriminatedUnion('type', [
     new Set([g.sessionCookie,...g.sessionCheck.extraCookies??[]]).size===1+(g.sessionCheck.extraCookies?.length??0)))
     .refine(g=>!g.oidc || (!g.sessionCookie && !!g.complete && g.mode==='interactive')),
   z.strictObject({ type:z.literal('secrets.read'), name:key }),
-  z.strictObject({ type:z.literal('program'), name:key, repository:z.string().regex(/^[\w.-]+\/[\w.-]+$/), actions:list(key), workflow:z.strictObject({base:z.string().regex(/^\/[a-z][a-z0-9-]{0,63}$/)}).optional(), fixedCommand:z.literal(true).optional(), bridge:z.strictObject({gateway:gateway.optional(),account:z.literal(true).optional(),pairing:z.array(z.enum(['qr','phone'])).min(1).max(2).refine(a=>new Set(a).size===a.length).optional()}).optional(), background:z.boolean().default(false) }),
+  z.strictObject({ type:z.literal('program'), name:key, repository:z.string().regex(/^[\w.-]+\/[\w.-]+$/), actions:list(key), authority:authoritySchema.optional(), workflow:z.strictObject({base:z.string().regex(/^\/[a-z][a-z0-9-]{0,63}$/)}).optional(), fixedCommand:z.literal(true).optional(), bridge:z.strictObject({gateway:gateway.optional(),account:z.literal(true).optional(),pairing:z.array(z.enum(['qr','phone'])).min(1).max(2).refine(a=>new Set(a).size===a.length).optional()}).optional(), background:z.boolean().default(false) }),
 ])
 export const tenantTemplate='https://tenant.invalid'
 export const tenantOrigins=z.array(origin.refine(raw=>raw.startsWith('https://') &&
@@ -263,6 +264,15 @@ export const permissionSchema = z.strictObject({
 }).refine(value => new Set(value.optional.map(o => o.feature)).size === value.optional.length)
   .refine(value=>{
     const all=[...value.required,...value.optional.flatMap(o=>o.grants)]
+    if (all.some(g=>g.type==='program' && g.authority)) {
+      const [base]=value.required
+      if (value.required.length!==1 || base.type!=='program' || !base.authority || value.tenant || value.tenantPage) return false
+      const extra=base.authority.client?['source','oauth','write','stream']:['desktop','browser']
+      return base.actions[0]==='read' && value.optional.every(o=>o.grants.length===1) &&
+        all.every(g=>g.type==='program' && g.name===base.name && g.repository===base.repository &&
+          !g.workflow && !g.fixedCommand && !g.bridge && g.background && g.actions.length===1 &&
+          (g===base || (!g.authority && extra.includes(g.actions[0]))))
+    }
     if (all.some(g=>g.type==='program' && g.bridge)) {
       const [base]=value.required
       return value.required.length===1 && base.type==='program' && !!base.bridge && !value.tenant &&
@@ -499,7 +509,7 @@ export function covers(previous:Grant[], next:Grant): boolean {
         (old.mode === 'read-write' || next.mode === 'read')
       case 'browser': return old.type === next.type && next.mode === old.mode && next.start === old.start && old.complete === next.complete && old.passwordForm===next.passwordForm && old.sessionCookie === next.sessionCookie && JSON.stringify(old.sessionQuery)===JSON.stringify(next.sessionQuery) && JSON.stringify(old.operation)===JSON.stringify(next.operation) && JSON.stringify(old.sessionCheck)===JSON.stringify(next.sessionCheck) && JSON.stringify(old.oidc)===JSON.stringify(next.oidc)
       case 'program': return old.type === next.type && next.name === old.name &&
-        JSON.stringify(next.workflow)===JSON.stringify(old.workflow) && JSON.stringify(next.bridge)===JSON.stringify(old.bridge) && next.fixedCommand === old.fixedCommand && next.repository === old.repository && next.background === old.background && subset(next.actions, old.actions)
+        JSON.stringify(next.authority)===JSON.stringify(old.authority) && JSON.stringify(next.workflow)===JSON.stringify(old.workflow) && JSON.stringify(next.bridge)===JSON.stringify(old.bridge) && next.fixedCommand === old.fixedCommand && next.repository === old.repository && next.background === old.background && subset(next.actions, old.actions)
       case 'secrets.read': return old.type === next.type && next.name === old.name
       default: return old.type === next.type
     }

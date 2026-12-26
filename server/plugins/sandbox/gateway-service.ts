@@ -45,7 +45,7 @@ export function gatewayService(data:string,id:string,name:string,source:string,p
   function prepare(owner:string,profiles:unknown,tokens:unknown,write:boolean){
     lifetime.throwIfAborted()
     const entry=programs.decision(owner)
-    check(entry.gateway && (!write||entry.actions.includes('write')))
+    check('gateway' in entry && entry.gateway && (!write||entry.actions.includes('write')))
     check(bridgeDigest(entry.directory)===entry.sha256)
     const accepted=endpoints.safeParse(profiles),secrets=profileKeys.safeParse(tokens)
     check(accepted.success && secrets.success)

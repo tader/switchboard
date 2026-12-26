@@ -42,6 +42,14 @@ export function serviceKey(key:Record<string,unknown>,subject:string,tokenUrl:st
 export function hostFields(p:Pick<PluginRecord,'id'|'source'|'manifest'>):Field[] {
   const parsed=permissionSchema.safeParse(p.manifest.permissions)
   const grant=parsed.success && parsed.data.required[0]
+  if (grant && grant.type==='program' && grant.authority?.client) {
+    const key='sbOAuth_'+digest([p.id,p.source?.repo.toLowerCase(),p.source?.path,grant])
+    return [{key:key+'_id',label:'OAuth client ID for '+grant.authority.origin},
+      {key:key+'_secret',label:'OAuth client secret',type:'secret'},
+      {key:key+'_events',label:'Use an app for event streams',type:'boolean'},
+      {key:key+'_app',label:'Event application ID'},
+      {key:key+'_appToken',label:'Event application token',type:'secret'}]
+  }
   if (!grant || grant.type!=='network.http') return []
   const rule=grant.rules[0]
   if (rule.webApi?.app?.owner===p.id) {

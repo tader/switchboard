@@ -10,13 +10,16 @@ import {readPolicy} from './resources.ts'
 import {forbidden} from '../../http.ts'
 
 type Publish=(batch:unknown)=>Promise<void>
-type Waiting={resolve:(value:any)=>void;reject:()=>void;publish?:Publish}
+export type ProgramRPC=(input:any,notify:(event:object)=>void)=>Promise<unknown>
+type Waiting={rpc?:ProgramRPC;calls:number;resolve:(value:any)=>void;reject:()=>void;publish?:Publish}
 const denied=()=>forbidden('Device program approval required')
 
-export function devicePrograms(data:string,plugin:string,source:string,grant:{name:string;repository:string;gateway?:true},lifetime:AbortSignal){
+export function devicePrograms(data:string,plugin:string,source:string,grant:{name:string;repository:string;gateway?:true},lifetime:AbortSignal,authority=false){
   const active=new Map<string,ReturnType<typeof launch>>()
   function decision(owner:string) {
-    const matches=readPolicy(data).bridges.filter(b=>(grant.gateway?!!b.gateway:!!b.device) && b.user===owner && b.source===source &&
+    const policy=readPolicy(data)
+    const entries=authority?(policy.authorities??[]):policy.bridges.filter(b=>grant.gateway?!!b.gateway:!!b.device)
+    const matches=entries.filter(b=> b.user===owner && b.source===source &&
       b.plugin===plugin && b.name===grant.name && b.repository===grant.repository && b.actions.includes('read'))
     if (matches.length!==1) throw denied()
     return matches[0]
@@ -76,7 +79,15 @@ export function devicePrograms(data:string,plugin:string,source:string,grant:{na
           if (!job) continue
           guard.check()
           if (closed) return
-          if (message.batch && job.publish) {
+          if (job.rpc && message.rpc) {
+            const {request}=message
+            if (typeof request!=='string' || request.length>64 || ++job.calls>32) return stop()
+            const reply=(value:object)=>{
+              if (waiting.has(id)) send({id,request,...value})
+            }
+            void job.rpc(message.rpc,event=>{if(waiting.has(id)) send({id,event})})
+              .then(answer=>reply({answer}),()=>reply({failed:true})).finally(()=>job.calls--)
+          } else if (message.batch && job.publish) {
             const publish=job.publish
             job.publish=undefined
             void publish(message.batch).then(()=>{
@@ -87,7 +98,7 @@ export function devicePrograms(data:string,plugin:string,source:string,grant:{na
         } catch {stop()}
       }
     })
-    async function call(input:object,signal:AbortSignal,publish?:Publish){
+    async function call(input:object,signal:AbortSignal,publish?:Publish,rpc?:ProgramRPC){
       guard.check()
       if (closed || waiting.size>=64 || (grant.gateway?Buffer.byteLength(JSON.stringify(input))>7*1024*1024:JSON.stringify(input).length>1024*1024)) throw denied()
       const id=randomUUID()
@@ -98,21 +109,21 @@ export function devicePrograms(data:string,plugin:string,source:string,grant:{na
       signal.addEventListener('abort',cancel,{once:true})
       try {
         return await new Promise<any>((resolve,reject)=>{
-          waiting.set(id,{resolve,reject:()=>reject(Error('Device operation interrupted or unavailable')),publish})
+          waiting.set(id,{rpc,calls:0,resolve,reject:()=>reject(Error('Device operation interrupted or unavailable')),publish})
           send({id,input})
         })
       } finally {waiting.delete(id);signal.removeEventListener('abort',cancel)}
     }
     return {signature,call,stop}
   }
-  async function call(owner:string,input:object,write=false,signal?:AbortSignal,publish?:Publish,expected?:string){
+  async function call(owner:string,input:object,write=false,signal?:AbortSignal,publish?:Publish,expected?:string,rpc?:ProgramRPC){
     const entry=decision(owner)
     if(expected!==undefined && JSON.stringify(entry)!==expected) throw denied()
     if(write && !entry.actions.includes('write')) throw denied()
     let process=active.get(owner)
     if (process && process.signature!==JSON.stringify(entry)) {process.stop();process=undefined}
     if (!process) {process=launch(owner,entry);active.set(owner,process)}
-    return process.call(input,AbortSignal.any([lifetime,signal??lifetime,...(publish?[]:[AbortSignal.timeout(90_000)])]),publish)
+    return process.call(input,AbortSignal.any([lifetime,signal??lifetime,...(publish?[]:[AbortSignal.timeout(90_000)])]),publish,rpc)
   }
   function stopAll(){for(const process of active.values())process.stop()}
   return {call,decision,stopAll}

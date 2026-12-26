@@ -172,7 +172,7 @@ export function isolatedPackage(dir:string, manifest:PluginManifest, source?:Sou
     const file=z.literal('openapi.json').parse(manifest.apiReference)
     const data=read(file)
     hash.update(JSON.stringify([file,data.length])).update(data)
-    const schema=manifest.permissions?.required?.some(g=>(g.type==='network.http' && g.rules.some(r=>r.adapter || r.profile)) || (g.type==='program' && g.bridge))
+    const schema=manifest.permissions?.required?.some(g=>(g.type==='network.http' && g.rules.some(r=>r.adapter || r.profile)) || (g.type==='program' && (g.bridge||g.authority)))
       ? manifest.permissions.required.some(g=>g.type==='program' && g.bridge?.gateway)?gatewayReference:adapterReference:isolatedReference
     const parsed=JSON.parse(data.toString())
     if (manifest.permissions?.required?.some(g=>g.type==='network.http' && g.rules.some(r=>r.profile))) {
