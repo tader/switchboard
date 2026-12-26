@@ -344,6 +344,29 @@ function ServerList({value,onChange,disabled,page,pairing}:{pairing?:boolean;pag
   </label>;
 }
 
+export function bulkApproval(changes: PluginPlan['changes'], choices: Map<string, string[]>) {
+  const next = new Map(choices);
+  let total = 0, selected = 0, unrestricted = 0, optional = 0;
+  for (const change of changes) {
+    const { id, permissions, approvalRequired } = change;
+    if (!permissions && (!approvalRequired || 'contract' in change)) continue;
+    if (permissions && !permissions.required.every(supported)) continue;
+    if (approvalRequired) {
+      total++;
+      if (choices.has(id)) selected++;
+      if (!permissions) unrestricted++;
+    }
+    const features = choices.get(id) ?? change.features ?? [];
+    const available = permissions?.optional.filter(o => o.grants.every(supported)) ?? [];
+    const missing = available.filter(o => !features.includes(o.feature));
+    optional += available.length;
+    total += available.length;
+    selected += available.length - missing.length;
+    if (approvalRequired || missing.length) next.set(id, [...features, ...missing.map(o => o.feature)]);
+  }
+  return { next, total, selected, unrestricted, optional };
+}
+
 export function PluginChangeDialog({ request, onClose, onApplied }: { request: PluginChangeRequest | null; onClose: () => void; onApplied: (plugins: PluginInfo[]) => void }) {
   const [repo, setRepo] = useState('');
   const [ref, setRef] = useState('');
@@ -362,6 +385,7 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
   const [addresses,setAddresses]=useState(new Map<string,string>());
   useEffect(() => { setChoices(new Map()); setAddresses(new Map()); }, [plan]);
   const addressText=(c:PluginPlan['changes'][number])=>addresses.get(c.id) ?? c.tenants?.join(', ') ?? '';
+  const bulk = bulkApproval(plan?.changes ?? [], choices);
   const blocked = plan?.changes.some(c => (
     (c.permissions?.tenant && !validServers(addressText(c),c.permissions.tenantPage,!!(c.permissions.required[0]?.rules?.[0]?.profile || c.permissions.required[0]?.rules?.[0]?.pairing))) || (c.permissions && !c.permissions.required.every(supported)) || (c.approvalRequired && !choices.has(c.id))
   ));
@@ -427,6 +451,14 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
   return <Dialog reportOrigin={request?.kind === 'update' ? request.plugins.length === 1 ? `plugin:${request.plugins[0].id}` : 'unknown' : undefined} open={!!request} onClose={() => { if (!busy) onClose(); }} title={title}>
     <form onSubmit={submit} className="space-y-4">
       {plan ? <>
+        {bulk.total > 1 && <div className="sticky -top-1 z-10 flex items-center justify-between gap-3 border-b border-zinc-200 bg-white py-2 dark:border-zinc-800 dark:bg-zinc-900">
+          <div className="text-sm" aria-live="polite">
+            <span className="font-medium">{bulk.selected} of {bulk.total} selected</span>
+            {bulk.optional > 0 && <p className="text-xs text-zinc-500 dark:text-zinc-400">Includes optional permissions</p>}
+            {bulk.unrestricted > 0 && <p className="text-xs font-medium">Includes unrestricted access for {bulk.unrestricted} {bulk.unrestricted === 1 ? 'plugin' : 'plugins'}</p>}
+          </div>
+          <Button disabled={busy || bulk.selected === bulk.total} onClick={() => setChoices(bulk.next)}>Approve all</Button>
+        </div>}
         <div className="space-y-3">{plan.changes.map((c) => <div key={c.id} className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
           <div className="flex items-center justify-between gap-2"><span className="font-semibold">{c.name}</span><Badge>{c.dependency ? 'Dependency' : c.action === 'install' ? 'Install' : 'Update'}</Badge></div>
           <p className="mt-1 text-xs">{c.fromVersion ? `${c.fromVersion} → ${c.version}` : c.version}</p>
@@ -519,7 +551,7 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
       </>}
       {!plan && <Alert tone="amber">Legacy plugins run with full access to Switchboard and its stored credentials. Only install plugins you trust.</Alert>}
       {error && <Alert site="PluginChanges" failure={error} />}
-      <div className="flex justify-end gap-2">
+      <div className="flex flex-wrap justify-end gap-2">
         <Button onClick={onClose} disabled={busy}>Cancel</Button>
         {plan && <Button disabled={busy} onClick={() => { setPlan(null); setError(''); }}>Back</Button>}
         <Button type="submit" variant="primary" loading={busy} disabled={blocked}>{plan ? updating ? 'Apply update' : 'Install' : 'Review changes'}</Button>
