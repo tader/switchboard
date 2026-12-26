@@ -306,7 +306,7 @@ class PluginManager {
         const ctx = this.context(p);
         return setup(ctx);
       };
-      const pending = Promise.resolve(isolated ? isolatedInstance(p,kind=>this.log(p,'warn','Denied isolated operation: '+kind),dep=>this.plugins.get(dep)?.instance,this.oauthSecret(p),this.hostSetting(p,0),this.hostOffline(p)) : legacy()).then((value) => {
+      const pending = Promise.resolve(isolated ? isolatedInstance(p,kind=>this.log(p,'warn','Denied isolated operation: '+kind),dep=>this.plugins.get(dep)?.instance,this.oauthSecret(p),this.hostSetting(p,0),this.hostOffline(p),this.hostSetting(p,2)) : legacy()).then((value) => {
         candidate = value ?? {};
         // A timeout does not cancel the factory. Dispose a late result instead
         // of leaving its helpers, listeners and locks outside manager ownership.
@@ -809,9 +809,19 @@ export function validateManifest(m: PluginManifest, builtin = false) {
   if (m.permissions?.required.some(g => g.type === 'network.http' && g.rules.some(r => r.hostApi)) &&
       (m.settings?.length || m.dependencies?.length || m.apiReference || m.contractDependencies?.length))
     throw badRequest('Host APIs use only host-managed settings and references');
-  if (m.permissions?.required.some(g => g.type === 'network.http' && g.rules.some(r => r.adapter || r.profile || r.pairing)) &&
+  if (m.permissions?.required.some(g => g.type === 'network.http' && g.rules.some(r => r.adapter || r.profile || r.pairing || r.webAccount)) &&
       (m.settings?.length || m.dependencies?.length || m.contractDependencies?.length))
     throw badRequest('Isolated authentication cannot be combined with dependencies or plugin settings');
+  const transport=m.permissions?.required[0];
+  const api=transport?.type==='network.http' && transport.rules[0]?.webApi;
+  if (api) {
+    const parent=api.app?.owner;
+    const depends=parent && parent!==m.id;
+    if (m.settings?.length || m.contractDependencies?.length || m.apiReference ||
+      (depends ? m.dependencies?.length!==1 || m.dependencies[0]!==parent || api.service!==m.id || api.alternatives :
+        m.dependencies?.length || (!parent && api.service!==m.id)))
+      throw badRequest('Invalid web application or dependency');
+  }
   if (m.settings) {
     validateFields(m.settings, 'settings');
     if (m.settings.some(field => typeof field.key !== 'string' || field.key.startsWith(oauthPrefix)))

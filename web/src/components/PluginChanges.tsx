@@ -154,6 +154,44 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
             <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all">{JSON.stringify(rule.navigation,null,2)}</pre>
           </details>
         </div>}
+            {(rule.hostApi?.contracts || rule.webApi?.contracts) && <div>
+              <p>Plugin code can read the responses below during contract calls.{(rule.hostApi?.contracts ?? rule.webApi?.contracts)?.storage?' It can save data for this connection.':''}</p>
+              {(rule.hostApi?.contracts ?? rule.webApi?.contracts)?.operations.map(op=><details key={op.name}>
+                <summary>{op.name} · {op.access.join(', ')}</summary>
+                {op.routes.map((route,i)=><p key={i}>{route.methods.join(', ')} {route.origin}{route.path}
+                  {route.query?.length?' · Query '+route.query.join(', '):''}
+                  {route.fixed?' · '+new URLSearchParams(route.fixed).toString():''}
+                  {route.headers?.length?' · Headers '+route.headers.join(', '):''}</p>)}
+              </details>)}
+            </div>}
+        {rule.webApi && <div className="space-y-1">
+          <strong>Delegated access to {rule.webApi.service}</strong>
+          <p>Switchboard can use the account you select, including a shared browser account, to send authenticated requests to paths under this API with any query. The worker does not receive tokens.</p>
+          <code className="block">Identity check · GET {rule.origin}{rule.webApi.identityPath}{rule.webApi.account.identity.query ? '?'+rule.webApi.account.identity.query : ''}</code>
+          <code className="block">Renew · POST {rule.webApi.account.issuer}/&lt;tenant&gt;{rule.webApi.account.tokenPath}</code>
+          <p>Browser account scopes include {rule.webApi.account.scopes.join(', ')}.</p>
+          {rule.webApi.fallback && <p>If needed, Switchboard can also obtain a token with {rule.webApi.fallback.scopes.join(', ')} and send it to {rule.webApi.fallback.origin}{rule.webApi.fallback.path}.</p>}
+          {rule.webApi.app && <>
+            <p>Use your application or the one configured for {rule.webApi.app.owner}. Sign in at {rule.webApi.account.issuer}/&lt;tenant&gt;{rule.webApi.app.authorizePath} or request a code at {rule.webApi.account.issuer}/&lt;tenant&gt;{rule.webApi.app.devicePath}.</p>
+            <p>Application permissions include {rule.webApi.app.scopes.join(', ')}.</p>
+          </>}
+          {rule.webApi.custom ? <p>You choose additional permissions when connecting. OAuth grants access to the full API within the permissions you consent to.</p> :
+            rule.webApi.access.map(level=><p key={level.value}>{level.label} · {level.scopes.join(', ')}</p>)}
+          <details>
+            <summary className="cursor-pointer">Review account, routes and request limits</summary>
+            <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all">{JSON.stringify(rule.webApi,null,2)}</pre>
+          </details>
+        </div>}
+        {rule.webAccount && <div className="space-y-1">
+          <strong>Browser account and renewable credentials</strong>
+          <p>Switchboard captures a refresh token from a successful sign-in. Only the first client is used for new sign-ins. Other listed clients can renew existing accounts.</p>
+          {rule.webAccount.clients.map(c=><code className="block" key={c.id}>{c.id} from {c.origins.join(', ')}</code>)}
+          {rule.webAccount.capturePaths.map(path=><code className="block" key={path}>Observe POST {rule.webAccount!.issuer}/&lt;tenant&gt;{path}</code>)}
+          <code className="block">Renew with POST {rule.webAccount.issuer}/&lt;tenant&gt;{rule.webAccount.tokenPath}</code>
+          <p>Requested scopes include {rule.webAccount.scopes.join(', ')}.</p>
+          {rule.webAccount.audiences?.map(a=><p key={a.backend}>Linked services can also obtain tokens for {a.origin} with {a.scopes.join(', ')}.</p>)}
+          <p>Switchboard checks {rule.webAccount.tenantClaim} and {rule.webAccount.subjectClaim} against the identity endpoint{rule.webAccount.identity.query ? ' with ?'+rule.webAccount.identity.query : ''}. The plugin cannot read tokens. Compatible connections and explicitly trusted peers can use these credentials.</p>
+        </div>}
         {rule.pairing && <div className="space-y-1">
           <strong>Device pairing and server discovery</strong>
           <p>Switchboard sends the account token in {rule.pairing.tokenHeader} to this origin. Clients can request all paths with any query.</p>
@@ -223,16 +261,6 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
               {rule.hostApi.signIn.pkce===false && <div className="space-y-1">Authorization codes do not use PKCE.</div>}
               {rule.hostApi.signIn.offlineConsent && <p>Request offline access and account selection.</p>}
             </div>
-            {rule.hostApi.contracts && <div>
-              <p>Plugin code can read the responses below during contract calls.{rule.hostApi.contracts.storage?' It can save data for this connection.':''}</p>
-              {rule.hostApi.contracts.operations.map(op=><details key={op.name}>
-                <summary>{op.name} · {op.access.join(', ')}</summary>
-                {op.routes.map((route,i)=><p key={i}>{route.methods.join(', ')} {route.origin}{route.path}
-                  {route.query?.length?' · Query '+route.query.join(', '):''}
-                  {route.fixed?' · '+new URLSearchParams(route.fixed).toString():''}
-                  {route.headers?.length?' · Headers '+route.headers.join(', '):''}</p>)}
-              </details>)}
-            </div>}
             {rule.hostApi.signIn.access ? <div>
               {!!rule.hostApi.signIn.scopes.length && <p><strong>Required scopes</strong> {rule.hostApi.signIn.scopes.join(', ')}</p>}
               <p>The connection owner selects one additional scope.</p>

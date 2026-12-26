@@ -1,3 +1,5 @@
+import { inspectWebApi, webTransition } from './migrate-web-api.ts';
+import { webBinding } from './sandbox/web-account.ts';
 import { passwordLogin } from './sandbox/browser-password.ts';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
@@ -42,6 +44,11 @@ const sessionPin = z.strictObject({
   format: z.string().min(1).max(128),
 });
 const policy = z.union([
+  transition.extend({webApi:webTransition}),
+  transition.extend({webAccount:z.strictObject({
+    digest:sessionPin.shape.digest,method:name,format:sessionPin.shape.format,
+    identity:z.string().url(),issuer:z.string().url(),background:z.boolean(),
+  })}),
   transition.extend({operation:z.strictObject({
     digest:z.string().regex(/^[a-f0-9]{64}$/),method:name,origin:z.string().max(512),
     pageField:name,scopeField:name,subjectField:name,snapshot:z.string().regex(/^[a-f0-9]{64}$/),
@@ -128,9 +135,9 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
   const pkg = isolatedPackage(dir, manifest, source);
   check(!pkg.review.requiresReview && pkg.previous?.digest === pkg.digest && !pkg.previous.unrestricted);
   const row = one(`SELECT * FROM connections WHERE id=? AND service_id=? AND status='ok'
-    AND peer_id IS NULL AND kind='http'`, id, 'profile' in pin?pin.profile.service:'gateway' in pin?pin.gateway.service:pin.id);
-  check((row?.credential_id??undefined)===('profile' in pin?pin.profile.shared:'fixedAccess' in pin?pin.fixedAccess.shared?.id:undefined));
-  check(row?.binding_revision && (!!row.browser_profile_id === ('browser' in pin || 'operation' in pin)));
+    AND peer_id IS NULL AND kind='http'`, id, 'webApi' in pin?pin.webApi.service:'profile' in pin?pin.profile.service:'gateway' in pin?pin.gateway.service:pin.id);
+  check((row?.credential_id??undefined)===('webApi' in pin?pin.webApi.shared:'profile' in pin?pin.profile.shared:'fixedAccess' in pin?pin.fixedAccess.shared?.id:undefined));
+  check(row?.binding_revision && (!!row.browser_profile_id === ('webAccount' in pin || 'browser' in pin || 'operation' in pin)));
   check(!one('SELECT 1 FROM connection_policies WHERE connection_id=?', id));
   check(!one('SELECT 1 FROM connect_flows WHERE connection_id=?', id));
   const settings = decrypt(installed.settings_enc);
@@ -139,6 +146,26 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
   check(entry.source.repo.toLowerCase() === pin.repo && entry.source.path === pin.path && entry.source.commit === pin.from &&
     entry.destination.repo.toLowerCase() === pin.repo && entry.destination.path === pin.path &&
     entry.destination.commit === pin.to && entry.connections.includes(stamp));
+  if ('webApi' in pin) return inspectWebApi(pin,pkg,row,installed.settings_enc,apply);
+  if ('webAccount' in pin) {
+    const {digest,method,format,identity,issuer,background}=pin.webAccount;
+    check(digest===pkg.digest && row.method_id===method && !pkg.dependencies.length);
+    const target=webBinding(pkg);
+    check(format===target.policy.format && identity===target.rule.origin+target.rule.path &&
+      issuer===target.policy.issuer && (!background || target.background));
+    const profile=one('SELECT * FROM browser_profiles WHERE id=? AND user_id=?',row.browser_profile_id,row.user_id);
+    check(profile && (!profile.legacy_plugin || profile.legacy_plugin===pin.id));
+    const saved=target.validate(decrypt(row.credentials_enc),row.account_id);
+    check(saved.coreProfile || profile.legacy_plugin===pin.id);
+    check(!Object.keys(decrypt(row.config_enc)??{}).length);
+    const review=sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc,profile]));
+    if (apply!==undefined) {
+      check(db.isTransaction && apply===review);
+      check(run('UPDATE connections SET method_id=?,config_enc=?,policy_identity_enc=NULL,updated_at=? WHERE id=? AND binding_revision=?',
+        target.method,encrypt({background}),Date.now(),id,row.binding_revision).changes===1);
+    }
+    return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,format,identity,issuer,background,review};
+  }
   if ('operation' in pin) {
     const {digest,method,origin,pageField,scopeField,subjectField,snapshot}=pin.operation;
     check(digest===pkg.digest && row.method_id===method && !pkg.dependencies.length);

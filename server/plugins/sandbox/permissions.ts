@@ -1,4 +1,6 @@
 import {apiContractsSchema} from './api-contract-policy.ts'
+import {webApiSchema} from './web-api-policy.ts'
+import {webAccountSchema} from './web-account-schema.ts'
 import {pairingSchema} from './pairing-schema.ts'
 import { gateway } from './gateway-policy.ts'
 import {profileSchema} from './profile-schema.ts'
@@ -79,6 +81,8 @@ const hostApi=z.strictObject({
   : !!a.identityPath && !!(a.personalToken || a.signIn))
 const httpRule = z.strictObject({
   profile:profileSchema.optional(),
+  webApi:webApiSchema.optional(),
+  webAccount:webAccountSchema.optional(),
   pairing:pairingSchema.optional(),
   adapter:adapterSchema.optional(),
   adapterRoute:z.enum(['prefix','exact']).optional(),
@@ -105,6 +109,16 @@ const httpRule = z.strictObject({
   query: z.array(z.string().regex(/^[A-Za-z0-9_.-]{1,80}$/)).max(64).default([]),
 })
   .refine(r=>!r.path.includes('{slugs}') || r.adapterRoute==='exact')
+  .refine(r=>!r.webApi || (!r.local && !r.bearer && !r.hostApi && !r.adapterRoute && !r.oauth && !r.handler &&
+    !r.sessionFrom && !r.shareWith && !r.query.length && !r.profile && !r.pairing && !r.webAccount &&
+    r.origin.startsWith('https://') && r.origin!==tenantTemplate && r.origin!==r.webApi.account.issuer &&
+    r.path!=='/' && !r.path.endsWith('/') && r.webApi.identityPath.startsWith(r.path+'/') &&
+    r.methods.includes('GET') && (!r.webApi.fallback ||
+      r.webApi.fallback.origin!==r.origin && r.webApi.fallback.origin!==r.webApi.account.issuer)))
+  .refine(r=>!r.webAccount || (!r.local && !r.bearer && !r.hostApi && !r.adapterRoute && !r.oauth && !r.handler &&
+    !r.sessionFrom && !r.shareWith && !r.query.length && !r.profile && !r.pairing && r.origin.startsWith('https://') &&
+    r.origin!==tenantTemplate && r.origin!==r.webAccount.issuer && r.path!=='/' &&
+    r.methods.includes('GET') && r.methods.every(m=>m==='GET'||m==='HEAD')))
   .refine(r=>!r.pairing || (!r.local && !r.bearer && !r.hostApi && !r.adapterRoute && !r.oauth && !r.handler &&
     !r.sessionFrom && !r.shareWith && !r.query.length && !r.profile && r.origin.startsWith('https://') &&
     r.origin!==tenantTemplate && r.path==='/' && r.methods.includes('GET')))
@@ -266,6 +280,26 @@ export const permissionSchema = z.strictObject({
       all.some(g=>g.type==='browser' && !g.sessionCheck) ||
       rules.some(r=>!r.shareWith || r.handler!=='request' || r.origin!==forms[0].origin ||
         !r.path.startsWith(forms[0].sessionCheck.cookiePath)))) return false
+    if (rules.some(r=>r.webApi)) {
+      if(all.length!==1 || value.required.length!==1 || value.tenant || value.tenantPage || rules.length!==1 || forms.length) return false
+      const rule=rules[0],api=rule.webApi!
+      if(!api.contracts) return true
+      return !api.custom && api.contracts.operations.every(op=>
+        op.access.every(level=>api.access.some(a=>a.value===level)) && op.routes.every(r=>
+          (r.origin===rule.origin && r.path.startsWith(rule.path+'/') ||
+            api.fallback && r.origin===api.fallback.origin && r.path.startsWith(api.fallback.path+'/')) &&
+          r.methods.every(m=>rule.methods.includes(m))))
+    }
+    if (rules.some(r=>r.webAccount)) {
+      const [transport,login]=value.required
+      const extra=value.optional[0]?.grants
+      return !value.tenant && !value.tenantPage && value.required.length===2 &&
+        transport.type==='network.http' && rules.length===1 && !!rules[0].webAccount &&
+        login.type==='browser' && login.mode==='interactive' && Object.keys(login).length===3 &&
+        rules[0].webAccount.clients[0].origins.includes(new URL(login.start).origin) &&
+        value.optional.length<=1 && (!extra || (extra.length===1 && extra[0].type==='browser' &&
+          extra[0].mode==='background' && extra[0].start===login.start && Object.keys(extra[0]).length===3))
+    }
     if (rules.some(r=>r.pairing)) return !!value.tenant && !value.tenantPage && rules.length===1 &&
       value.required.length===1 && value.required[0].type==='network.http' &&
       value.optional.every(o=>o.grants.length===1 && (o.grants[0].type==='network.connect'||o.grants[0].type==='network.local'))
@@ -441,7 +475,7 @@ export function covers(previous:Grant[], next:Grant): boolean {
     if (next.formLogin) return previous.some(g=>g.type==='network.http' && JSON.stringify(g.formLogin)===JSON.stringify(next.formLogin))
     const rules = previous.flatMap(p => p.type === next.type ? p.rules : [])
     return next.rules.every(rule => rule.methods.every(method => rules.some(old =>
-      JSON.stringify(rule.pairing)===JSON.stringify(old.pairing) && JSON.stringify(rule.profile)===JSON.stringify(old.profile) && rule.adapterRoute===old.adapterRoute && JSON.stringify(rule.adapter)===JSON.stringify(old.adapter) &&
+      JSON.stringify(rule.webApi)===JSON.stringify(old.webApi) && JSON.stringify(rule.webAccount)===JSON.stringify(old.webAccount) && JSON.stringify(rule.pairing)===JSON.stringify(old.pairing) && JSON.stringify(rule.profile)===JSON.stringify(old.profile) && rule.adapterRoute===old.adapterRoute && JSON.stringify(rule.adapter)===JSON.stringify(old.adapter) &&
       JSON.stringify(rule.queryBody)===JSON.stringify(old.queryBody) && JSON.stringify(rule.viaBrowser)===JSON.stringify(old.viaBrowser) && JSON.stringify(rule.hostApi)===JSON.stringify(old.hostApi) && JSON.stringify(rule.oauth)===JSON.stringify(old.oauth) && rule.sessionFrom===old.sessionFrom && rule.shareWith===old.shareWith &&
       (!rule.duplex || old.duplex) && old.handler === rule.handler && (!rule.bearer || old.bearer === rule.bearer) && old.origin === rule.origin && old.local === rule.local && old.path === rule.path &&
       old.xml===rule.xml && JSON.stringify(old.navigation)===JSON.stringify(rule.navigation) &&
@@ -495,6 +529,6 @@ export function matchesHttp(grants:Grant[], raw:string, method:string, local:boo
   const keys = [...url.searchParams.keys()]
   if (new Set(keys).size !== keys.length) return false
   return grants.some(g => g.type === 'network.http' && g.rules.some(rule =>
-    !rule.pairing && !rule.profile && !rule.adapterRoute && !rule.hostApi && rule.origin === url.origin && rule.local === local && matchesPath(rule.path,url.pathname) &&
+    !rule.webApi && !rule.webAccount && !rule.pairing && !rule.profile && !rule.adapterRoute && !rule.hostApi && rule.origin === url.origin && rule.local === local && matchesPath(rule.path,url.pathname) &&
     rule.methods.some(m => m === method) && subset(keys, rule.query)))
 }

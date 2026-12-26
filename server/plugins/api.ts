@@ -91,7 +91,7 @@ export interface FormLogin {
 }
 
 export type IsolatedPermission =
-  | { type:'network.http'; formLogin?:FormLogin; rules:{ origin:string; pairing?:ServerPairing; profile?:IsolatedProfile; adapter?:AuthAdapter; adapterRoute?:"exact"|"prefix"; hostApi?:HostApi; headers?:string[]; incoming?:string[]; maxPosts?:number; queryBody?:QueryFields; viaBrowser?:{incomingPath?:string;singleItem?:{key:string;value:string}}; form?:true; xml?:true; navigation?:XmlNavigation; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; sessionFrom?:string; shareWith?:string; duplex?:true; handler?:string; bearer?:string; local?:boolean; path:string; methods:('GET'|'HEAD'|'POST'|'PUT'|'PATCH'|'DELETE')[]; query?:string[] }[] }
+  | { type:'network.http'; formLogin?:FormLogin; rules:{ origin:string; webApi?:WebApi; webAccount?:WebAccount; pairing?:ServerPairing; profile?:IsolatedProfile; adapter?:AuthAdapter; adapterRoute?:"exact"|"prefix"; hostApi?:HostApi; headers?:string[]; incoming?:string[]; maxPosts?:number; queryBody?:QueryFields; viaBrowser?:{incomingPath?:string;singleItem?:{key:string;value:string}}; form?:true; xml?:true; navigation?:XmlNavigation; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; sessionFrom?:string; shareWith?:string; duplex?:true; handler?:string; bearer?:string; local?:boolean; path:string; methods:('GET'|'HEAD'|'POST'|'PUT'|'PATCH'|'DELETE')[]; query?:string[] }[] }
   | { type:'network.connect'|'network.local'|'storage' }
   | { type:'filesystem'; root:string; listing?:true; clientCreate?:true; clientModify?:true; contractOnly?:true; mode:'read'|'read-write' }
   | { type:'secrets.read'; name:string }
@@ -769,3 +769,34 @@ export interface FilesystemRoot {
   limits: { inlineBytes: number; chunkBytes: number; maxObjectBytes: string };
 }
 export interface FilesystemUpload { transferId: string; state: 'staging' | 'committed' | 'aborted'; nextOffset: string; chunkBytes: number; expiresAt: string }
+
+
+export interface WebAccount {
+  audiences?:{backend:string;origin:string;scopes:string[]}[]
+  format:string
+  issuer:string
+  tokenPath:string
+  capturePaths:string[]
+  clients:{id:string;origins:string[]}[]
+  tenantClaim:string
+  subjectClaim:string
+  identity:{id:string; labels:string[]; query?:string}
+  scopes:string[]
+}
+
+
+export interface WebApiRoute {
+  exact?:true; prefixes:string[]; access?:string[]; read:string[]; write:string[]; send?:string[]; sendPaths?:string[]
+}
+export interface WebApi {
+  contracts?:ApiContractPolicy
+  service:string; backend:string; account:WebAccount; identityPath:string; identityScope:string
+  app?:{owner:string; authorizePath:string; devicePath:string; verification:string[]; tenant:string; scopes:string[]; products:string[]}
+  access:{value:string; label:string; scopes:string[]}[]
+  custom?:{oauth:string[]; linked:string[]}
+  implications:Record<string,string[]>
+  preview?:{path:string;field:string;maxBytes:number}
+  routes:WebApiRoute[]
+  fallback?:{backend:string; origin:string; path:string; scopes:string[]; routes:WebApiRoute[]}
+  reference?:string; alternatives?:string[]; headers?:string[]
+}

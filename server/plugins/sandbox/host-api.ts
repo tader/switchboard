@@ -44,6 +44,13 @@ export function hostFields(p:Pick<PluginRecord,'id'|'source'|'manifest'>):Field[
   const grant=parsed.success && parsed.data.required[0]
   if (!grant || grant.type!=='network.http') return []
   const rule=grant.rules[0]
+  if (rule.webApi?.app?.owner===p.id) {
+    const api=rule.webApi,issuer=api.account.issuer
+    const key='sbOAuth_'+digest([p.id,p.source?.repo.toLowerCase(),p.source?.path,rule.origin,rule.path,api.app,api.account])
+    return [{key:key+'_id',label:'OAuth client ID for '+issuer},
+      {key:key+'_secret',label:'OAuth client secret for '+issuer,type:'secret'},
+      {key:key+'_tenant',label:'Default tenant',placeholder:api.app!.tenant}]
+  }
   const login=grant.rules.find(r=>r.profile?.login && !r.profile.login.publicClient)?.profile?.login
   if (login) {
     const key='sbOAuth_'+digest([p.id,p.source?.repo.toLowerCase(),p.source?.path,grant.rules])

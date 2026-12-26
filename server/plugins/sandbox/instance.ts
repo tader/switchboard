@@ -1,4 +1,6 @@
 import {apiContracts} from './api-contracts.ts'
+import {webApiService} from './web-api.ts'
+import {webAccountService} from './web-account.ts'
 import { passwordLogin } from './browser-password.ts'
 import {pairingService} from './pairing.ts'
 import {gatewayService} from './gateway-service.ts'
@@ -58,7 +60,7 @@ export function cancelIsolated(instance?:PluginInstance) {
   if (instance) cancellation.get(instance)?.()
 }
 
-export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>void,dependency?:(id:string)=>PluginInstance|undefined,clientSecret?:string,clientId?:string,offlineAccess=false):Promise<PluginInstance> {
+export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>void,dependency?:(id:string)=>PluginInstance|undefined,clientSecret?:string,clientId?:string,offlineAccess=false,tenant?:string):Promise<PluginInstance> {
   const pkg = isolatedPackage(p.dir,p.manifest,p.source)
   if (pkg.previous?.digest !== pkg.digest || pkg.review.requiresReview) throw forbidden('Permission approval required')
   const lifetime = new AbortController()
@@ -172,6 +174,27 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
   if (grants[0]?.type==='program' && grants[0].fixedCommand) {
     if (pkg.dependencies.length) throw forbidden('A fixed command must be independent')
     const {service,bound,dispatch}=fixedService(config.dataDir,p.id,info.name,resourceSource,sourceBinding,grants[0],lifetime.signal)
+    connectionBindings.set(service,bound)
+    localDispatch.set(service,dispatch)
+    const cancel=()=>lifetime.abort()
+    const instance={services:[service],dispose:async()=>cancel()}
+    cancellation.set(instance,cancel)
+    return instance
+  }
+  if (rules[0]?.webApi) {
+    const {service,bound,dispatch,resolve}=await webApiService(p.id,info.name,pkg,lifetime.signal,{clientId,secret:clientSecret,tenant},dependency)
+    const contracts=rules[0].webApi.contracts
+    if(contracts) service.contracts=apiContracts(contracts,info,pkg.bundle,pkg.identity,lifetime.signal,resolve)
+    else if(info.collect || info.contracts.length) throw forbidden('Missing contract permission')
+    connectionBindings.set(service,bound)
+    localDispatch.set(service,dispatch)
+    const cancel=()=>lifetime.abort()
+    const instance={services:[service],dispose:async()=>cancel()}
+    cancellation.set(instance,cancel)
+    return instance
+  }
+  if (rules[0]?.webAccount) {
+    const {service,bound,dispatch}=webAccountService(p.id,info.name,pkg,lifetime.signal)
     connectionBindings.set(service,bound)
     localDispatch.set(service,dispatch)
     const cancel=()=>lifetime.abort()

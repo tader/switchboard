@@ -468,7 +468,7 @@ export interface PluginGrant {
   formLogin?:{origin:string;issuer:string;relay?:string;sessionCookie:string;sessionCheck:{path:string;extraCookies?:string[]}};
   complete?:string; oidc?:{issuer:string;clientIds:string[];secret:string}; sessionQuery?:BrowserQuery; operation?:BrowserOperation; passwordForm?:true; sessionCheck?:{path:string;cookiePath:string;extraCookies?:string[]}; sessionCookie?:string; background?:boolean; workflow?:{base:string}; fixedCommand?:true; bridge?:{account?:true;gateway?:{suffix?:string;read:string[];write:string[]};pairing?:('qr'|'phone')[]}; name?:string; root?:string; listing?:true; clientCreate?:true; clientModify?:true; contractOnly?:true; mode?:string; repository?:string; start?:string; actions?:string[];
   type: string;
-  rules?: { origin: string; pairing?:ServerPairing; profile?:IsolatedProfile; adapter?:AuthAdapter; adapterRoute?:"exact"|"prefix"; hostApi?:HostApi; headers?:string[]; incoming?:string[]; maxPosts?:number; queryBody?:QueryFields; viaBrowser?:{projectForm?:true;incomingPath?:string;singleItem?:{key:string;value:string}}; form?:true; xml?:true; navigation?:unknown[]; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; sessionFrom?: string; shareWith?: string; duplex?: true; handler?: string; bearer?: string; path: string; methods: string[]; query: string[]; local: boolean }[];
+  rules?: { origin: string; webApi?:WebApi; webAccount?:WebAccount; pairing?:ServerPairing; profile?:IsolatedProfile; adapter?:AuthAdapter; adapterRoute?:"exact"|"prefix"; hostApi?:HostApi; headers?:string[]; incoming?:string[]; maxPosts?:number; queryBody?:QueryFields; viaBrowser?:{projectForm?:true;incomingPath?:string;singleItem?:{key:string;value:string}}; form?:true; xml?:true; navigation?:unknown[]; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; sessionFrom?: string; shareWith?: string; duplex?: true; handler?: string; bearer?: string; path: string; methods: string[]; query: string[]; local: boolean }[];
 }
 export interface PluginPlan {
   planId: string;
@@ -481,3 +481,34 @@ export interface PluginPlan {
 export interface ConnectionPolicy { key: string; label: string; description?: string }
 export interface ConnectionPolicyRow { id: string; name: string; owner: string; account: string | null; bindingRevision: string; policies: Record<string, boolean> }
 export interface ConnectionPolicyList { serviceId: string; policies: ConnectionPolicy[]; connections: ConnectionPolicyRow[] }
+
+
+export interface WebAccount {
+  audiences?:{backend:string;origin:string;scopes:string[]}[]
+  format:string
+  issuer:string
+  tokenPath:string
+  capturePaths:string[]
+  clients:{id:string;origins:string[]}[]
+  tenantClaim:string
+  subjectClaim:string
+  identity:{id:string; labels:string[]; query?:string}
+  scopes:string[]
+}
+
+
+export interface WebApiRoute {
+  exact?:true; prefixes:string[]; access?:string[]; read:string[]; write:string[]; send?:string[]; sendPaths?:string[]
+}
+export interface WebApi {
+  contracts?:ApiContractPolicy
+  service:string; backend:string; account:WebAccount; identityPath:string; identityScope:string
+  app?:{owner:string; authorizePath:string; devicePath:string; verification:string[]; tenant:string; scopes:string[]; products:string[]}
+  access:{value:string; label:string; scopes:string[]}[]
+  custom?:{oauth:string[]; linked:string[]}
+  implications:Record<string,string[]>
+  preview?:{path:string;field:string;maxBytes:number}
+  routes:WebApiRoute[]
+  fallback?:{backend:string; origin:string; path:string; scopes:string[]; routes:WebApiRoute[]}
+  reference?:string; alternatives?:string[]; headers?:string[]
+}

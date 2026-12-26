@@ -1221,3 +1221,19 @@ outbound attempt, including retries. Local event producers
 hold the provider binding through publication, and a rejected batch leaves its
 checkpoint unchanged. Administrators can remove quarantined packages one at a
 time while the corresponding keys remain revoked.
+
+### Browser accounts
+
+Use one `network.http` rule with `webAccount` for a host-managed renewable account. Set the exact GET identity path and list its selected fields, accepted OAuth clients and web origins. Declare the issuer, tenant and subject claim names, token exchange paths beneath the tenant and exact renewal scopes. The first client signs in. Additional clients are for previously issued accounts.
+
+The second required grant must be an interactive browser starting at a first-client origin. Optionally add one background browser grant with the same start URL. The connection owner must accept browser network access on the local device and can enable silent renewal separately. The browser has ordinary access to internet and local addresses.
+
+Switchboard observes the token exchange in a temporary context, renews over HTTPS and verifies the subject with the identity API. The worker only describes the service. It cannot read credentials, cookies, browser commands or API responses. Sharing a connection alone does not grant a peer access to renewable credentials.
+
+### Delegated APIs
+
+A single required `network.http` rule with `webApi` lets Switchboard issue and renew delegated credentials. Choose a browser account with the same authority, client, identity endpoint and scope policy, or sign in with OAuth or a device code. A second API audience is available only if both the browser account and the service approve its exact origin and renewal scopes. The worker receives no credentials.
+
+For an application shared by several services, put the settings on the owner and list the product IDs. Each product must declare its owner as a dependency in the same repository and use the same OAuth configuration. Specify the exact issuer, tenant-relative paths, accepted verification origins and base permissions. The connection owner can instead enter a personal client ID and secret. Device authorization never sends a client secret.
+
+Set `access` to the available permission levels. Routes further restrict access by HTTP method, path and chosen permissions. A service with `custom` permissions accepts owner-selected delegated scopes and permits the full approved API path with OAuth. A browser account still enforces the route list. Use `reference` for the basename of a bundled JSON API description in the owner's `openapi/` directory. Declare additional reference names under `alternatives`.
