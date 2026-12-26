@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.28.0](https://github.com/tader/switchboard/compare/v0.27.0...v0.28.0) (2026-12-26)
+
+
+### Features
+
+* bind isolated service profiles and native programs to explicit approvals ([#150](https://github.com/tader/switchboard/issues/150)) ([2fefad4](https://github.com/tader/switchboard/commit/2fefad46359ad53e3b1dde7821f15b112dd3c5c8))
+* isolate sign-in procedures and preserve approved session bindings ([#149](https://github.com/tader/switchboard/issues/149)) ([dcb0417](https://github.com/tader/switchboard/commit/dcb04178f4ce21ebe5f1108d47ebfbb84f575734))
+* preserve reviewed OAuth and device sessions across isolated upgrades ([#151](https://github.com/tader/switchboard/issues/151)) ([f56d2ab](https://github.com/tader/switchboard/commit/f56d2ab251eaf68d93d3909743aa7cad3365a1ac))
+* scope linked browser sessions and preserve verified accounts ([#147](https://github.com/tader/switchboard/issues/147)) ([038df7d](https://github.com/tader/switchboard/commit/038df7dc135d46f6a8feb27cbf7624e8baffd5bb))
+
 ## [0.27.0](https://github.com/tader/switchboard/compare/v0.26.1...v0.27.0) (2026-12-26)
 
 
