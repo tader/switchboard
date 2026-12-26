@@ -437,7 +437,7 @@ export interface AuthAdapter {
 
 export interface ApiContractPolicy {
   storage?:true
-  operations:{name:string;access:string[];routes:{origin:string;path:string;methods:string[];headers?:string[];query?:string[];fixed?:Record<string,string>}[];
+  operations:{name:string;access:string[];extended?:true;routes:{origin:string;path:string;methods:string[];headers?:string[];query?:string[];fixed?:Record<string,string>}[];
     omit?:{backend:string;fields:string[]}[]}[]
 }
 export interface HostApi {

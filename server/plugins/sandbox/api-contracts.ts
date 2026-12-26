@@ -21,6 +21,7 @@ const message=z.strictObject({
   headers:z.record(z.string(),z.string().max(4096).regex(/^[\x20-\x7e]*$/)).optional(),
   body:z.string().max(256*1024).optional(),
 })
+const extendedMessage=message.extend({body:z.string().max(25*1024*1024).optional()})
 const read=(method:string)=>method==='GET'||method==='HEAD'
 function matches(path:string,pattern:string) {
   const parts=path.split('/'),template=pattern.split('/')
@@ -34,7 +35,7 @@ function matches(path:string,pattern:string) {
 }
 
 export function contractRequest(op:Operation,origin:string,readOnly:boolean,input:unknown):ContractRequest {
-  const {method,url,headers,body}=message.parse(input)
+  const {method,url,headers,body}=(op.extended?extendedMessage:message).parse(input)
   const target=new URL(url)
   const pairs=Object.entries(headers??{})
   const route=op.routes.find(r=>r.origin===origin && target.origin===origin && r.methods.some(m=>m===method) &&
@@ -72,18 +73,23 @@ export function apiContracts(policy:ApiContracts,describe:{contracts:string[],co
       active.throwIfAborted()
     }
     const store=storage && storageFor(config.dataDir,identity,user,ctx.connection.id)
-    let written=false
-    const result=await runIsolated({source:'',bundle,signal,timeoutMs:30000,contractResponse:true,
+    let written=false,retry:string|undefined,attempts=0
+    const result=await runIsolated({source:'',bundle,signal,timeoutMs:30000,contractResponse:true,extendedContract:op.extended,
       args:{...args,account:{connection:sha256(JSON.stringify([identity,ctx.connection.id,ctx.connection.account?.id])),origin:account.origin,access:account.access,backend:account.backend,scopes:account.scopes}},
       storage:store?async msg=>{await check(signal);return store(msg)}:undefined,
       handlerRequest:async(msg,active)=>{
         const request=contractRequest(op,account.origin,readOnly,msg)
-        if(!read(request.method)){
-          if(written)throw forbidden('Only one write per operation')
+        const write=!read(request.method)
+        if(write){
+          if(written && (!retry || retry!==sha256(JSON.stringify(request))))throw forbidden('Only one write per operation')
           written=true
+          retry=undefined
+          attempts++
         }
         await check(active)
         const response=await ctx.request(request)
+        if(op.extended && write && !response.redirected && response.status===429 && attempts<4)
+          retry=sha256(JSON.stringify(request))
         await check(active)
         return response
       },

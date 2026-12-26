@@ -69,3 +69,44 @@ test('fixed parameters must occur exactly once with the approved value',()=>{
   for(const suffix of ['','&notify=all','&notify=none&notify=none','&notify=none&%6Eotify=all'])
     assert.throws(()=>check(suffix))
 })
+
+test('extended operations bound large messages, page reads and exact write retries after throttling',async()=>{
+  db.run("INSERT INTO users(id,username,created_at) VALUES('editor','editor',1)")
+  db.run(`INSERT INTO connections(id,user_id,service_id,method_id,name,created_at,updated_at)
+    VALUES('edit','editor','records','oauth','records',1,1)`)
+  const name='calendar.events.create'
+  const operation={name,access:['edit'],routes:[{origin,path:'/records',methods:['GET' as const,'POST' as const],headers:['content-type' as const]}]}
+  const bundle={entry:'index.ts',files:new Map([['index.ts',Buffer.from(`
+    export default async function(ctx,args) {
+      const url=args.account.origin+'/records'
+      for(let i=0;i<34;i++) await ctx.http.fetch(url)
+      const blob=await (await ctx.http.fetch(url)).text()
+      for(let i=0;i<5;i++){
+        try {
+          const r=await ctx.http.fetch(url,{method:'POST',headers:{'content-type':'application/json'},
+            body:JSON.stringify({blob,field:i>0 && args.input.changed})})
+          if(r.ok) return 'accepted'
+        } catch {return 'blocked'}
+      }
+    }`)]])}
+  const signal=new AbortController().signal
+  const bind=(extended?:true)=>apiContracts({operations:[{...operation,extended}]},{contracts:[name]},bundle,
+    'identity',signal,()=>({origin,access:'edit',backend:'api',scopes:['edit']})).operations[name]
+  const payload='x'.repeat(320*1024)
+  const invoke=async(status:number,changed=false,extended?:true)=>{
+    let reads=0,writes=0
+    const ctx:any={signal,connection:{id:'edit',serviceId:'records'},idempotencyKey:'test',checkAccess:async()=>{},
+      async request(req:any){
+        if(req.method==='GET')return new Response(++reads===35?payload:'ok')
+        writes++
+        assert.equal(JSON.parse(req.body).blob,payload)
+        return new Response(null,{status:writes===1||status===429?status:200})
+      }}
+    return {result:await bind(extended).invoke({changed},ctx),writes}
+  }
+  await assert.rejects(invoke(200))
+  assert.deepEqual(await invoke(200,false,true),{result:'accepted',writes:1})
+  assert.deepEqual(await invoke(429,false,true),{result:'blocked',writes:4})
+  assert.deepEqual(await invoke(429,true,true),{result:'blocked',writes:1})
+  assert.deepEqual(await invoke(500,false,true),{result:'blocked',writes:1})
+})

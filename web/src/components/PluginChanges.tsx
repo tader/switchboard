@@ -161,6 +161,7 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
               <p>Plugin code can read the responses below during contract calls.{(rule.hostApi?.contracts ?? rule.webApi?.contracts)?.storage?' It can save data for this connection.':''}</p>
               {(rule.hostApi?.contracts ?? rule.webApi?.contracts)?.operations.map(op=><details key={op.name}>
                 <summary>{op.name} · {op.access.join(', ')}</summary>
+                {op.extended && <p>Up to 256 calls and 25 MiB per message. The same write can retry up to three times after HTTP 429.</p>}
                 {op.routes.map((route,i)=><p key={i}>{route.methods.join(', ')} {route.origin}{route.path}
                   {route.query?.length?' · Query '+route.query.join(', '):''}
                   {route.fixed?' · '+new URLSearchParams(route.fixed).toString():''}

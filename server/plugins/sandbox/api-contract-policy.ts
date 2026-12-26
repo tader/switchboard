@@ -15,7 +15,7 @@ const route=z.strictObject({
 export const apiContractsSchema=z.strictObject({
   storage:z.literal(true).optional(),
   operations:z.array(z.strictObject({
-    name:key,access:z.array(key).min(1).max(32),routes:z.array(route).min(1).max(64),
+    extended:z.literal(true).optional(),name:key,access:z.array(key).min(1).max(32),routes:z.array(route).min(1).max(64),
     omit:z.array(z.strictObject({backend:key,fields:z.array(field).min(1).max(32)})).max(16).optional(),
   })).min(1).max(128).refine(items=>new Set(items.map(item=>item.name)).size===items.length),
 })
