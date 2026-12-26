@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.29.0](https://github.com/tader/switchboard/compare/v0.28.0...v0.29.0) (2026-12-26)
+
+
+### Features
+
+* isolate delegated API operations and preserve reviewed account bindings ([#152](https://github.com/tader/switchboard/issues/152)) ([fe0906d](https://github.com/tader/switchboard/commit/fe0906d8282e8a4d97a0c43a55810200c2ed6e86))
+* scope direct peer sessions, API profiles and isolated transfers ([#153](https://github.com/tader/switchboard/issues/153)) ([390c6fe](https://github.com/tader/switchboard/commit/390c6fee0127b43e4c5b01582972a35ed6987607))
+
+
+### Bug Fixes
+
+* preserve isolated desktop sessions and bounded response previews ([#155](https://github.com/tader/switchboard/issues/155)) ([81b7970](https://github.com/tader/switchboard/commit/81b79708f41f315a95ec53abadaff7ef5284f1ff))
+
 ## [0.28.0](https://github.com/tader/switchboard/compare/v0.27.0...v0.28.0) (2026-12-26)
 
 
