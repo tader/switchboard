@@ -63,10 +63,10 @@ test('review renders distinct browser, program, API and unrestricted warnings', 
     methods: ['GET'], origin: 'https://api.example.org', path: '/items', query: [], local: false,
     hostApi: {identityOrigin: 'https://identity.example.org', identityPath: '/me',
       signIn: {authorizeUrl: 'https://login.example.org/start', tokenUrl: 'https://tokens.example.org/exchange',
-        scopes: ['profile'], access: [{scope: 'read', readOnly: true}]}},
+        scopes: ['profile'], access: [{scope: 'read', additional: ['metadata.read'], readOnly: true}]}},
   }] });
   for (const phrase of ['api.example.org/items', 'any query', 'identity.example.org/me', 'login.example.org/start',
-    'tokens.example.org/exchange', 'profile', 'Required scopes', 'one additional scope', 'GET and HEAD only']) assert.ok(api.includes(phrase), phrase);
+    'tokens.example.org/exchange', 'profile', 'Required scopes', 'one access option', 'metadata.read', 'GET and HEAD only']) assert.ok(api.includes(phrase), phrase);
   assert.doesNotMatch(api, /Default scopes/);
   for (const html of [api, browser, program]) assert.doesNotMatch(html, /bg-amber|role="alert"/);
   const xml = render({type:'network.http',rules:[{
