@@ -441,6 +441,7 @@ export interface ApiContractPolicy {
     omit?:{backend:string;fields:string[]}[]}[]
 }
 export interface HostApi {
+  profiles?:{domain:string;serviceAccounts?:true}
   preview?:{path:string;field:string;limit:number}
   contracts?:ApiContractPolicy
   identityPath?:string

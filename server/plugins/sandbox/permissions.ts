@@ -54,6 +54,10 @@ export const writeRoutes=z.array(z.strictObject({
   path:requestPath.refine(p=>!p.includes('{slug}')),
 })).min(1).max(128)
 const hostApi=z.strictObject({
+  profiles:z.strictObject({
+    domain:z.string().max(220).regex(/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/),
+    serviceAccounts:z.literal(true).optional(),
+  }).optional(),
   preview:z.strictObject({path:exactPath,field:key,limit:z.number().int().min(1).max(256)}).optional(),
   contracts:apiContractsSchema.optional(),
   identityOrigin:publicOrigin.optional(),
@@ -383,6 +387,13 @@ export const permissionSchema = z.strictObject({
       const preview=rule.hostApi?.preview
       if(preview && (!within(preview.path) || !rule.methods.includes('GET'))) return false
       if(rule.hostApi?.signIn?.access?.some(a=>a.writes?.some(w=>!within(w.path) || !rule.methods.includes(w.method)))) return false
+      if(rule.hostApi?.profiles){
+        const {signIn,profiles,identityOrigin,personalToken,reference,uploadOrigin}=rule.hostApi
+        return rule.path==='/' && new URL(rule.origin).hostname.endsWith('.'+profiles.domain) &&
+          !!identityOrigin && !!signIn?.confidential && !signIn.access && !signIn.basic &&
+          !signIn.deviceUrl && !signIn.clientCredentials && !signIn.defaults && !signIn.commaSeparated &&
+          !personalToken && !reference && !uploadOrigin && !contracts
+      }
       if(!contracts) return true
       const levels=rule.hostApi?.signIn?.access?.map(o=>o.level)
       return !!levels && !levels.includes(undefined) && new Set(levels).size===levels.length &&

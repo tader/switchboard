@@ -78,7 +78,9 @@ export function hostFields(p:Pick<PluginRecord,'id'|'source'|'manifest'>):Field[
   const key='sbOAuth_'+digest([p.id,p.source?.repo.toLowerCase(),p.source?.path,rule])
   return [{key:key+'_id',label:'OAuth client ID for '+auth.authorizeUrl},
     {key:key+'_secret',label:'OAuth client secret for '+auth.tokenUrl,type:'secret',
-      description:'Used only by the host. Leave blank to keep the current value.'}]
+      description:'Used only by the host. Leave blank to keep the current value.'},
+    ...(rule.hostApi!.profiles?[{key:key+'_profiles',type:'textarea' as const,label:'Approved API profiles',
+      description:'JSON array of profiles. Each needs kind, HTTPS origin, path, methods and scopes. Empty disables connections.'}]:[])]
 }
 
 // This capability only authorizes the caller's own URL. No plugin callback
@@ -191,7 +193,7 @@ export async function hostService(id:string,name:string,rule:Rule,source:string,
       try {data=JSON.parse(await limitedText(response,65536))} catch {throw forbidden('Invalid service token response')}
       lifetime.throwIfAborted()
       if (!validToken(data?.access_token) || data.access_token===assertion ||
-          (data.scope!==undefined && data.scope!==option.scope) ||
+          (data.scope!==undefined && !sameScopes(data.scope,option.scope.split(' '))) ||
           (data.token_type!==undefined && String(data.token_type).toLowerCase()!=='bearer') ||
           !Number.isSafeInteger(data.expires_in) || data.expires_in<=0) throw forbidden('Invalid service token')
       return {key,accessToken:data.access_token,expiresAt:(now+Math.min(3600,data.expires_in))*1000}

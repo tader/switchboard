@@ -144,6 +144,16 @@ Use a single required `network.http` rule with `hostApi` when clients need many 
 
 Approval covers the listed methods on that exact path and all descendants, with any query. A path of `/` covers the entire API. Switchboard rejects local destinations and returns redirects to the caller. An optional `uploadOrigin` enables authenticated POST requests on the same path range at a second HTTPS origin. A `reference` with a fixed HTTPS `url` and `format` of `json`, `yaml` or `redoc` loads public API documentation without credentials. If client paths and operation paths already include the approved prefix, set `absolutePaths` to true.
 
+For APIs with many destinations, add `"profiles": {"domain":"example.org","serviceAccounts":true}` inside `hostApi`. Use a representative HTTPS origin under that domain, path `/`, an explicit `identityOrigin`, and confidential authorization code sign-in with common scopes. The administrator configures the **Approved API profiles** setting before anyone can connect. For example, to allow reads of a single collection and its descendants, use the following JSON array.
+
+```json
+[{"kind":"oauth","origin":"https://records.example.org","path":"/records","methods":["GET"],"scopes":["records.read"]}]
+```
+
+Each entry selects one exact HTTPS subdomain without a custom port, a path, permitted methods and a fixed scope set. OAuth adds the common sign-in scopes. Use `"kind":"service-account"` only when enabled in the manifest. Delegation uses just the listed profile scopes. A profile can include a public `reference` with an exact HTTPS URL and format. The host retrieves it without credentials. A changed or removed profile disables connections using that definition. Other profiles are independent. Changing a client ID requires a fresh sign-in.
+
+The optional `hostApi.preview` specifies an exact GET `path`, one top-level string `field` and a UTF-8 byte `limit` up to 256. The server's preview policy still applies.
+
 For shared contracts, give each sign-in access option a unique `level` and declare
 `hostApi.contracts.operations`. Each entry specifies its registered operation
 `name`, eligible `access` levels and allowed `routes`. Use the same HTTPS
@@ -154,6 +164,8 @@ declared value. Read operations and `collect` cannot write. Declare the entry
 point's supporting modules and return the operation names as `contracts` from
 `describe`, plus `collect: true` for an event collector. The host checks these
 against its own registry and the reviewed permission.
+
+Where a single operation needs larger transfers, declare `"extended":true` on that operation and review the extra capacity. The worker channel permits up to 256 calls, 25 MiB per message and 64 MiB total transfer for an extended operation. Only an explicit HTTP 429 allows retrying a write, at most three times with the exact same request. Transport errors and ambiguous responses do not authorize a retry.
 
 The worker receives an opaque connection binding, access level and selected
 scopes in `args.account`. Use `ctx.http.fetch` for the declared routes. The host
@@ -168,7 +180,7 @@ For interactive access, use `personalToken`, `signIn` or both. The account GET m
 
 To check the account on a separate server, declare an exact HTTPS `identityOrigin`. The host sends the bearer token there only for the account GET. This does not grant clients access to that origin. Verify both the login and token origins before entering client settings.
 
-For fixed access levels, set `signIn.scopes` to the required common scopes and add `"access": [{"scope": "read", "readOnly": true}, {"scope": "write"}]` inside `signIn`. Each choice adds exactly one scope. The token response must confirm the chosen set. A refresh may omit the unchanged set. The host rejects write methods on a read-only connection. Use a separate connection for a different access level. Enable `offlineConsent` only for providers supporting offline access and account selection.
+For fixed access levels, set `signIn.scopes` to the required common scopes and add `"access": [{"scope": "read", "readOnly": true}, {"scope": "write"}]` inside `signIn`. Each choice adds its named scope and any scopes in its optional `additional` list. To restrict writes, specify `writes` as a list of exact `method` and `path` pairs. A whole `{id}` path segment accepts letters, digits, underscores and hyphens. The access choice must remain within the parent rule. The token response must confirm the chosen set. A refresh may omit the unchanged set. The host rejects write methods on a read-only connection. Use a separate connection for a different access level. Enable `offlineConsent` only for providers supporting offline access and account selection.
 
 Leave plugin settings, dependencies, other grants and optional features out of this manifest. Review the API, upload and authentication origins carefully. Changes to the source or rule require new connections and fresh OAuth settings. Revoke old tokens at the provider when replacing connections.
 
@@ -745,6 +757,8 @@ For a service that uses a temporary browser for operations, the offline migratio
 To keep a local linked connection, migrate its sign-in connection first. Have the owner reconnect and explicitly approve each shared route. Stop the instance again. In the linked plugin’s transition file, the `linked` section pins its `digest`, original `method`, session `format`, `origin`, exact `pagePath` (omit it when both plugins use a fixed path), original configuration field for the source ID (`reference`), and the source plugin’s `provider` ID, `providerPath` and `providerDigest`. Both packages must be from the same repository and commit. Check the original `access` level against the reviewed `features` array. Use an empty array for `read`. Other levels require matching feature names in increasing order through the previous level. Use this only when each level grants exactly the same operations as before. Check every route in the preview. Switchboard retains the original connection ID and binds it to the same owner, account and specific source connection. Only the encrypted recovery snapshot retains the old cookie copy.
 
 For a direct peer source, upgrade and share the sign-in device first and wait for its updated catalogue. Keep the same installed dependency and approval on the receiving device. Include a `peer` object in `linked` with `peer` set to the existing peer ID, `connection` to the remote connection ID and `revision` to its advertised HTTP binding. Verify all three against the owner’s current share. The offline tool checks the original reference and cached catalogue. Every use requires online verification of the same subject and approved routes. A mismatch requires a new review or reconnection.
+
+For administrator-approved API profiles, first configure the destination profile on the upgraded instance. Use `apiProfile` with the reviewed package `digest`, the exact approved `profile` object and `method` set to `oauth`, `personal` or `service-account`. For both OAuth methods include the exact original granted scopes in `retained`. The requested scopes and any reference URL must match the old configuration. Compare the new destination and path with the original service before approving. Service account conversion checks the key, delegated user and issuer. Conflicting administrator client settings stop the conversion.
 
 For a fixed OAuth access choice, use `fixedAccess` with the reviewed package `digest`, original `access` value, matching new `scope`, and the exact list of previously granted scopes in `retained`. Review every retained scope, including identity permissions. A refresh may keep those scopes. A new sign-in requests only the current choice. Use `application: "personal"` for a connection’s own client. To reuse an administrator application from a helper in the same repository, pin its `id`, `path` and `commit` in `application` before updating that helper. If it has already been updated, also supply `archivedBy` with the exact successor commit. Only the most recent encrypted archive from that same repository and folder is eligible, and its destination must still be installed. This copies its client settings into the destination’s host-managed application settings. Verify the client, issuer and destination before applying. Existing conflicting settings stop this conversion. Shared credentials require a separate `shared` declaration with the original credential ID, service, base URL, hosts, scopes, path, methods and read-only status. Verify these against the previous version. The destination must keep or narrow access.
 

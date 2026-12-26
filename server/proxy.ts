@@ -377,7 +377,7 @@ async function executeLoaded(loaded: ReturnType<typeof loadConnection>, user: Us
       try {
         if (linked?.cookie) for (const pair of linked.cookie.split('; ')) attemptSecrets.push({value:pair.slice(pair.indexOf('=')+1),kind:'secret'});
         response = isolated ? await isolated(req.url, method, signal, {
-          headers:req.headers, streaming, upload, linked, user:user.id, connection:conn.id, origin:authorized.config.origin,
+          headers:req.headers, streaming, upload, linked, methodId:authorized.methodId, user:user.id, connection:conn.id, origin:authorized.config.origin,
           session:authorized.credentials?.session, values:authorized.config, body,
           sharedToken:auth.reusable?.format==='isolated/bearer/v1' ? authorized.credentials.token :
             auth.reusable?.format==='isolated/oauth/v1' ? req.headers.get('authorization')?.match(/^Bearer (.+)$/)?.[1] : undefined,

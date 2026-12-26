@@ -148,7 +148,7 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
       </div>}
       {grant.rules?.map((rule, j) => <div key={j} className="mt-1">
         <span className="font-medium">{rule.profile && rule.origin==='https://tenant.invalid'?'Server chosen per connection':rule.local ? 'Local network' : 'Internet'}</span>
-        <code className="block">{rule.methods.join(', ')} {rule.origin}{rule.path}</code>
+        <code className="block">{rule.methods.join(', ')} {rule.hostApi?.profiles?'https://*.'+rule.hostApi.profiles.domain:rule.origin+rule.path}</code>
         {rule.handler === 'request' && <p>During a client {(rule.incoming ?? ['GET']).join(' or ')} request, {rule.shareWith ?? 'the plugin'} can call this route{rule.form ? ' with form data' : rule.xml ? ' with XML' : ''}. {rule.maxPosts && 'Up to '+rule.maxPosts+' POST requests per operation. '}{rule.path.includes('{id}') && '{id} accepts digits only. '}{rule.path.includes('{slug}') && '{slug} accepts letters, digits, underscores and hyphens. '}{rule.headers?.length ? 'Allowed headers: '+rule.headers.join(', ') : ''}</p>}
         {rule.navigation && <div className="mt-1">
           {rule.incoming?.includes('GET') && <p>A read can send one POST. Check that the destination treats this as navigation.</p>}
@@ -244,7 +244,12 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
         {rule.queryBody && <p>Only these lookup fields are allowed. <code>{JSON.stringify(rule.queryBody)}</code> Text limits are in characters. Numeric fields accept 1 to 32 digits between any specified prefix and suffix.</p>}
         {rule.viaBrowser && <p>Use the temporary browser session{rule.viaBrowser.projectForm?' to prepare and submit form changes':''}{rule.viaBrowser.incomingPath?' only for '+rule.viaBrowser.incomingPath:''}.{rule.viaBrowser.singleItem?' Require one JSON item with '+rule.viaBrowser.singleItem.key+' set to '+rule.viaBrowser.singleItem.value+'.':''}</p>}
         {rule.hostApi && <div className="mt-2 space-y-3">
-          <div className="space-y-1">Switchboard sends credentials to this path and all paths below it, with any query. {rule.hostApi.contracts?'Credentials stay on the host. Contract calls can return data to the plugin.':'The plugin cannot read credentials or responses.'}</div>
+          {rule.hostApi.profiles ? <div className="space-y-1">
+            <strong>Administrator-approved API profiles</strong>
+            <p>Each connection uses one approved HTTPS host, one path and its descendants, with any query. The administrator sets the allowed methods and scopes. No profiles means no access.</p>
+            <p>Switchboard sends credentials directly. It can fetch an approved public API reference without credentials. The plugin cannot read requests or responses.</p>
+            {rule.hostApi.profiles.serviceAccounts && <p>For a service account, Switchboard signs assertions with your private key on this instance and sends them to the token endpoint.</p>}
+          </div> : <div className="space-y-1">Switchboard sends credentials to this path and all paths below it, with any query. {rule.hostApi.contracts?'Credentials stay on the host. Contract calls can return data to the plugin.':'The plugin cannot read credentials or responses.'}</div>}
           <div className="space-y-1">
             {rule.hostApi.identityPath && <p><strong>Account check</strong> <code className="block">{rule.hostApi.identityOrigin ?? rule.origin}{rule.hostApi.identityPath}</code></p>}
             {rule.hostApi.serviceAccount && <>
@@ -252,7 +257,7 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
               <p>Signed assertions go to <code className="block">{rule.hostApi.serviceAccount.tokenUrl}</code></p>
               {rule.hostApi.serviceAccount.access.map(a=><p key={a.scope}>{a.readOnly?'Read only':'Read and write'} · <code>{a.scope}</code></p>)}
             </>}
-            {rule.hostApi.preview && <p>Activity previews may include up to {rule.hostApi.preview.limit} bytes of <code>{rule.hostApi.preview.field}</code> from GET <code>{rule.hostApi.preview.path}</code>.</p>}
+            {rule.hostApi.preview && <p>Activity previews may include up to {rule.hostApi.preview.limit} bytes of <code>{rule.hostApi.preview.field}</code> from GET <code>{rule.origin}{rule.hostApi.preview.path}</code>.</p>}
             {rule.hostApi.personalToken && <p>Accept personal API tokens for this service.</p>}
             {rule.hostApi.uploadOrigin && <p><strong>Authenticated POST uploads</strong> <code className="block">{rule.hostApi.uploadOrigin}{rule.path}</code></p>}
             {rule.hostApi.reference && <p><strong>API reference without credentials</strong> <code className="block">{rule.hostApi.reference.url}</code></p>}
@@ -277,7 +282,7 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
                   {choice.writes.map((w,i)=><code className="block" key={i}>{w.method} {w.path}</code>)}</details>}
               </li>)}</ul>
             </div> : <div>
-              <p><strong>Available scopes</strong> {rule.hostApi.signIn.scopes.join(', ') || 'None'}</p>
+              <p><strong>{rule.hostApi.profiles?'Required OAuth scopes':'Available scopes'}</strong> {rule.hostApi.signIn.scopes.join(', ') || 'None'}</p>
               {rule.hostApi.signIn.defaults && <p><strong>Default scopes</strong> {rule.hostApi.signIn.defaults.join(', ') || 'None'}</p>}
             </div>}
           </>}

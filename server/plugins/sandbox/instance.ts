@@ -1,3 +1,4 @@
+import {apiProfileService} from './api-profiles.ts'
 import {apiContracts} from './api-contracts.ts'
 import {webApiService} from './web-api.ts'
 import {webAccountService} from './web-account.ts'
@@ -49,7 +50,7 @@ import { forwardStream } from './stream.ts'
 import { runIsolated, streamResult } from './run.ts'
 
 // Only the host can register a dispatch function. Never deserialize executable hooks.
-type Scope = {workflow?:ReturnType<ReturnType<typeof workflowPrograms>['bind']>;query?:ReturnType<typeof queryWorker>;operation?:ReturnType<typeof operationWorker>;headers?:Headers;linked?:ReturnType<typeof import('./session-link.ts').linkedSession>;upload?:Upload; sharedToken?:string; streaming?:boolean; user:string; connection:string; origin?:string; session?:Parameters<typeof sessionHeader>[1]; values?:Record<string,unknown>; body?:Uint8Array|string|null}
+type Scope = {methodId?:string;workflow?:ReturnType<ReturnType<typeof workflowPrograms>['bind']>;query?:ReturnType<typeof queryWorker>;operation?:ReturnType<typeof operationWorker>;headers?:Headers;linked?:ReturnType<typeof import('./session-link.ts').linkedSession>;upload?:Upload; sharedToken?:string; streaming?:boolean; user:string; connection:string; origin?:string; session?:Parameters<typeof sessionHeader>[1]; values?:Record<string,unknown>; body?:Uint8Array|string|null}
 type Dispatch = (url:URL, method:string, signal?:AbortSignal, scope?:Scope) => Promise<Response>
 export const localDispatch = new WeakMap<ServiceDefinition,Dispatch>()
 
@@ -239,8 +240,10 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     return instance
   }
   if (rules[0]?.hostApi) {
-    const {service,dispatch}=await hostService(p.id,info.name,rules[0],sourceBinding,lifetime.signal,clientId,clientSecret)
     const api=rules[0].hostApi
+    const {service,dispatch}=api.profiles?
+      await apiProfileService(p.id,info.name,rules[0],sourceBinding,lifetime.signal,clientId,clientSecret,tenant):
+      await hostService(p.id,info.name,rules[0],sourceBinding,lifetime.signal,clientId,clientSecret)
     if(api.contracts) {
       service.contracts=apiContracts(api.contracts,info,pkg.bundle,pkg.identity,lifetime.signal,conn=>{
         const match=/^(?:linked-)?(?:personal|oauth)-(\d+)-/.exec(conn.methodId)
