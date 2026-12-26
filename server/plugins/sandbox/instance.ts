@@ -174,7 +174,9 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
       description:'Requires file creation. Existing contents may be permanently lost.'})
   if (broad) fields.push({key:'origin',type:'text',label:'Server origin including protocol and port'})
   else if (origins.length > 1) fields.push({key:'origin',type:'select',label:'Server',options:origins.map(value=>({value,label:value}))})
-  const attempts = browserAttempts(lifetime.signal)
+  const attempts = browserAttempts(lifetime.signal,(page,signal)=>runIsolated({
+    source:pkg.code,bundle:pkg.bundle,args:{action:'identify',page},signal
+  }))
   const logins = grants.filter(g=>g.type==='browser')
   const browserOptions = options.filter(o=>o.grants.some(g=>g.type==='browser'))
   if (pkg.declaration.required.filter(g=>g.type==='browser').length>1 ||
@@ -200,6 +202,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
         description:'Only your own linked connections can use this session. The endpoint may echo credentials.'})
     }
     if (login) methodFields.push({key:'acceptBrowserNetwork',type:'boolean',label:'Allow the browser to reach internet and local network sites',description:'The browser starts at '+login.start+'. Redirects and page resources can contact other sites, including localhost.'+
+      (login.sessionCheck ? ' The plugin reads the account check response from '+new URL(login.sessionCheck.path,login.start).href+'.' : '')+
       (login.oidc ? ' Enable '+login.oidc.secret+' to share ID and refresh tokens from '+login.oidc.issuer+' with the plugin.' : '')})
     methods.push({
       id:login ? 'login-'+browserBinding(login).slice(0,20) : 'isolated',

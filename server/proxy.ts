@@ -359,7 +359,7 @@ async function executeLoaded(loaded: ReturnType<typeof loadConnection>, user: Us
     try {
       const isolated = localDispatch.get(service);
       const linked = isolated && linkedSession(user.id, service, authorized, loadConnection);
-      if (linked) attemptSecrets.push({value:linked.cookie.slice(linked.cookie.indexOf('=')+1),kind:'secret'});
+      if (linked) for (const pair of linked.cookie.split('; ')) attemptSecrets.push({value:pair.slice(pair.indexOf('=')+1),kind:'secret'});
       response = isolated ? await isolated(req.url, method, signal, {
         headers:req.headers, streaming, upload, linked, user:user.id, connection:conn.id, origin:authorized.config.origin,
         session:authorized.credentials?.session, values:authorized.config, body,

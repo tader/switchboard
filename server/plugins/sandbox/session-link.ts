@@ -56,7 +56,7 @@ function resolve(owner:string,ref:string,consumer:string,rules:Rule[],load:Load)
   const cookie=sessionHeader(grants,conn.credentials.session,rule.origin+rule.path,rule.methods[0])
   if (!cookie) throw forbidden('The browser session is unavailable')
   const worker=rule.handler==='request'?{origin:rule.origin,routes:rules,
-    account:conn.account?.id?{id:conn.account.id,name:conn.account.label}:undefined}:undefined
+    account:conn.account?.id?{id:conn.credentials.session.subject??conn.account.id,name:conn.account.label}:undefined}:undefined
   return {id:conn.id,revision:conn.bindingRevision,cookie,lifetime:provider.lifetime,worker}
 }
 

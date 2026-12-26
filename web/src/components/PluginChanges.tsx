@@ -105,6 +105,7 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
         <p>Redirects and page resources can reach the internet and local network, including localhost, even without network permissions.</p>
         {grant.complete && <p>Return path {grant.complete}</p>}
         {grant.oidc && <p>Share the ID and refresh tokens with this plugin as {grant.oidc.secret} for issuer {grant.oidc.issuer} and client IDs {grant.oidc.clientIds.join(', ')}. The plugin can retain copies.</p>}
+        {grant.sessionCheck && <p>Switchboard sends a session check to GET {grant.start && new URL(grant.start).origin}{grant.sessionCheck.path}. The plugin reads the response to identify the account. Cookie scope starts at {grant.sessionCheck.cookiePath}.{grant.sessionCheck.extraCookies?.length ? ' Additional cookies include '+grant.sessionCheck.extraCookies.join(', ')+'.' : ''}</p>}
         {grant.sessionCookie && <p>Switchboard can send the {grant.sessionCookie} cookie to approved HTTPS paths on the same origin.</p>}
       </div>}
       {grant.type === 'program' && <div className="space-y-1">Run {grant.name} {grant.background ? 'in the background until stopped or revoked' : 'in the foreground'} from {grant.repository} with the server account’s full permissions. Actions include {grant.actions?.join(', ')}. This program can access files, credentials and networks outside the plugin’s permissions. Separate host approval is required. Independent child processes may keep running after revocation.</div>}

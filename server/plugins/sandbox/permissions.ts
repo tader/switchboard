@@ -109,6 +109,19 @@ const httpRule = z.strictObject({
   ((rule.handler!=='collect' && !/^view\/[^/]+$/.test(rule.handler)) || rule.methods.every(m=>m==='GET'||m==='HEAD'))))
   .refine(rule => !rule.bearer || rule.origin.startsWith('https://')).refine(rule => !rule.origin.startsWith('ws') || rule.methods.every(m => m === 'GET'))
 
+const cookieName=z.string().regex(/^[A-Za-z0-9_.-]{1,128}$/)
+const sessionCheck=z.strictObject({
+  path:z.string().max(2048).refine(raw=>{
+    const url=URL.parse(raw,'https://example.invalid')
+    if (!url || url.origin!=='https://example.invalid' || url.pathname+url.search!==raw ||
+        !exactPath.safeParse(url.pathname).success) return false
+    const keys=[...url.searchParams.keys()]
+    return keys.length<=16 && new Set(keys).size===keys.length &&
+      keys.every(k=>/^[A-Za-z0-9_.-]{1,80}$/.test(k) && k.toLowerCase()!=='_method')
+  }),
+  cookiePath:exactPath,
+  extraCookies:z.array(cookieName).max(5).optional(),
+}).refine(check=>check.path.startsWith(check.cookiePath) && check.cookiePath.endsWith('/'))
 const grant = z.discriminatedUnion('type', [
   z.strictObject({ type:z.literal('network.http'), rules:list(httpRule) }),
   z.strictObject({ type:z.literal('network.connect') }),
@@ -123,10 +136,12 @@ const grant = z.discriminatedUnion('type', [
     complete:z.string().max(2048).regex(/^\/[A-Za-z0-9._~\/-]*$/).refine(p=>!p.includes('//') && !p.split('/').some(s=>s==='.'||s==='..')).optional(),
     oidc:z.strictObject({secret:key,issuer:origin.refine(s=>s.startsWith('https://')),
       clientIds:z.array(z.string().regex(/^[A-Za-z0-9._~-]{1,128}$/)).min(1).max(8)}).optional(),
-    sessionCookie:z.string().regex(/^[A-Za-z0-9_.-]{1,128}$/).optional(), start:z.url({protocol:/^https$/}).refine(s => {
+    sessionCheck:sessionCheck.optional(), sessionCookie:cookieName.optional(), start:z.url({protocol:/^https$/}).refine(s => {
     const url = URL.parse(s)
     return !!url && url.protocol === 'https:' && !url.username && !url.password && !s.includes('#') && url.href === s
-  }) }).refine(g=>!g.oidc || (!g.sessionCookie && !!g.complete && g.mode==='interactive')),
+  }) }).refine(g=>!g.sessionCheck || (!!g.sessionCookie && !!g.complete && !g.oidc &&
+    new Set([g.sessionCookie,...g.sessionCheck.extraCookies??[]]).size===1+(g.sessionCheck.extraCookies?.length??0)))
+    .refine(g=>!g.oidc || (!g.sessionCookie && !!g.complete && g.mode==='interactive')),
   z.strictObject({ type:z.literal('secrets.read'), name:key }),
   z.strictObject({ type:z.literal('program'), name:key, repository:z.string().regex(/^[\w.-]+\/[\w.-]+$/), actions:list(key), background:z.boolean().default(false) }),
 ])
@@ -140,6 +155,9 @@ export const permissionSchema = z.strictObject({
     if (all.some(g=>g.type==='browser' && g.oidc &&
       !all.some(s=>s.type==='secrets.read' && s.name===g.oidc?.secret))) return false
     const rules=all.flatMap(g=>g.type==='network.http'?g.rules:[])
+    if (all.some(g=>g.type==='browser' && g.sessionCheck && (!rules.length ||
+      rules.some(r=>!r.shareWith || r.handler!=='request' || r.origin!==new URL(g.start).origin ||
+        !r.path.startsWith(g.sessionCheck!.cookiePath))))) return false
     if (rules.some(r=>r.hostApi)) return rules.length===1 && !value.optional.length && all.length===1
     if (rules.some(r=>r.handler==='request') && (rules.some(r=>r.handler!=='request') ||
       all.some(g=>g.type==='network.connect'||g.type==='network.local'))) return false
@@ -223,7 +241,7 @@ export function covers(previous:Grant[], next:Grant): boolean {
     switch (next.type) {
       case 'filesystem': return old.type === next.type && next.root === old.root && (!old.contractOnly || !!next.contractOnly) && (!next.listing || !!old.listing) && (!next.clientCreate || !!old.clientCreate) && (!next.clientModify || !!old.clientModify) &&
         (old.mode === 'read-write' || next.mode === 'read')
-      case 'browser': return old.type === next.type && next.mode === old.mode && next.start === old.start && old.complete === next.complete && old.sessionCookie === next.sessionCookie && JSON.stringify(old.oidc)===JSON.stringify(next.oidc)
+      case 'browser': return old.type === next.type && next.mode === old.mode && next.start === old.start && old.complete === next.complete && old.sessionCookie === next.sessionCookie && JSON.stringify(old.sessionCheck)===JSON.stringify(next.sessionCheck) && JSON.stringify(old.oidc)===JSON.stringify(next.oidc)
       case 'program': return old.type === next.type && next.name === old.name &&
         next.repository === old.repository && next.background === old.background && subset(next.actions, old.actions)
       case 'secrets.read': return old.type === next.type && next.name === old.name
