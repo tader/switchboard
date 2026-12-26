@@ -414,7 +414,7 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
       profile=one('SELECT * FROM browser_profiles WHERE id=? AND user_id=?',row.browser_profile_id,row.user_id);
       check(profile && (!profile.legacy_plugin || profile.legacy_plugin===pin.id));
       check(!!browser.passwordForm===(pin.browser.passwordPage!==undefined));
-      if (!browser.passwordForm) check(previous?.password===undefined);
+      if (!browser.passwordForm) check(previous?.password===undefined || previous?.username===undefined);
       if (browser.passwordForm) {
         check(browser.start===pin.browser.passwordPage && previous?.username===oldConfig?.username);
         storedPassword=passwordLogin(previous.username,previous.password);
