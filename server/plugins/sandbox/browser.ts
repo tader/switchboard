@@ -85,7 +85,7 @@ export async function signIn(profile:AuthenticationProfile, login:Login, signal:
   })
 }
 
-function validCookie(value:unknown):value is string {
+export function validCookie(value:unknown):value is string {
   return typeof value==='string' && /^[\x21-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]{1,4096}$/.test(value)
 }
 

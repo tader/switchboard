@@ -511,7 +511,9 @@ For an independent HTTP connection moving to host-managed authentication, use an
 3. Check the displayed method, revisions and permissions. If they match your review, repeat the command with `--apply REVIEW_CODE`. Preview each connection separately just before applying it.
 4. Restart the instance. Check a read-only request and any saved calls using the connection. A provider can still require a fresh sign-in if a token expired or was revoked.
 
-The command keeps the connection ID and stored tokens. Shared credentials, browser profiles, active sign-in flows and connections with separate policy grants need individual review. If the check fails, keep the backup and old connection. Do not edit the database to force a match.
+The command keeps the connection ID and stored tokens. Shared credentials, active sign-in flows and connections with separate policy grants need individual review. If the check fails, keep the backup and old connection. Do not edit the database to force a match.
+
+For a browser connection with an existing local profile and verified account ID, the reviewed file can use a `browser` section with the approved package `digest`, original `method`, exact HTTPS `origin`, saved session field `bundle` and its `format`. This requires a matching server approval and a compatible session containing the account and named cookies. The command keeps the original profile and stores the previous encrypted data with the connection until replacement or deletion. It cannot verify a session online. Reconnect with the original account to enable sharing or background renewal. No other plugin receives access during migration.
 
 For delegated connections use `"methods":["service-account"]` only after verifying that each previous access level corresponds to the same scope in the new declaration. The tool matches `readonly` or `full` to one unambiguous choice and verifies the stored subject and issuer. It cannot infer previous scopes from a private key. Compare the selected scope and token URL in the preview with the previous configuration.
 

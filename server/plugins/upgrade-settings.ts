@@ -53,5 +53,5 @@ export function protectSettings(before: Package, after: Package, encrypted: stri
 
 export function connectionStamp(row: Record<string, unknown>) {
   return sha256(JSON.stringify([row.id, row.user_id, row.service_id, row.method_id, row.account_id,
-    row.binding_revision, row.config_enc, row.credentials_enc]));
+    row.binding_revision, row.config_enc, row.credentials_enc, ...(row.browser_profile_id ? [row.browser_profile_id] : [])]));
 }

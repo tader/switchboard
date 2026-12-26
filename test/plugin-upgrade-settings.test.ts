@@ -268,3 +268,59 @@ test('delegated account migration keeps the original key, identity and access le
     }
   } finally {await instance.dispose?.();}
 });
+
+test('browser migration retains only reviewed cookies for the original account and profile',async()=>{
+  const {mkdirSync,writeFileSync}=await import('node:fs');
+  const {db}=await import('../server/db.ts');
+  const {inspectHost}=await import('../server/plugins/migrate-host.ts');
+  const {connectionStamp}=await import('../server/plugins/upgrade-settings.ts');
+  const {approve,isolatedPackage,saveDecision}=await import('../server/plugins/sandbox/approval.ts');
+  const id='browser-test',dir=join(root,'plugins',id);
+  const target={...source,commit:'d'.repeat(40)};
+  const origin='https://one.example.org',template='https://tenant.invalid';
+  const permissions={version:1,tenant:true,required:[
+    {type:'browser',mode:'interactive',start:template+'/login',complete:'/done',sessionCookie:'first',
+      sessionCheck:{path:'/me',cookiePath:'/',extraCookies:['second']}},
+    {type:'network.http',rules:[{origin:template,path:'/items',methods:['GET'],incoming:['GET'],handler:'request',shareWith:'reader'}]},
+  ]};
+  const next={id,name:'Sample',version:'2.0.0',permissions} as PluginManifest;
+  mkdirSync(dir,{recursive:true});
+  writeFileSync(join(dir,'plugin.json'),JSON.stringify(next));
+  writeFileSync(join(dir,'index.ts'),"export default ()=>({name:'Sample'})");
+  const pkg=isolatedPackage(dir,next,target);
+  const credentials={password:'unused-value',bundle:{origin,format:'sample/v1',user:{id:'person'},cookies:[
+    {name:'other',value:'unrelated-value'},{name:'first',value:'first-value'},{name:'second',value:'second-value'}]}};
+  run("INSERT INTO users(id,username,created_at) VALUES('u_browser','browser-owner',1)");
+  run("INSERT INTO browser_profiles(id,user_id,created_at) VALUES('p_browser','u_browser',1)");
+  run(`INSERT INTO connections(id,user_id,service_id,method_id,name,account_id,config_enc,credentials_enc,browser_profile_id,created_at,updated_at)
+    VALUES('c_browser','u_browser',?,'login','example','one.example.org:person',?,?,'p_browser',1,1)`,id,encrypt({origin}),encrypt(credentials));
+  const read=()=>one("SELECT * FROM connections WHERE id='c_browser'");
+  const original=read();
+  const settings=protectSettings({...before,manifest:{...manifest,id}},{manifest:next,source:target},null,[connectionStamp(original)]);
+  run('INSERT INTO plugins(id,source,settings_enc) VALUES(?,?,?)',id,JSON.stringify(target),settings);
+  const pin={id,repo:source.repo,path:source.path,from:source.commit,to:target.commit,permissions,
+    browser:{digest:pkg.digest,method:'login',origin,bundle:'bundle',format:'sample/v1'}};
+  assert.throws(()=>approve(pkg,'admin',[]));
+  saveDecision(id,approve(pkg,'admin',[],[origin,'https://two.example.org']));
+  for(const other of [{origin:'https://two.example.org'},{format:'other'},{digest:'1'.repeat(64)}])
+    await assert.rejects(inspectHost({...pin,browser:{...pin.browser,...other}},original.id));
+  const preview=await inspectHost(pin,original.id);
+  assert(!JSON.stringify(preview).includes('-value'));
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    await assert.rejects(inspectHost(pin,original.id,'0'.repeat(64)));
+    await inspectHost(pin,original.id,preview.review);
+    const row=read(),config=decrypt(row.config_enc),active=decrypt(row.credentials_enc);
+    assert.deepEqual(Object.keys(config).sort(),['origin','sourceBinding']);
+    assert.equal(active.session.value,'first-value');
+    assert.deepEqual(active.session.extra,['second-value']);
+    assert.equal(active.session.subject,'person');
+    assert(!JSON.stringify(active).match(/unused|unrelated/));
+    assert.equal(row.binding_revision,original.binding_revision);
+    assert.equal(row.browser_profile_id,original.browser_profile_id);
+    assert.deepEqual(decrypt(active.recovery.credentials),credentials);
+    assert.deepEqual(decrypt(active.recovery.config),{origin});
+    db.exec('COMMIT');
+  } finally { if(db.isTransaction)db.exec('ROLLBACK'); }
+  await assert.rejects(inspectHost(pin,original.id));
+});
