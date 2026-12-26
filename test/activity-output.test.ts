@@ -442,3 +442,13 @@ test('policy approvals cannot survive a restored numeric revision or restore epo
   assert.throws(() => output.setOutputRetention(1, beforeRestore.revision), /retention changed/);
   testConfig.previewEpoch = oldEpoch;
 });
+
+test('profile restrictions keep only reviewed fields on complete successful JSON responses', async () => {
+  for (const status of [200, 400]) {
+    const id = idFor();
+    const response = Response.json({account_id:'fixture',other:'omit'}, {status});
+    const wrapped = output.observeOutput(response,id,owner.id,[],rule);
+    assert.deepEqual(await wrapped.json(),{account_id:'fixture',other:'omit'});
+    assert.deepEqual(output.readOutput(owner.id,id,true).preview,status===200?{account_id:'fixture'}:undefined);
+  }
+});
