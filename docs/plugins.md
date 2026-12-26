@@ -436,6 +436,14 @@ Call `filesystem.files.replace` or `filesystem.files.delete` with a fresh idempo
 
 Only regular files up to 48 KiB with a single hard link are visible. Names must start with an ASCII letter, digit, underscore or hyphen and may also contain dots after the first character. The maximum length is 180 characters. The listing omits subfolders and symbolic links. Use a dedicated folder with at most 1,000 entries, including hidden entries. Listings return up to 100 files per page. Restart from the first page if a cursor becomes stale.
 
+#### Fixed commands
+
+A host-only service declares exactly one required `program` with `fixedCommand: true`, a name, repository and `actions: ["run"]`. Omit dependencies and other permissions. The plugin describes the service. Only the host accepts an encrypted command or runs it. Each invocation uses the exact text with no request interpolation and returns the output directly to the caller.
+
+**A command can use all of the server account’s permissions.** Independently verify the text, shell interpretation, executables and inputs. Protect them from replacement. Add a `commands` array to the resource file. Each decision needs the plugin, source and local user as above, the grant’s name and repository, `allowUnrestrictedProcess: true` and `sha256` of the exact UTF-8 command bytes without an extra newline. Removing approval interrupts the running command. Detached processes can survive. The host uses the platform shell with a 30-second limit and at most 1 MiB of combined output.
+
+To migrate a previously enabled connection offline, add a `fixedCommand` section with the approved package `digest`, original `method`, old boolean setting name in `enabledBy`, original credential field name in `field`, and the approved command digest in `sha256`. Never include the command in review files. A separate local policy decision must already match the original owner.
+
 #### External programs
 
 **External programs run with the server account’s permissions.** They can bypass the plugin’s network and file restrictions. A foreground `program` grant lists a name, repository and actions. Each matching host entry also needs `name`, `repository`, `action`, an absolute executable `path`, its independently verified lowercase `sha256`, fixed `args` and `allowUnrestrictedProcess` set to true. Provision the executable locally. Switchboard checks the bytes before launching a temporary copy. `ctx.program.run(name, action)` returns standard output. There is no shell argument field. Use only a trusted, standalone executable that can finish within four seconds.

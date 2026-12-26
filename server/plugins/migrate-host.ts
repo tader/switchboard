@@ -1,4 +1,5 @@
 import { binding as routeBinding, sameRoute, shareField } from './sandbox/session-link.ts';
+import { fixedService } from './sandbox/fixed-command.ts';
 import { adapterPolicy } from './sandbox/auth-adapter.ts';
 // Offline only. The operator supplies an independently reviewed transition file.
 // Never read migration policy from a plugin, a catalog, or a request.
@@ -49,6 +50,9 @@ const policy = z.union([
     provider:z.string().regex(/^[a-z][a-z0-9-]{0,63}$/), providerPath:z.string().min(1),
     providerDigest:sessionPin.shape.digest, reference:name, pagePath:z.string().min(2).max(512).optional(),
     access:name, features:z.array(name).max(32),
+  })}),
+  transition.extend({fixedCommand:z.strictObject({
+    digest:sessionPin.shape.digest, method:name, enabledBy:name, field:name, sha256:sessionPin.shape.digest,
   })}),
   transition.extend({browser:sessionPin.extend({feature:name.optional()})}),
   transition.extend({form:sessionPin.extend({
@@ -259,6 +263,28 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
     }
     return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,origin,pagePath,
       provider,providerConnection:parent.id,access,features,rules,review};
+  }
+  if ('fixedCommand' in pin) {
+    const {digest,method,enabledBy,field,sha256:hash}=pin.fixedCommand;
+    const [grant]=pkg.declaration.required;
+    check(grant.type==='program' && grant.fixedCommand && !pkg.dependencies.length &&
+      digest===pkg.digest && row.method_id===method && entry.values[enabledBy]===true);
+    const previous=decrypt(row.credentials_enc);
+    const command=previous?.[field];
+    check(typeof command==='string' && Object.keys(previous).length===1 && sha256(command)===hash &&
+      !Object.keys(decrypt(row.config_enc)??{}).length);
+    const next=fixedService(config.dataDir,pin.id,manifest.name,pin.repo+'/'+pin.path,sha256(pkg.identity),grant,new AbortController().signal);
+    check(next.approved(row.user_id,command));
+    const review=sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc,next.method]));
+    if (apply!==undefined) {
+      check(db.isTransaction && apply===review);
+      const recovery={config:row.config_enc,credentials:row.credentials_enc};
+      check(run(`UPDATE connections SET method_id=?,credentials_enc=?,policy_identity_enc=NULL,updated_at=?
+        WHERE id=? AND binding_revision=? AND method_id=?`,
+        next.method,encrypt({session:{binding:next.binding,command},recovery}),
+        Date.now(),id,row.binding_revision,method).changes===1);
+    }
+    return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,hash,review};
   }
   if ('browser' in pin || 'form' in pin) {
     const {digest,method,origin,bundle,format,feature}='browser' in pin?pin.browser:pin.form;

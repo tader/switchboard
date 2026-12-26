@@ -12,6 +12,8 @@ const key = z.string().regex(/^[a-z][a-z0-9._-]{0,95}$/)
 const hostPath = z.string().refine(isAbsolute)
 const owner = { plugin:key, source:z.string().min(1), user:z.string().min(1) }
 export const policy = z.strictObject({
+  commands:z.array(z.strictObject({...owner,name:key,repository:z.string(),sha256:z.string().regex(/^[a-f0-9]{64}$/),
+    allowUnrestrictedProcess:z.literal(true)})).default([]),
   folders:z.array(z.strictObject({...owner,root:key,alias:key,listing:z.literal(true).optional(),clientCreate:z.literal(true).optional(),
     clientModify:z.literal(true).optional(),directoryId:z.string().regex(/^[0-9]+:[0-9]+$/).optional(),path:hostPath,writable:z.boolean()})).default([]),
   programs:z.array(z.strictObject({...owner,name:key,repository:z.string(),action:key,
@@ -39,7 +41,7 @@ export function resources(dataDir:string, plugin:string, source:string, grants:G
     if (task.success) {
       const {name,action,op} = task.data
       const select=(policy:typeof config)=>policy.programs.filter(p=>p.user===user && p.plugin===plugin && p.source===source && p.name===name && p.action===action &&
-        grants.some(g=>g.type==='program' && g.background===!!op && p.background===!!op && g.name===name && g.repository===p.repository && g.actions.includes(action)))
+        grants.some(g=>g.type==='program' && !g.fixedCommand && g.background===!!op && p.background===!!op && g.name===name && g.repository===p.repository && g.actions.includes(action)))
       const matches=select(config)
       if (matches.length!==1) throw Error('Program denied')
       const entry = matches[0]

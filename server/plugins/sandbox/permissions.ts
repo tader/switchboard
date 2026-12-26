@@ -203,7 +203,7 @@ const grant = z.discriminatedUnion('type', [
     new Set([g.sessionCookie,...g.sessionCheck.extraCookies??[]]).size===1+(g.sessionCheck.extraCookies?.length??0)))
     .refine(g=>!g.oidc || (!g.sessionCookie && !!g.complete && g.mode==='interactive')),
   z.strictObject({ type:z.literal('secrets.read'), name:key }),
-  z.strictObject({ type:z.literal('program'), name:key, repository:z.string().regex(/^[\w.-]+\/[\w.-]+$/), actions:list(key), background:z.boolean().default(false) }),
+  z.strictObject({ type:z.literal('program'), name:key, repository:z.string().regex(/^[\w.-]+\/[\w.-]+$/), actions:list(key), fixedCommand:z.literal(true).optional(), background:z.boolean().default(false) }),
 ])
 export const tenantTemplate='https://tenant.invalid'
 export const tenantOrigins=z.array(origin.refine(raw=>raw.startsWith('https://') &&
@@ -224,6 +224,11 @@ export const permissionSchema = z.strictObject({
 }).refine(value => new Set(value.optional.map(o => o.feature)).size === value.optional.length)
   .refine(value=>{
     const all=[...value.required,...value.optional.flatMap(o=>o.grants)]
+    if (all.some(g=>g.type==='program' && g.fixedCommand)) {
+      const [program]=value.required
+      return all.length===1 && program?.type==='program' && !program.background &&
+        program.actions.length===1 && program.actions[0]==='run' && !value.tenant
+    }
     if (all.some(g=>g.type==='browser' && g.oidc &&
       !all.some(s=>s.type==='secrets.read' && s.name===g.oidc?.secret))) return false
     const rules=all.flatMap(g=>g.type==='network.http'?g.rules:[])
@@ -389,7 +394,7 @@ export function covers(previous:Grant[], next:Grant): boolean {
         (old.mode === 'read-write' || next.mode === 'read')
       case 'browser': return old.type === next.type && next.mode === old.mode && next.start === old.start && old.complete === next.complete && old.sessionCookie === next.sessionCookie && JSON.stringify(old.sessionQuery)===JSON.stringify(next.sessionQuery) && JSON.stringify(old.operation)===JSON.stringify(next.operation) && JSON.stringify(old.sessionCheck)===JSON.stringify(next.sessionCheck) && JSON.stringify(old.oidc)===JSON.stringify(next.oidc)
       case 'program': return old.type === next.type && next.name === old.name &&
-        next.repository === old.repository && next.background === old.background && subset(next.actions, old.actions)
+        next.fixedCommand === old.fixedCommand && next.repository === old.repository && next.background === old.background && subset(next.actions, old.actions)
       case 'secrets.read': return old.type === next.type && next.name === old.name
       default: return old.type === next.type
     }

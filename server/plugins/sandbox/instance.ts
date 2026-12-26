@@ -33,6 +33,7 @@ import { bindViews } from './views.ts'
 import { isolatedViews } from '../../view-schema.ts'
 import { sharedBearer } from './shared-bearer.ts'
 import type { Upload } from './upload.ts'
+import { fixedService } from './fixed-command.ts'
 import { forwardStream } from './stream.ts'
 import { runIsolated, streamResult } from './run.ts'
 
@@ -147,6 +148,16 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     contracts:z.array(z.string().max(128)).max(128).default([]),
     helperOnly:z.boolean().default(false),
   }).parse(await invoke(describe))
+  if (grants[0]?.type==='program' && grants[0].fixedCommand) {
+    if (pkg.dependencies.length) throw forbidden('A fixed command must be independent')
+    const {service,bound,dispatch}=fixedService(config.dataDir,p.id,info.name,resourceSource,sourceBinding,grants[0],lifetime.signal)
+    connectionBindings.set(service,bound)
+    localDispatch.set(service,dispatch)
+    const cancel=()=>lifetime.abort()
+    const instance={services:[service],dispose:async()=>cancel()}
+    cancellation.set(instance,cancel)
+    return instance
+  }
   if (rules[0]?.adapter) {
     const {service,bound,dispatch}=adapterService(p.id,info.name,pkg,lifetime.signal,clientId,clientSecret,offlineAccess)
     connectionBindings.set(service,bound)

@@ -596,3 +596,79 @@ async function checkLinked(form:boolean){
     assert.equal(row.account_id,original.account_id);
   } finally {db.exec('ROLLBACK');}
 }
+
+test('fixed commands require exact per-user host decisions at migration and each invocation',async t=>{
+  const {mkdirSync,writeFileSync}=await import('node:fs');
+  const {db}=await import('../server/db.ts');
+  const {inspectHost}=await import('../server/plugins/migrate-host.ts');
+  const {connectionStamp}=await import('../server/plugins/upgrade-settings.ts');
+  const {approve,isolatedPackage,saveDecision}=await import('../server/plugins/sandbox/approval.ts');
+  const {isolatedInstance,localDispatch}=await import('../server/plugins/sandbox/instance.ts');
+  const {permissionSchema}=await import('../server/plugins/sandbox/permissions.ts');
+  const {sha256}=await import('../server/crypto.ts');
+  const id='fixed-test',dir=join(root,'plugins',id);
+  const target={...source,commit:'e'.repeat(40)};
+  const program={type:'program',name:'local',actions:['run'],repository:'owner/example',fixedCommand:true};
+  const permissions={version:1,required:[program],optional:[]};
+  for (const required of [[{...program,background:true}],[program,{type:'network.connect'}]])
+    assert(!permissionSchema.safeParse({...permissions,required}).success);
+  const next={id,name:'Sample',version:'2.0.0',permissions} as PluginManifest;
+  mkdirSync(dir,{recursive:true});
+  writeFileSync(join(dir,'plugin.json'),JSON.stringify(next));
+  writeFileSync(join(dir,'index.ts'),"export default (_,args)=>{if(args.action!=='describe')throw Error('unexpected');return {name:'Sample'}}");
+  const pkg=isolatedPackage(dir,next,target);
+  saveDecision(id,approve(pkg,'admin',[]));
+  const command=process.platform==='win32'?'echo confirmed':'printf confirmed';
+  const user='u_fixed';
+  run('INSERT INTO users(id,username,created_at) VALUES(?,?,1)',user,user);
+  run(`INSERT INTO connections(id,user_id,service_id,method_id,name,config_enc,credentials_enc,created_at,updated_at)
+    VALUES(?,?,?,'launch','example',?,?,1,1)`,id,user,id,encrypt({}),encrypt({command}));
+  const read=()=>one('SELECT * FROM connections WHERE id=?',id);
+  const original=read();
+  const settings=protectSettings({...before,manifest:{...manifest,id,settings:[{key:'enabled',label:'Enabled',type:'boolean'}]}},
+    {manifest:next,source:target},encrypt({enabled:true}),[connectionStamp(original)]);
+  run('INSERT INTO plugins(id,source,settings_enc) VALUES(?,?,?)',id,JSON.stringify(target),settings);
+  const fixedCommand={digest:pkg.digest,method:'launch',enabledBy:'enabled',field:'command',sha256:sha256(command)};
+  const pin={id,repo:source.repo,path:source.path,from:source.commit,to:target.commit,permissions,fixedCommand};
+  await assert.rejects(inspectHost(pin,id));
+  const policy=join(root,'isolated-private');
+  mkdirSync(policy,{recursive:true});
+  const allow=(text:string)=>writeFileSync(join(policy,'plugin-resources.json'),JSON.stringify({commands:[
+    {plugin:id,user,name:program.name,repository:program.repository,source:source.repo+'/'+source.path,
+      sha256:sha256(text),allowUnrestrictedProcess:true},
+  ]}));
+  allow(command);
+  const preview=await inspectHost(pin,id);
+  assert(!JSON.stringify(preview).includes('confirmed'));
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    await inspectHost(pin,id,preview.review);
+    db.exec('COMMIT');
+  } finally {if(db.isTransaction)db.exec('ROLLBACK');}
+  const row=read(),saved=decrypt(row.credentials_enc);
+  assert.equal(row.binding_revision,original.binding_revision);
+  assert.equal(saved.recovery.credentials,original.credentials_enc);
+  const instance=await isolatedInstance({id,manifest:next,source:target,dir,enabled:true,
+    origin:'installed',overridesBuiltin:false,services:[],logs:[],status:'active'});
+  t.after(()=>instance.dispose?.());
+  const service=instance.services![0],method=service.authMethods[0];
+  assert.equal(row.method_id,method.id);
+  assert.equal(method.fields?.[0].type,'secret');
+  const dispatch=localDispatch.get(service)!;
+  const invoke=(owner=user,session=saved.session)=>dispatch(new URL('https://isolated.invalid/ignored?input=ignored'),
+    'POST',undefined,{connection:id,user:owner,session,body:'ignored'});
+  await assert.rejects(invoke('other'));
+  await assert.rejects(invoke(user,{...saved.session,command:command+'x'}));
+  const response=await invoke();
+  assert.equal((await response.text()).trim(),'confirmed');
+  assert.equal(response.headers.get('x-shell-exit-code'),'0');
+  allow(command+' ');
+  await assert.rejects(invoke());
+  if(process.platform!=='win32'){
+    const wait='sleep 15';
+    allow(wait);
+    const pending=invoke(user,{...saved.session,command:wait});
+    allow(command);
+    await assert.rejects(pending);
+  }
+});

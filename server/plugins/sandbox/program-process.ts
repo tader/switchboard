@@ -13,9 +13,9 @@ export function stopProgram(child:ChildProcess) {
   if (child.exitCode===null && child.signalCode===null && !child.killed) child.kill('SIGKILL')
 }
 
-export function startProgram(path:string,args:string[],cwd:string,background:boolean) {
+export function startProgram(path:string,args:string[],cwd:string,background:boolean,env:NodeJS.ProcessEnv={},windowsVerbatimArguments=false) {
   const detached=process.platform!=='win32'
-  const child=spawn(path,args,{cwd,env:{},windowsHide:true,detached,
+  const child=spawn(path,args,{cwd,env,windowsHide:true,windowsVerbatimArguments,detached,
     stdio:background?'ignore':['ignore','pipe','pipe']})
   running.add(child)
   if (detached && child.pid) groups.add(child)
