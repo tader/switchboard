@@ -425,7 +425,7 @@ export interface PluginPlan {
   expiresAt: number;
   requiresReview: boolean;
   affectedDependents: string[];
-  changes: { dependencies?: string[]; accessChanges?: {sourceChanged:boolean; added:PluginGrant[]; removed:PluginGrant[]}; tenants?:string[]; permissions?: { tenant?:true; required: PluginGrant[]; optional: {feature:string; reason:string; grants:PluginGrant[]}[] }; approvalRequired?: boolean; features?: string[]; id: string; name: string; fromVersion: string | null; version: string; action: 'install' | 'update'; dependency: boolean; source: NonNullable<PluginInfo['source']>; upgradeNotice?: string; connectionPolicyAdvisory?: string }[];
+  changes: { dependencies?: string[]; accessChanges?: {sourceChanged:boolean; added:PluginGrant[]; removed:PluginGrant[]}; tenants?:string[]; permissions?: { tenant?:true; tenantPage?:true; required: PluginGrant[]; optional: {feature:string; reason:string; grants:PluginGrant[]}[] }; approvalRequired?: boolean; features?: string[]; id: string; name: string; fromVersion: string | null; version: string; action: 'install' | 'update'; dependency: boolean; source: NonNullable<PluginInfo['source']>; upgradeNotice?: string; connectionPolicyAdvisory?: string }[];
 }
 
 export interface ConnectionPolicy { key: string; label: string; description?: string }

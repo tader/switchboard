@@ -163,9 +163,16 @@ export const tenantTemplate='https://tenant.invalid'
 export const tenantOrigins=z.array(origin.refine(raw=>raw.startsWith('https://') &&
   !raw.includes('*') && !new URL(raw).hostname.endsWith('.invalid'))).min(1).max(16).refine(items=>new Set(items).size===items.length)
 
+export const tenantPages=z.array(z.string().max(512).refine(raw=>{
+  const url=URL.parse(raw)
+  return !!url && tenantOrigins.safeParse([url.origin]).success && raw===url.origin+url.pathname &&
+    /^\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/.test(url.pathname) && url.pathname!=='/__page__'
+})).min(1).max(16).refine(items=>new Set(items.map(item=>URL.parse(item)?.origin)).size===items.length)
+
 export const permissionSchema = z.strictObject({
   version:z.literal(1),
   tenant:z.literal(true).optional(),
+  tenantPage:z.literal(true).optional(),
   required:z.array(grant).max(128),
   optional:z.array(z.strictObject({ feature:key, reason:z.string().trim().min(1).max(512), grants:list(grant) })).max(64).default([]),
 }).refine(value => new Set(value.optional.map(o => o.feature)).size === value.optional.length)
@@ -174,6 +181,8 @@ export const permissionSchema = z.strictObject({
     if (all.some(g=>g.type==='browser' && g.oidc &&
       !all.some(s=>s.type==='secrets.read' && s.name===g.oidc?.secret))) return false
     const rules=all.flatMap(g=>g.type==='network.http'?g.rules:[])
+    if (value.tenantPage && (!value.tenant || !value.required.some(g=>g.type==='network.http' &&
+      g.rules.some(r=>r.path==='/__page__' && r.methods.length===1 && r.methods[0]==='GET')))) return false
     if (value.tenant && (!rules.length || !all.every(g=>g.type==='network.http' ||
         (g.type==='browser' && !!g.sessionCheck && new URL(g.start).origin===tenantTemplate)) ||
         !rules.every(r=>r.origin===tenantTemplate && r.handler==='request' && !!(r.sessionFrom || r.shareWith)))) return false
@@ -207,15 +216,34 @@ export type Permissions = z.output<typeof permissionSchema>
 export type PermissionDeclaration = z.input<typeof permissionSchema>
 export type Grant = z.output<typeof grant>
 
-// Only the two origin-bearing fields of a validated linked declaration vary.
-export function bindTenant(grants:Grant[],server:string):Grant[] {
+// Only replace explicit placeholders in reviewed linked routes.
+export function bindTenant(grants:Grant[],server:string,page?:string):Grant[] {
   tenantOrigins.parse([server])
+  if (page!==undefined) tenantPages.parse([server+page])
   return grants.map(g=>{
     if (g.type==='browser' && new URL(g.start).origin===tenantTemplate)
       return {...g,start:server+g.start.slice(tenantTemplate.length)}
     if (g.type==='network.http' && g.rules.every(r=>r.origin===tenantTemplate))
-      return {...g,rules:g.rules.map(r=>({...r,origin:server}))}
+      return {...g,rules:g.rules.map(r=>({
+        ...r,origin:server,path:page && r.path==='/__page__'?page:r.path,
+        ...(page && r.navigation?{navigation:r.navigation.map(part=>
+          typeof part==='string'?part.replaceAll('/__page__',page):part)}:{}),
+      }))}
     throw Error('Invalid tenant grant')
+  })
+}
+
+export function validTenants(declaration:Permissions,entries?:string[]) {
+  if (!declaration.tenant) return entries===undefined
+  if (!declaration.tenantPage) return tenantOrigins.safeParse(entries).success
+  if (!tenantPages.safeParse(entries).success) return false
+  const grants=[...declaration.required,...declaration.optional.flatMap(o=>o.grants)]
+  return entries!.every(entry=>{
+    const {origin,pathname}=new URL(entry)
+    const bound=bindTenant(grants,origin,pathname)
+    const routes=bound.flatMap(g=>g.type==='network.http'?g.rules:[])
+    return routes.every(rule=>httpRule.safeParse(rule).success) &&
+      new Set(routes.map(r=>r.path)).size===routes.length
   })
 }
 

@@ -79,7 +79,7 @@ export type IsolatedRequest =
 
 export interface PluginManifest {
   /** Presence selects the isolated entry protocol. Missing declarations require explicit unrestricted approval. */
-  permissions?: {version:1; tenant?:true; required:IsolatedPermission[]; optional?: {feature:string; reason:string; grants:IsolatedPermission[]}[]};
+  permissions?: {version:1; tenant?:true; tenantPage?:true; required:IsolatedPermission[]; optional?: {feature:string; reason:string; grants:IsolatedPermission[]}[]};
   kind?: 'contract';
   /** Data-only contract requirements, separate from executable dependencies. */
   contractDependencies?: ContractRequirement[];

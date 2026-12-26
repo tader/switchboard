@@ -83,3 +83,22 @@ test('linked XML enforces submission budgets, navigation bodies and destination 
   assert.equal(calls,105)
   assert.equal(workerNetwork(declaration(read,choose).required,undefined,'PUT',source),undefined)
 })
+
+test('tenant pages bind one reviewed path per server, including navigation literals',async()=>{
+  const {tenantTemplate,bindTenant,validTenants}=await import('../server/plugins/sandbox/permissions.ts')
+  const template={version:1,tenant:true,tenantPage:true,required:[{type:'network.http',rules:[
+    {...read,origin:tenantTemplate,path:'/__page__'},
+    {...choose,origin:tenantTemplate,navigation:['<select page="/__page__">',{type:'integer'},'</select>']},
+  ]}]}
+  const parsed=permissionSchema.parse(template)
+  assert(validTenants(parsed,[origin+'/items/one']))
+  for(const pages of [[origin],[origin+'/'],[origin+'/items?q=1'],[origin+'/select'],
+    [origin+'/a/../secret'],[origin+'/a',origin+'/b'],['http://example.org/items']])
+    assert(!validTenants(parsed,pages))
+  const bound=bindTenant(parsed.required,origin,'/items/one')
+  const routes=bound.flatMap(g=>g.type==='network.http'?g.rules:[])
+  assert.equal(routes[0].path,'/items/one')
+  assert.equal(routes[1].path,'/select')
+  assert.equal(routes[1].navigation?.[0],'<select page="/items/one">')
+  assert.throws(()=>permissionSchema.parse({...template,tenant:false}))
+})

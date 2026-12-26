@@ -1593,8 +1593,8 @@ test('approved host API signs in through managed settings and keeps proxy calls 
   }finally{commit=old;}
 });
 
-for(const tenant of [false,true]) test('linked worker uses the owner session through the proxy only for enabled operations'+(tenant?' on an approved tenant':''),async t=>{
-  const suffix=tenant?'-tenant':'';
+for(const tenant of [false,true,'page']) test('linked worker uses the owner session through the proxy only for enabled operations'+(tenant==='page'?' on a selected page':tenant?' on an approved tenant':''),async t=>{
+  const suffix=tenant==='page'?'-selected':tenant?'-tenant':'';
   const {createUser}=await import('../server/users.ts');
   const {plugins}=await import('../server/plugins/manager.ts');
   const {startConnect}=await import('../server/connections.ts');
@@ -1609,10 +1609,10 @@ for(const tenant of [false,true]) test('linked worker uses the owner session thr
   const user=createUser('worker-owner'+suffix,'admin');
   const source='sample-provider'+suffix,reader='sample-consumer'+suffix,old=commit;
   const origin='https://93.184.216.34';
-  const tenants=tenant?[origin,'https://second.example.org']:undefined;
+  const tenants=tenant==='page'?[origin+'/page','https://second.example.org/other']:tenant?[origin,'https://second.example.org']:undefined;
   const server=tenant?'https://tenant.invalid':origin;
   const login={type:'browser' as const,mode:'interactive' as const,start:server+'/login',sessionCookie:'sample',...(tenant?{complete:'/done',sessionCheck:{cookiePath:'/',path:'/account'}}:{})};
-  const page={origin:server,handler:'request',path:'/page',methods:['GET'],incoming:['GET','PUT']};
+  const page={origin:server,handler:'request',path:tenant==='page'?'/__page__':'/page',methods:['GET'],incoming:['GET','PUT']};
   const save={origin:server,handler:'request',path:'/save',methods:['POST'],incoming:['PUT'],form:true,maxPosts:100};
   const seen:string[]=[];
   let markStarted!:()=>void, release!:()=>void;
@@ -1633,16 +1633,16 @@ for(const tenant of [false,true]) test('linked worker uses the owner session thr
   });
   try {
     for(const id of [source,reader]) {
-      commit=tenant?(id===source?'ee173':'ee174'):(id===source?'ee171':'ee172');
+      commit=tenant==='page'?(id===source?'ee175':'ee176'):tenant?(id===source?'ee173':'ee174'):(id===source?'ee171':'ee172');
       const grant=(...routes:object[])=>({type:'network.http',rules:routes.map(r=>id===source?{...r,shareWith:reader}:{...r,sessionFrom:source})});
       const permissions=id===source?{version:1,required:[login,grant(page,save)]}:
         {version:1,required:[grant(page)],optional:[{feature:'edit',reason:'Edit items',grants:[grant(save)]}]};
       versions[commit]=await tarball(id,{
-        'plugins/hello/plugin.json':JSON.stringify({name:id,id,version:'1.0.0',permissions:{...permissions,tenant:tenant||undefined}}),
+        'plugins/hello/plugin.json':JSON.stringify({name:id,id,version:'1.0.0',permissions:{...permissions,tenant:tenant?true:undefined,tenantPage:tenant==='page'?true:undefined}}),
         'plugins/hello/index.ts':`export default async (ctx,args)=>{
           if(args.action==='describe') return {name:'Sample'}
           if(JSON.stringify(args).includes('fixture-cookie') || args.linked.account.id!=='subject') throw Error()
-          const value=await (await ctx.http.fetch('/page')).text()
+          const value=await (await ctx.http.fetch(${tenant==='page'?'args.linked.pagePath':"'/page'"})).text()
           if(args.method==='PUT') {
             const post=()=>ctx.http.fetch('/save',{method:'POST',body:'field=value'})
             for(let i=0;i<100;i++)await post()
@@ -1725,7 +1725,7 @@ for(const tenant of [false,true]) test('linked worker uses the owner session thr
     if(tenant) {
       const review=plugins.reviewAccess(plugins.get(source))!;
       assert.deepEqual(review.tenants,tenants);
-      await plugins.changeAccess(source,user.id,{revision:review.revision,action:'isolated',features:[],tenants:[tenants![1]]});
+      await plugins.changeAccess(source,user.id,{revision:review.revision,action:'isolated',features:[],tenants:tenant==='page'?[origin+'/new-page',tenants![1]]:[tenants![1]]});
       await assert.rejects(fetchItems());
       assert.equal(seen.length,102);
     }

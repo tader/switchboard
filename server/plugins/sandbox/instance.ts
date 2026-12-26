@@ -61,10 +61,15 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     ...o, field:featureField(pkg.identity,o),
   }))
   const enabled = (values?:Record<string,unknown>)=>options.filter(o=>values?.[o.field]===true).map(o=>o.feature)
+  const servers=pkg.tenants?.map(raw=>new URL(raw).origin)
+  const pages=new Map(pkg.declaration.tenantPage ? pkg.tenants?.map(raw=>{
+    const url=new URL(raw)
+    return [url.origin,url.pathname] as const
+  }) : [])
   const tenantGrants=(allowed:Grant[],server:unknown)=>{
     if (!pkg.declaration.tenant) return allowed
-    if (typeof server!=='string' || !pkg.tenants?.includes(server)) throw forbidden('Choose an approved server')
-    return bindTenant(allowed,server)
+    if (typeof server!=='string' || !servers?.includes(server)) throw forbidden('Choose an approved server')
+    return bindTenant(allowed,server,pages.get(server))
   }
   const needsBoundary=(allowed:Grant[])=>allowed.some(g=>g.type==='secrets.read') &&
     allowed.some(g=>g.type==='network.http' && g.rules.some(r=>r.incoming))
@@ -112,7 +117,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     resources:scope && grants.some(g=>g.type==='program'||g.type==='filesystem') ? resources(config.dataDir,p.id,resourceSource,grants,scope.user,scope.values ?? {},manager ? {connection:scope.connection,manager} : undefined) : undefined,
     storage:scope && grants.some(g => g.type === 'storage') ? guardedStore(scope,signal) : undefined,
     source:pkg.code, bundle:pkg.bundle, args:{...args, features, target,
-      ...(scope?.linked?.worker?{linked:{origin:scope.linked.worker.origin,account:scope.linked.worker.account}}:{})},
+      ...(scope?.linked?.worker?{linked:{origin:scope.linked.worker.origin,account:scope.linked.worker.account,pagePath:pages.get(scope.linked.worker.origin)}}:{})},
     secrets:scope ? Object.fromEntries(secretNames.flatMap(name=>{
       if (!grants.some(g=>g.type==='secrets.read' && g.name===name)) return []
       const value = browserSecret(grants,scope.session,name) ?? scope.values?.['secret_'+name]
@@ -204,9 +209,9 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
   const methods:AuthMethod[] = []
   const requiredLogin = pkg.declaration.required.some(g=>g.type==='browser')
   const methodServers=new Map<string,string>()
-  for (const server of pkg.tenants ?? [undefined]) for (const template of [...(requiredLogin ? [] : [undefined]), ...logins]) {
+  for (const server of servers ?? [undefined]) for (const template of [...(requiredLogin ? [] : [undefined]), ...logins]) {
     const login=template && server ? bindTenant([template],server)[0] as typeof template : template
-    const routes=server ? bindTenant(grants,server).flatMap(g=>g.type==='network.http'?g.rules:[]) : rules
+    const routes=server ? tenantGrants(grants,server).flatMap(g=>g.type==='network.http'?g.rules:[]) : rules
     if (login?.sessionCheck && login.mode==='background') continue
     if (login?.oidc && !secretNames.includes(login.oidc.secret)) continue
     const option = browserOptions.find(o=>template && o.grants.includes(template))
