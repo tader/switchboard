@@ -99,15 +99,20 @@ function cookieHeader(login:Login,session:Session) {
 
 type Identify=(page:string,signal:AbortSignal)=>Promise<unknown>
 
+class SignInRequired extends Error {}
+
 export async function identifySession(login:Login,session:Session,identify:Identify,signal:AbortSignal,send=approvedRequest) {
   if (!login.sessionCheck || session.binding!==browserBinding(login) || (session.expires!==undefined && session.expires<=Date.now()))
     throw forbidden('Invalid browser binding')
   const url=new URL(login.sessionCheck.path,login.start)
   if (url.origin!==new URL(login.start).origin) throw forbidden('Invalid account endpoint')
   const rule={origin:url.origin,path:url.pathname,query:[...url.searchParams.keys()],methods:['GET' as const],local:false}
-  const response=await send([{type:'network.http',rules:[rule]}],url.href,signal,'GET',undefined,cookieHeader(login,session))
+  const response=await send([{type:'network.http',rules:[rule]}],url.href,signal,'GET',undefined,cookieHeader(login,session),
+    undefined,false,undefined,undefined,undefined,true)
   if (!response.ok || response.redirected) {
     await response.body?.cancel()
+    if (response.status===401 || response.status===403 || [301,302,303,307,308].includes(response.status))
+      throw new SignInRequired('Session check requires sign-in')
     throw forbidden('Session check rejected')
   }
   const page=await limitedText(response,192*1024)
@@ -182,14 +187,25 @@ export function compatibleRefresh(login:Login, other:Grant):other is Login {
 
 export async function renewSession(login:Login,allowed:Grant[],session:Session|undefined,target:string,method:string,
   profile:()=>AuthenticationProfile,signal:AbortSignal,identify?:Identify,send=approvedRequest) {
-  if (!session?.value || session.binding!==browserBinding(login) || session.expires===undefined ||
-      session.expires>Date.now()+30_000 || new URL(login.start).origin!==new URL(target).origin ||
+  if (!session?.value || session.binding!==browserBinding(login) || (!login.sessionCheck && session.expires===undefined) ||
+      (session.expires!==undefined && session.expires>Date.now()+30_000) || new URL(login.start).origin!==new URL(target).origin ||
       (!matchesHttp(allowed,target,method,false) && !matchesHttp(allowed,target,method,true))) return
   const candidates=allowed.filter(g=>compatibleRefresh(login,g))
   if (candidates.length!==1) return
   signal.throwIfAborted()
   if (login.sessionCheck && (!identify || !session.subject)) throw forbidden('Missing browser account binding')
   const active=AbortSignal.any([signal,AbortSignal.timeout(30_000)])
+  if (session.expires===undefined) {
+    // Check once before the operation. Never retry a write after an uncertain result.
+    try {
+      const current=await identifySession(login,session,identify!,active,send)
+      if (current.subject!==session.subject) throw forbidden('Browser account changed. Reconnect to continue.')
+      return
+    } catch (error) {
+      if (!(error instanceof SignInRequired)) throw error
+      active.throwIfAborted()
+    }
+  }
   const fresh=await signIn(profile(),candidates[0],active)
   if (login.sessionCheck) {
     const checked=await identifySession(candidates[0],fresh,identify!,active,send)

@@ -241,4 +241,19 @@ test('checked renewal verifies the original subject and refuses a different acco
   assert.equal(session?.subject,'one')
   assert.equal(session?.binding,expired.binding)
   assert.equal(session?.value,'synthetic')
+  const noExpiry=(status:number,id='one')=>renewSession(interactive,[interactive,api,refresh],{...expired,expires:undefined},
+    origin+'/me','GET',()=>profile,AbortSignal.timeout(2000),async()=>({id,label:'Example'}),
+    async(_,url,_signal,method,_body,cookie)=>{
+      assert.equal(method,'GET')
+      assert.equal(url,origin+'/account')
+      return new Response('profile',{status:cookie==='session=previous'?status:200})
+    })
+  const before=visits
+  assert.equal(await noExpiry(200),undefined)
+  await assert.rejects(noExpiry(200,'two'),/account changed/)
+  await assert.rejects(noExpiry(500),/check rejected/)
+  assert.equal(visits,before)
+  assert.equal((await noExpiry(401))?.subject,'one')
+  assert.equal((await noExpiry(302))?.value,'synthetic')
+  assert.equal(visits,before+2)
 })

@@ -71,7 +71,7 @@ export async function renewLinkedSession(owner:string,service:ServiceDefinition,
   const {conn,provider,grants}=read()
   const old=conn.credentials.session
   if (!provider.renew || conn.id!==config.browserConnection || conn.bindingRevision!==config.browserRevision ||
-      !old?.subject || !old.expires || old.expires>Date.now()+30_000 ||
+      !old?.subject || (old.expires!==undefined && old.expires>Date.now()+30_000) ||
       conn.account?.id!==new URL(route.origin).host+':'+old.subject) return
   signal.throwIfAborted()
   const session=await provider.renew(conn,grants,route,signal)
