@@ -334,13 +334,41 @@ function validServers(text:string,page=false,optional=false) {
     } catch { return false; }
   });
 }
-function ServerList({value,onChange,disabled,page,pairing}:{pairing?:boolean;page?:boolean;value:string;onChange:(text:string)=>void;disabled:boolean}) {
+type Change = PluginPlan['changes'][number];
+type Permissions = NonNullable<Change['permissions']>;
+
+function optionalServers(permissions: Permissions) {
+  return permissions.required.some(g => g.type === 'network.http' && g.rules?.some(r => r.profile || r.pairing));
+}
+
+function serverError(permissions: Permissions, value: string) {
+  if (!permissions.tenant || validServers(value, permissions.tenantPage, optionalServers(permissions))) return;
+  if (!servers(value).length) return permissions.tenantPage ? 'Enter an approved HTTPS page.' : 'Enter an approved HTTPS server.';
+  return permissions.tenantPage ? 'Use one HTTPS page per server, with a path of letters, digits, underscores and hyphens.'
+    : 'Use unique HTTPS origins without a path, trailing slash or query.';
+}
+
+export function reviewIssue(change: Change, approved: boolean, value: string) {
+  const permissions = change.permissions;
+  if (permissions) {
+    const unsupported = permissions.required.find(g => !supported(g));
+    if (unsupported) return { target: 'plugin', message: `Required permission ${unsupported.type} is unavailable in this runtime.` };
+    const error = serverError(permissions, value);
+    if (error) return { target: 'server', message: error };
+  }
+  if (change.approvalRequired && !approved) return { target: 'approval', message: 'Approval required.' };
+}
+
+function ServerList({value,onChange,disabled,permissions,id}:{permissions:Permissions;id?:string;value:string;onChange:(text:string)=>void;disabled:boolean}) {
+  const page = permissions.tenantPage;
+  const optional = optionalServers(permissions);
+  const error = serverError(permissions, value);
   return <label className="block space-y-1">
-    <strong>Approved HTTPS servers</strong>
-    <span className="block">{pairing?'Optional public HTTPS origins for server discovery.':page?'Enter one exact page per server. Its path replaces /__page__ in the routes and XML templates below.':'Each address replaces https://tenant.invalid in the permissions below.'} Users choose one server per connection. Enter up to 16 addresses separated by commas.</span>
-    <Input value={value} onChange={event=>onChange(event.target.value)} disabled={disabled}
+    <strong>Approved HTTPS servers {optional ? '(optional)' : '(required)'}</strong>
+    <span className="block">{optional?'Leave blank if no servers need to be approved here.':page?'Enter one exact page per server. Its path replaces /__page__ in the routes and XML templates below.':'Each address replaces https://tenant.invalid in the permissions below.'} Users choose one server per connection. Enter up to 16 addresses separated by commas.</span>
+    <Input id={id} aria-invalid={!!error} required={!optional} value={value} onChange={event=>onChange(event.target.value)} disabled={disabled}
       placeholder={page?'https://one.example.org/items':'https://one.example.org, https://two.example.org'} autoComplete="off" spellCheck={false}/>
-    {value && !validServers(value,page) && <span className="block">{page?'Use a unique HTTPS server with a path of letters, digits, underscores and hyphens.':'Use unique HTTPS origins without a path, trailing slash or query.'}</span>}
+    {error && <span className="block text-red-600 dark:text-red-400">{error}</span>}
   </label>;
 }
 
@@ -386,9 +414,17 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
   useEffect(() => { setChoices(new Map()); setAddresses(new Map()); }, [plan]);
   const addressText=(c:PluginPlan['changes'][number])=>addresses.get(c.id) ?? c.tenants?.join(', ') ?? '';
   const bulk = bulkApproval(plan?.changes ?? [], choices);
-  const blocked = plan?.changes.some(c => (
-    (c.permissions?.tenant && !validServers(addressText(c),c.permissions.tenantPage,!!(c.permissions.required[0]?.rules?.[0]?.profile || c.permissions.required[0]?.rules?.[0]?.pairing))) || (c.permissions && !c.permissions.required.every(supported)) || (c.approvalRequired && !choices.has(c.id))
-  ));
+  const issues = plan?.changes.flatMap(change => {
+    const issue = reviewIssue(change, choices.has(change.id), addressText(change));
+    return issue ? [{ ...issue, change }] : [];
+  }) ?? [];
+  const first = issues[0];
+  function showIssue() {
+    const { change, target } = first;
+    const element = document.getElementById(`review-${target}-${change.id}`) ?? document.getElementById(`review-plugin-${change.id}`);
+    element?.focus({ preventScroll: true });
+    element?.scrollIntoView({ block: 'center' });
+  }
   useEffect(() => {
     if (!request) return;
     const initial = request.kind === 'install' ? request.initial : undefined;
@@ -421,7 +457,7 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
   }, [request, choosingChannel, channel, repo, subpath, connection]);
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!request) return;
+    if (!request || first || busy) return;
     setBusy(true); setError('');
     try {
       if (plan) {
@@ -459,7 +495,7 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
           </div>
           <Button disabled={busy || bulk.selected === bulk.total} onClick={() => setChoices(bulk.next)}>Approve all</Button>
         </div>}
-        <div className="space-y-3">{plan.changes.map((c) => <div key={c.id} className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
+        <div className="space-y-3">{plan.changes.map((c) => <div key={c.id} id={`review-plugin-${c.id}`} tabIndex={-1} className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
           <div className="flex items-center justify-between gap-2"><span className="font-semibold">{c.name}</span><Badge>{c.dependency ? 'Dependency' : c.action === 'install' ? 'Install' : 'Update'}</Badge></div>
           <p className="mt-1 text-xs">{c.fromVersion ? `${c.fromVersion} → ${c.version}` : c.version}</p>
           <p className="mt-1 break-all text-xs text-zinc-500">{c.source.repo}{c.source.path && `/${c.source.path}`} · {pluginSourceLabel(c.source)} @{c.source.commit.slice(0, 7)}</p>
@@ -474,13 +510,13 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
             <GrantList grants={c.accessChanges.removed}/>
           </details>}
           {c.permissions && <div className="mt-3 space-y-3 border-t border-zinc-200 pt-3 text-[13px] dark:border-zinc-800">
-            {c.permissions.tenant && <ServerList pairing={!!c.permissions.required[0]?.rules?.[0]?.pairing} page={c.permissions.tenantPage} value={addressText(c)} disabled={busy || !c.approvalRequired}
+            {c.permissions.tenant && <ServerList id={`review-server-${c.id}`} permissions={c.permissions} value={addressText(c)} disabled={busy || !c.approvalRequired}
               onChange={text=>setAddresses(new Map(addresses).set(c.id,text))}/>}
             <div><strong>Isolated plugin</strong>
               {c.permissions.required.length ? <GrantList grants={c.permissions.required}/> : <p>No required permissions</p>}
             </div>
             {c.approvalRequired && <label className="flex items-center gap-2 font-medium">
-              <Checkbox checked={choices.has(c.id)} disabled={busy || !c.permissions.required.every(supported)}
+              <Checkbox id={`review-approval-${c.id}`} checked={choices.has(c.id)} disabled={busy || !c.permissions.required.every(supported)}
                 onChange={v => {const next = new Map(choices); if (v) next.set(c.id, c.features ?? []); else next.delete(c.id); setChoices(next); }}/>
               Approve this plugin and its required permissions
             </label>}
@@ -495,7 +531,7 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
             })}
           </div>}
           {!c.permissions && !('contract' in c) && <Alert tone="amber" className="mt-3"><UnrestrictedNotice/>
-            {c.approvalRequired && <label className="mt-2 flex items-center gap-2 font-semibold"><Checkbox disabled={busy} checked={choices.has(c.id)} onChange={v => {
+            {c.approvalRequired && <label className="mt-2 flex items-center gap-2 font-semibold"><Checkbox id={`review-approval-${c.id}`} disabled={busy} checked={choices.has(c.id)} onChange={v => {
               const next = new Map(choices);
               if (v) next.set(c.id, []); else next.delete(c.id);
               setChoices(next);
@@ -551,10 +587,16 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
       </>}
       {!plan && <Alert tone="amber">Legacy plugins run with full access to Switchboard and its stored credentials. Only install plugins you trust.</Alert>}
       {error && <Alert site="PluginChanges" failure={error} />}
+      {first && <div role="status" className="text-sm">
+        <button type="button" className="text-left text-indigo-700 underline underline-offset-2 dark:text-indigo-300" onClick={showIssue}>
+          {first.change.name} · {first.message}
+        </button>
+        {issues.length > 1 && <span> (+{issues.length - 1} more)</span>}
+      </div>}
       <div className="flex flex-wrap justify-end gap-2">
         <Button onClick={onClose} disabled={busy}>Cancel</Button>
         {plan && <Button disabled={busy} onClick={() => { setPlan(null); setError(''); }}>Back</Button>}
-        <Button type="submit" variant="primary" loading={busy} disabled={blocked}>{plan ? updating ? 'Apply update' : 'Install' : 'Review changes'}</Button>
+        <Button type="submit" variant="primary" loading={busy} disabled={!!first}>{plan ? updating ? 'Apply update' : 'Install' : 'Review changes'}</Button>
       </div>
     </form>
   </Dialog>;
@@ -595,7 +637,7 @@ export function AccessDialog({plugin,access,close,saved}:{
         <p className="text-xs text-zinc-500">SHA-256 {access.digest}</p>
       </div>
       {permissions ? <>
-        {permissions.tenant && <ServerList pairing={!!permissions.required[0]?.rules?.[0]?.pairing} page={permissions.tenantPage} value={addresses} disabled={busy} onChange={setAddresses}/>}
+        {permissions.tenant && <ServerList permissions={permissions} value={addresses} disabled={busy} onChange={setAddresses}/>}
         <strong>Required permissions</strong>
         {permissions.required.length ? <GrantList grants={permissions.required}/> : <p>None</p>}
         {permissions.optional.map(o => <label key={o.feature} className="flex items-start gap-2">
@@ -608,7 +650,7 @@ export function AccessDialog({plugin,access,close,saved}:{
       <div className="flex flex-wrap justify-end gap-2">
         <Button disabled={busy} onClick={close}>Cancel</Button>
         {access.approved && <Button disabled={busy} onClick={()=>submit('revoke')}>Revoke access</Button>}
-        {(permissions || !access.approved) && <Button variant="primary" disabled={busy || (permissions?.tenant && !validServers(addresses,permissions.tenantPage,!!(permissions.required[0]?.rules?.[0]?.profile || permissions.required[0]?.rules?.[0]?.pairing))) || (permissions && !permissions.required.every(supported))}
+        {(permissions || !access.approved) && <Button variant="primary" disabled={busy || (permissions && !!serverError(permissions,addresses)) || (permissions && !permissions.required.every(supported))}
           onClick={()=>submit(permissions?'isolated':'unrestricted')}>{permissions?approveLabel:'Allow unrestricted access'}</Button>}
       </div>
     </div>

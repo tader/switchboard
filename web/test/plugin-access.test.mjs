@@ -167,3 +167,26 @@ test('bulk approval selects available permissions without changing the existing 
   assert.equal(again.selected, again.total);
   assert.deepEqual(again.next, result.next);
 });
+
+test('review reports missing approvals and validates server lists across all required rules', async t => {
+  const vite = await createServer({
+    root: resolve(import.meta.dirname, '..'), configFile: false,
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  t.after(() => vite.close());
+  const { reviewIssue } = await vite.ssrLoadModule('/src/components/PluginChanges.tsx');
+  const change = { approvalRequired: true, permissions: { tenant: true, required: [
+    { type: 'storage' }, { type: 'network.http', rules: [{}, {}] },
+  ] } };
+  assert.equal(reviewIssue(change, true, '').target, 'server');
+  assert.equal(reviewIssue(change, false, 'https://example.org').target, 'approval');
+  assert.equal(reviewIssue(change, true, 'https://example.org'), undefined);
+  for (const rule of [{profile: {}}, {pairing: {}}]) {
+    change.permissions.required[1].rules[1] = rule;
+    assert.equal(reviewIssue(change, true, ''), undefined);
+    assert.equal(reviewIssue(change, true, 'http://example.org').target, 'server');
+  }
+  change.permissions.required.push({type: 'unknown'});
+  assert.equal(reviewIssue(change, true, '').target, 'plugin');
+});
