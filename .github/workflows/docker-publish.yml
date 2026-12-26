@@ -136,7 +136,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
-      group: docker-tags-${{ inputs.versioned && inputs.ref || 'edge' }}
+      # Validation runs never write tags and must not displace queued publications.
+      group: docker-tags-${{ inputs.publish == false && format('validate-{0}', github.run_id) || inputs.versioned && inputs.ref || 'edge' }}
       cancel-in-progress: false
     steps:
       - name: Require every native build and test
