@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.30.0](https://github.com/tader/switchboard/compare/v0.29.0...v0.30.0) (2026-12-26)
+
+
+### Features
+
+* approve plugin changes in bulk and explain blocked updates ([#156](https://github.com/tader/switchboard/issues/156)) ([4cc7159](https://github.com/tader/switchboard/commit/4cc7159a680a6bad74eb875f6de8105bcbb9ef34))
+
 ## [0.29.0](https://github.com/tader/switchboard/compare/v0.28.0...v0.29.0) (2026-12-26)
 
 
