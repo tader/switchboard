@@ -25,6 +25,8 @@ export function modulePath(name:string) {
 export const streamResult=Symbol('stream')
 export interface SandboxRequest {
   migration?: { key:string; bytes:Buffer }
+  socket?:(message:any,write:(data:object)=>void)=>Promise<void>
+  publicDescription?:true
   upload?:boolean
   bundle?: {entry:string; files:ReadonlyMap<string,Buffer>}
   source: string
@@ -105,8 +107,8 @@ async function execute(request: SandboxRequest): Promise<unknown> {
       await mkdir(join(dir,'legacy'),{mode:0o700})
       await writeFile(join(dir,'legacy',key+'.db'),bytes,{flag:'wx',mode:0o400})
     }
-    const init=JSON.stringify({protocol:1,entry,source:entry ? undefined : Buffer.from(request.source).toString('base64'),args:request.args})
-    if (Buffer.byteLength(init)>4*limit) throw Error('Plugin input too large')
+    const init=JSON.stringify({protocol:1,entry,socket:!!request.socket,source:entry ? undefined : Buffer.from(request.source).toString('base64'),args:request.args})
+    if (Buffer.byteLength(init)>(request.publicDescription?136:4)*limit) throw Error('Plugin input too large')
     const signal = AbortSignal.any([AbortSignal.timeout(request.timeoutMs ?? 5000), ...(request.signal ? [request.signal] : [])])
     signal.throwIfAborted()
     const child = spawn(binary, [
@@ -141,13 +143,22 @@ async function execute(request: SandboxRequest): Promise<unknown> {
       for await (const chunk of child.stdout) {
         signal.throwIfAborted()
         pending += chunk
-        if (Buffer.byteLength(pending) > limit) throw new Error('Plugin message too large')
+        if (Buffer.byteLength(pending) > (request.socket?12:1)*limit) throw new Error('Plugin message too large')
         while (pending.includes('\n')) {
           const end = pending.indexOf('\n')
           const size = Buffer.byteLength(pending.slice(0,end))
           let msg
           try { msg = JSON.parse(pending.slice(0, end)) } catch { throw new Error('Invalid plugin message') }
           pending = pending.slice(end + 1)
+          if (request.socket) {
+            await Promise.race([request.socket(msg,value=>{
+              signal.throwIfAborted()
+              const line=JSON.stringify(value)+'\n'
+              if (child.stdin.writableLength+Buffer.byteLength(line)>12*limit) throw Error('Socket queue exceeded')
+              child.stdin.write(line)
+            }),aborted])
+            continue
+          }
           if (msg?.type === 'upload') {
             if (!request.upload || sent) throw Error('Upload denied')
             return streamResult

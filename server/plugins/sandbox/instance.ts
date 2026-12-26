@@ -1,3 +1,4 @@
+import {profileServices} from './host-profile.ts'
 import {adapterService} from './auth-adapter.ts'
 import { queryWorker } from './session-query.ts'
 import { operationWorker } from './operation-browser.ts'
@@ -155,6 +156,17 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     localDispatch.set(service,dispatch)
     const cancel=()=>lifetime.abort()
     const instance={services:[service],dispose:async()=>cancel()}
+    cancellation.set(instance,cancel)
+    return instance
+  }
+  if (rules[0]?.profile) {
+    const entries=await profileServices(pkg,lifetime.signal,clientId,clientSecret)
+    for(const {service,bound,dispatch} of entries) {
+      connectionBindings.set(service,bound)
+      localDispatch.set(service,dispatch)
+    }
+    const cancel=()=>lifetime.abort()
+    const instance={services:entries.map(e=>e.service),dispose:async()=>cancel()}
     cancellation.set(instance,cancel)
     return instance
   }

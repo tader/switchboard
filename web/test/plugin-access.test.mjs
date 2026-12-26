@@ -67,6 +67,10 @@ test('review renders distinct browser, program, API and unrestricted warnings', 
   }});
   for (const phrase of ['both factors','identity.example.org','relay.example.org','example.org/profile','setup key','sample'])
     assert.ok(form.includes(phrase),phrase);
+  const profile=render({type:'network.http',rules:[{origin:'https://tenant.invalid',path:'/',methods:['GET'],query:[],
+    profile:{name:'Example',label:'Token',auth:'bearer',checks:[{path:'/me'}],socket:{path:'/socket',proxy:true}}}]});
+  for (const phrase of ['Server chosen per connection','Local HTTP sends credentials in plain text','GET https://tenant.invalid/me',
+    'Plugin code can send and read messages','raw proxy access']) assert.ok(profile.includes(phrase));
   const unrestricted = renderToStaticMarkup(createElement(UnrestrictedNotice));
   for (const phrase of ['all credentials', 'local networks', 'start other programs', 'dependency', 'independent processes'])
     assert.ok(unrestricted.includes(phrase));

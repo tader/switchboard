@@ -426,7 +426,8 @@ function place(c: Candidate) {
   const settings = one('SELECT settings_enc FROM plugins WHERE id = ?', id).settings_enc;
   const connections = previous && !previous.manifest.permissions && c.manifest.permissions && previous.source &&
     previous.source.repo.toLowerCase() === c.source.repo.toLowerCase() && previous.source.path === c.source.path
-    ? all("SELECT * FROM connections WHERE service_id=? AND peer_id IS NULL AND credential_id IS NULL", id).map(connectionStamp)
+    ? [...new Set([id,...previous.services.map(service=>service.id)])].flatMap(serviceId=>
+      all("SELECT * FROM connections WHERE service_id=? AND peer_id IS NULL", serviceId).map(connectionStamp))
     : [];
   const protectedSettings = previous ? protectSettings(previous, c, settings, connections)
     : protectSettings({manifest: {id, name: id, version: 'unknown'}}, c, settings);

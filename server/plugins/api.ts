@@ -11,6 +11,16 @@ export interface ContractRequirement {
   digests: string[];
 }
 
+export interface IsolatedProfile {
+  service:string; name:string; id:string; label:string; description?:string
+  auth:'basic'|'bearer'|'oauth'; site?:'url'|'site'; subdomain?:true; chooseSite?:true; accountLabel?:true
+  login?:{authorizeUrl:string;tokenUrl:string;revokeUrl?:string;basic?:true;publicClient?:true;pkce?:false;scopes:string[];audience?:string;consent?:true}
+  checks:{path:string;query?:Record<string,string>;optional?:true}[]
+  reference?:{url:string;base?:string;augment?:true}
+  socket?:{path:string;field:string;greeting:string;reply:string;token:string;accepted:string;rejected:string;proxy?:true}
+  preview?:{path:string;field:string;limit:number}
+}
+
 export interface AuthAdapter {
   base:string
   tenant?:string
@@ -62,7 +72,7 @@ export interface FormLogin {
 }
 
 export type IsolatedPermission =
-  | { type:'network.http'; formLogin?:FormLogin; rules:{ origin:string; adapter?:AuthAdapter; adapterRoute?:"exact"|"prefix"; hostApi?:HostApi; headers?:string[]; incoming?:string[]; maxPosts?:number; queryBody?:QueryFields; viaBrowser?:{incomingPath?:string;singleItem?:{key:string;value:string}}; form?:true; xml?:true; navigation?:XmlNavigation; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; sessionFrom?:string; shareWith?:string; duplex?:true; handler?:string; bearer?:string; local?:boolean; path:string; methods:('GET'|'HEAD'|'POST'|'PUT'|'PATCH'|'DELETE')[]; query?:string[] }[] }
+  | { type:'network.http'; formLogin?:FormLogin; rules:{ origin:string; profile?:IsolatedProfile; adapter?:AuthAdapter; adapterRoute?:"exact"|"prefix"; hostApi?:HostApi; headers?:string[]; incoming?:string[]; maxPosts?:number; queryBody?:QueryFields; viaBrowser?:{incomingPath?:string;singleItem?:{key:string;value:string}}; form?:true; xml?:true; navigation?:XmlNavigation; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; sessionFrom?:string; shareWith?:string; duplex?:true; handler?:string; bearer?:string; local?:boolean; path:string; methods:('GET'|'HEAD'|'POST'|'PUT'|'PATCH'|'DELETE')[]; query?:string[] }[] }
   | { type:'network.connect'|'network.local'|'storage' }
   | { type:'filesystem'; root:string; listing?:true; clientCreate?:true; clientModify?:true; contractOnly?:true; mode:'read'|'read-write' }
   | { type:'secrets.read'; name:string }

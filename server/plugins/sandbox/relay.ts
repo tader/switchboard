@@ -10,6 +10,7 @@ export function relayField(rule:Rule) {
 
 // Only the host registers this binding. No worker-supplied headers, frames or URLs.
 export const relays=new WeakMap<ServiceDefinition,{
+  operations?:true
   lifetime:AbortSignal
   rule:(connection:Connection)=>Rule
 }>()

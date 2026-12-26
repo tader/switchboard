@@ -1,5 +1,6 @@
 import { binding as routeBinding, sameRoute, shareField } from './sandbox/session-link.ts';
 import { fixedService } from './sandbox/fixed-command.ts';
+import { profiles } from './sandbox/host-profile.ts';
 import { adapterPolicy } from './sandbox/auth-adapter.ts';
 // Offline only. The operator supplies an independently reviewed transition file.
 // Never read migration policy from a plugin, a catalog, or a request.
@@ -37,6 +38,12 @@ const policy = z.union([
     digest:z.string().regex(/^[a-f0-9]{64}$/),method:name,origin:z.string().max(512),
     pageField:name,scopeField:name,subjectField:name,snapshot:z.string().regex(/^[a-f0-9]{64}$/),
   })}),
+  transition.extend({
+    profile: z.strictObject({
+      digest:z.string().regex(/^[a-f0-9]{64}$/), service:name, method:name,
+      mode:z.enum(['fixed','approved','internet','local']),target:z.string().url(),shared:name.optional(),
+    }),
+  }),
   transition.extend({
     adapter: z.strictObject({
       digest:z.string().regex(/^[a-f0-9]{64}$/), method:name,
@@ -86,7 +93,8 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
   const pkg = isolatedPackage(dir, manifest, source);
   check(!pkg.review.requiresReview && pkg.previous?.digest === pkg.digest && !pkg.previous.unrestricted);
   const row = one(`SELECT * FROM connections WHERE id=? AND service_id=? AND status='ok'
-    AND peer_id IS NULL AND credential_id IS NULL AND kind='http'`, id, pin.id);
+    AND peer_id IS NULL AND kind='http'`, id, 'profile' in pin?pin.profile.service:pin.id);
+  check((row?.credential_id??undefined)===('profile' in pin?pin.profile.shared:undefined));
   check(row?.binding_revision && (!!row.browser_profile_id === ('browser' in pin || 'operation' in pin)));
   check(!one('SELECT 1 FROM connection_policies WHERE connection_id=?', id));
   check(!one('SELECT 1 FROM connect_flows WHERE connection_id=?', id));
@@ -153,6 +161,65 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
     }
     return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,origin,review,
       page:login.operation.page,records:commands.length,cookies:login.operation.cookies,localStorage:login.operation.localStorage};
+  }
+  if ('profile' in pin) {
+    const {digest,method,service,mode,target}=pin.profile;
+    check(digest===pkg.digest && row.method_id===method && !pkg.dependencies.length);
+    const grant=pkg.declaration.required[0];
+    check(grant.type==='network.http' && grant.rules.every(r=>!!r.profile));
+    const rule=grant.rules.find(r=>r.profile?.service===service && r.profile.id===method);
+    check(rule?.profile);
+    const profile=rule.profile;
+    const application=!!profile.login && !profile.login.publicClient;
+    const fields=hostFields({id:pin.id,manifest,source});
+    if (application) {
+      check(fields.length===2);
+      for (const [index,key] of ['clientId','clientSecret'].entries()) {
+        const value=entry.values[key];
+        const dest=fields[index].key;
+        check((settings[dest]===undefined || settings[dest]===value) && typeof value==='string' && value.length>0 &&
+          value.length<=4096 && (index!==0 || /^[A-Za-z0-9._~-]{1,256}$/.test(value)));
+        settings[dest]=value;
+      }
+    }
+    const selected=profiles(pkg,application?settings[fields[0].key]:undefined).find(p=>p.rule===rule && p.mode===mode);
+    check(selected);
+    const values=decrypt(row.config_enc)??{};
+    let session=decrypt(row.credentials_enc);
+    let linked;
+    if (row.credential_id) {
+      check(!session && !profile.login);
+      linked=one('SELECT * FROM credentials WHERE id=? AND user_id=?',row.credential_id,row.user_id);
+      check(linked?.kind==='static' && linked.status==='ok' && linked.config_keys==='[]' &&
+        linked.format===(profile.auth==='basic'?'api-key/basic/v1':'api-key/opaque/v1') &&
+        decrypt(linked.context_enc)==='static-secret');
+      const binding={context:'static-secret',baseUrl:target,hosts:[new URL(target).host],scopes:[]};
+      check(JSON.stringify(decrypt(row.credential_binding_enc))===JSON.stringify(binding));
+      const bundle=decrypt(linked.credentials_enc);
+      session=profile.auth==='basic'?bundle:{token:bundle.secret};
+    }
+    const config=[profile.site,...(profile.chooseSite?['site','cloudId']:[]),profile.accountLabel?'label':undefined,
+      profile.login?.scopes.length?'scopes':undefined];
+    check(Object.keys(values).every(key=>config.includes(key) && typeof values[key]==='string'));
+    const credentials=profile.auth==='basic'?['username','password']:profile.auth==='bearer'?['token']:
+      ['accessToken','refreshToken','scope','expiresAt','tokenType','idToken'];
+    check(session && Object.keys(session).every(key=>credentials.includes(key)));
+    const required=profile.auth==='oauth'?['accessToken']:credentials;
+    check(required.every(k=>typeof session[k]==='string' && session[k].length>0));
+    if(profile.login?.scopes.length) {
+      for(const scopes of [session.scope,values.scopes]) check(!scopes ||
+        typeof scopes==='string' && scopes.split(/[ ,]+/).every(s=>!s || profile.login!.scopes.includes(s)));
+    }
+    const next=selected.bind(values);
+    check(next.profileTarget===target);
+    const review=sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc,next,linked]));
+    if (apply!==undefined) {
+      check(db.isTransaction && apply===review);
+      if (application) run('UPDATE plugins SET settings_enc=? WHERE id=?',encrypt(settings),pin.id);
+      check(run('UPDATE connections SET method_id=?,config_enc=?,policy_identity_enc=NULL,updated_at=? WHERE id=? AND binding_revision=?',
+        selected.id,encrypt(next),Date.now(),id,row.binding_revision).changes===1);
+    }
+    return {plugin:pin.id,connection:id,method,service,mode,from:pin.from,to:pin.to,digest,target,application,shared:pin.profile.shared,rule,review};
   }
   if ('adapter' in pin) {
     const {digest,method,credentials,config,target,options,application}=pin.adapter;

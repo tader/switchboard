@@ -77,8 +77,9 @@ export async function approvedRequest(grants:Grant[], raw:string, signal:AbortSi
   // Form bodies are encoded by the host.
   const form=payload instanceof URLSearchParams
   const body=form?payload.toString():payload
-  if (hostResponse && url.protocol!=='https:') throw forbidden('HTTPS required')
-  if (form && (method!=='POST' || url.protocol!=='https:' || beforeSend || upload || cookie || values)) throw forbidden('Invalid token exchange')
+  const localHttp=hostResponse && grants.length===1 && grants[0].type==='network.local' && url.protocol==='http:'
+  if (hostResponse && !localHttp && url.protocol!=='https:') throw forbidden('HTTPS required')
+  if (form && (method!=='POST' || (!localHttp && url.protocol!=='https:') || beforeSend || upload || cookie || values)) throw forbidden('Invalid token exchange')
   if (upload && (!stream || !['POST','PUT','PATCH'].includes(method) || upload.stream.locked ||
       !Number.isSafeInteger(upload.length) || upload.length<1 || upload.length>256*1024*1024)) throw forbidden('Invalid upload')
   if (stream && ((!upload && method!=='GET') || body!=null)) throw forbidden('Invalid streaming request')
