@@ -115,7 +115,14 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
       {grant.rules?.map((rule, j) => <div key={j} className="mt-1">
         <span className="font-medium">{rule.local ? 'Local network' : 'Internet'}</span>
         <code className="block">{rule.methods.join(', ')} {rule.origin}{rule.path}</code>
-        {rule.handler === 'request' && <p>During a client {(rule.incoming ?? ['GET']).join(' or ')} request, {rule.shareWith ?? 'the plugin'} can call this route{rule.form ? ' with form data' : ''}. {rule.maxPosts && 'Up to '+rule.maxPosts+' POST requests per operation. '}{rule.path.includes('{id}') && '{id} accepts digits only. '}{rule.path.includes('{slug}') && '{slug} accepts letters, digits, underscores and hyphens. '}{rule.headers?.length ? 'Allowed headers: '+rule.headers.join(', ') : ''}</p>}
+        {rule.handler === 'request' && <p>During a client {(rule.incoming ?? ['GET']).join(' or ')} request, {rule.shareWith ?? 'the plugin'} can call this route{rule.form ? ' with form data' : rule.xml ? ' with XML' : ''}. {rule.maxPosts && 'Up to '+rule.maxPosts+' POST requests per operation. '}{rule.path.includes('{id}') && '{id} accepts digits only. '}{rule.path.includes('{slug}') && '{slug} accepts letters, digits, underscores and hyphens. '}{rule.headers?.length ? 'Allowed headers: '+rule.headers.join(', ') : ''}</p>}
+        {rule.navigation && <div className="mt-1">
+          {rule.incoming?.includes('GET') && <p>A read can send one POST. Check that the destination treats this as navigation.</p>}
+          <details>
+            <summary className="cursor-pointer">Review XML request template</summary>
+            <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all">{JSON.stringify(rule.navigation,null,2)}</pre>
+          </details>
+        </div>}
         {rule.hostApi && <div className="mt-2 space-y-3">
           <div className="space-y-1">Switchboard sends credentials to this path and all paths below it, with any query. The plugin cannot read credentials or responses.</div>
           <div className="space-y-1">

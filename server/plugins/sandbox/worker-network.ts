@@ -1,3 +1,4 @@
+import { matchesNavigation } from './xml-template.ts'
 import type { linkedSession } from './session-link.ts'
 import { z } from 'zod'
 import { forbidden } from '../../http.ts'
@@ -17,12 +18,12 @@ export function workerNetwork(grants:Grant[], send=approvedRequest, incoming='GE
   if (!rules.length) return
   const scoped=rules.some(r=>r.sessionFrom)
   // Page reads may prepare a write. They cannot authorize a mutation by themselves.
-  if (scoped && incoming!=='GET' && !rules.some(r=>r.methods.includes('POST'))) return
+  if (scoped && incoming!=='GET' && !rules.some(r=>r.methods.includes('POST') && !r.navigation)) return
   if (scoped && (!linked?.worker || rules.some(r=>!linked.worker!.routes.some(approved=>JSON.stringify(approved)===JSON.stringify(r)))))
     throw forbidden('Unapproved linked routes')
   const session=scoped ? linked : undefined
   const sent=new Map<string,number>()
-  let posts=0
+  let posts=0, navigations=0
   let referer:string|undefined
   return async (message:unknown,signal:AbortSignal)=>{
     const {url:raw,method,body,headers}=request.parse(message)
@@ -38,12 +39,18 @@ export function workerNetwork(grants:Grant[], send=approvedRequest, incoming='GE
       } else {
         const key=rule.origin+rule.path
         const count=sent.get(key)??0
-        if (count>=(rule.maxPosts??1) || !body || (session && ++posts>100)) throw forbidden('Write denied')
-        if (!rule.form) JSON.parse(body)
+        if (count>=(rule.maxPosts??1) || !body) throw forbidden('Write denied')
+        if (rule.xml && (!session || !referer || !body.startsWith('<') || !body.endsWith('>') ||
+            /<!|[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(body))) throw forbidden('XML denied')
+        if (rule.navigation) {
+          if (!rule.xml || !matchesNavigation(rule.navigation,body) ||
+              ++navigations>(incoming==='GET'?1:2)) throw forbidden('Navigation denied')
+        } else if (session && (incoming==='GET' || ++posts>100)) throw forbidden('Write denied')
+        if (!rule.form && !rule.xml) JSON.parse(body)
         sent.set(key,count+1)
       }
       const payload=body && rule.form ? new URLSearchParams(body) : body
-      const extra={...headers,...(body && !rule.form ? {'content-type':'application/json'}:{})}
+      const extra={...headers,...(body && !rule.form ? {'content-type':rule.xml?'text/xml':'application/json'}:{})}
       if (session) {
         await session.beforeSend()
         if (method==='POST') Object.assign(extra,{origin:rule.origin,...(referer?{referer}:{})})

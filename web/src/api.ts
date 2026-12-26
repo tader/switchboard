@@ -418,7 +418,7 @@ export interface HostApi {
 export interface PluginGrant {
   complete?:string; oidc?:{issuer:string;clientIds:string[];secret:string}; sessionCheck?:{path:string;cookiePath:string;extraCookies?:string[]}; sessionCookie?:string; background?:boolean; name?:string; root?:string; listing?:true; clientCreate?:true; clientModify?:true; contractOnly?:true; mode?:string; repository?:string; start?:string; actions?:string[];
   type: string;
-  rules?: { origin: string; hostApi?:HostApi; headers?:string[]; incoming?:string[]; maxPosts?:number; form?:true; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; sessionFrom?: string; shareWith?: string; duplex?: true; handler?: string; bearer?: string; path: string; methods: string[]; query: string[]; local: boolean }[];
+  rules?: { origin: string; hostApi?:HostApi; headers?:string[]; incoming?:string[]; maxPosts?:number; form?:true; xml?:true; navigation?:unknown[]; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; sessionFrom?: string; shareWith?: string; duplex?: true; handler?: string; bearer?: string; path: string; methods: string[]; query: string[]; local: boolean }[];
 }
 export interface PluginPlan {
   planId: string;

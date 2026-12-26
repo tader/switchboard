@@ -125,7 +125,7 @@ async function execute(request: SandboxRequest): Promise<unknown> {
       let pending = ''
       let sent = false
       const transfer = storageTransfer()
-      let linkedPosts=Math.min(100,request.linkedPostBudget??0)
+      let linkedPosts=Math.min(102,request.linkedPostBudget??0)
       let count = 0
       child.stdout.setEncoding('utf8')
       for await (const chunk of child.stdout) {

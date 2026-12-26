@@ -30,6 +30,12 @@ test('review renders distinct browser, program, API and unrestricted warnings', 
     'tokens.example.org/exchange', 'profile', 'Required scopes', 'one additional scope', 'GET and HEAD only']) assert.ok(api.includes(phrase), phrase);
   assert.doesNotMatch(api, /Default scopes/);
   for (const html of [api, browser, program]) assert.doesNotMatch(html, /bg-amber|role="alert"/);
+  const xml = render({type:'network.http',rules:[{
+    methods:['POST'], origin:'https://example.org',path:'/selection',handler:'request',sessionFrom:'source',
+    incoming:['GET'],xml:true,navigation:['<select>',{type:'integer'},'</select>'],query:[],local:false,
+  }]});
+  for (const phrase of ['with XML','Review XML request template','A read can send one POST','&lt;select&gt;','integer'])
+    assert.ok(xml.includes(phrase),phrase);
   const unrestricted = renderToStaticMarkup(createElement(UnrestrictedNotice));
   for (const phrase of ['all credentials', 'local networks', 'start other programs', 'dependency', 'independent processes'])
     assert.ok(unrestricted.includes(phrase));

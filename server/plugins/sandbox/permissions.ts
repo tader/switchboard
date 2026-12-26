@@ -1,3 +1,4 @@
+import { navigationTemplate } from './xml-template.ts'
 import { z } from 'zod'
 import { createHash } from 'node:crypto'
 
@@ -31,6 +32,11 @@ const requestPath=z.string().max(2048).refine(path=>path.startsWith('/') &&
     (part!=='.' && part!=='..' && /^[A-Za-z0-9._~():-]+$/.test(part))))
 const requestHeader=z.string().max(64).regex(/^(?:accept|authorization|x-[a-z0-9-]+)$/)
   .refine(h=>!/^x-(?:forwarded|http|method|original|rewrite|real-ip|switchboard|hub|proxy|host)/.test(h))
+// Some XML services use single-word application headers for session metadata.
+// Keep routing, request framing, credentials and method overrides host-owned.
+const reserved=/^(?:accept|allow|authorization|connection|cookie|cookie2|date|digest|expect|forwarded|from|host|method|origin|priority|proxy|range|referer|referrer|te|trailer|upgrade|via|vary|transferencoding|contentlength|contenttype|httpmethodoverride|__proto__|constructor|prototype)$/
+const xmlHeader=z.string().regex(/^[a-z]{3,48}$/).refine(name=>!reserved.test(name))
+
 const publicOrigin=origin.refine(s=>s.startsWith('https://'))
 const hostScope=z.string().regex(/^[A-Za-z0-9._:/-]{1,128}$/)
 const hostApi=z.strictObject({
@@ -76,7 +82,9 @@ const httpRule = z.strictObject({
   path:z.union([exactPath,requestPath]),
   maxPosts:z.number().int().min(1).max(100).optional(),
   incoming:list(z.enum(['GET','POST','PUT','PATCH','DELETE'])).optional(),
-  headers:z.array(requestHeader).max(16).optional(),
+  headers:z.array(z.union([requestHeader,xmlHeader])).max(16).optional(),
+  xml:z.literal(true).optional(),
+  navigation:navigationTemplate.optional(),
   form:z.literal(true).optional(),
   methods: list(z.enum(['GET','HEAD','POST','PUT','PATCH','DELETE'])),
   query: z.array(z.string().regex(/^[A-Za-z0-9_.-]{1,80}$/)).max(64).default([]),
@@ -94,12 +102,18 @@ const httpRule = z.strictObject({
     rule.origin.startsWith('https://') &&
     ![rule.oauth.authorizeUrl,rule.oauth.tokenUrl].includes(rule.origin+rule.path) &&
     ![rule.oauth.authorizeUrl,rule.oauth.tokenUrl].includes(rule.origin+rule.oauth.identityPath)))
+  .refine(r=>r.xml
+    ? !!(r.sessionFrom || r.shareWith) && !r.form && r.handler==='request' &&
+      r.methods.length===1 && r.methods[0]==='POST' &&
+      !r.headers?.some(h=>h.startsWith('x-') || h==='authorization')
+    : !r.navigation && !r.headers?.some(h=>!requestHeader.safeParse(h).success))
+  .refine(r=>!r.navigation || (!r.query.length && (r.maxPosts??1)<=2))
   .refine(r=>!r.maxPosts || (r.handler==='request' && !!(r.sessionFrom || r.shareWith) && r.methods.includes('POST')))
   .refine(rule=>!(rule.sessionFrom || rule.shareWith) ||
   (rule.handler==='request' && !(rule.sessionFrom && rule.shareWith) && !!rule.incoming &&
     !rule.path.includes('{') && !rule.headers?.includes('authorization') &&
     !rule.query.some(k=>k.toLowerCase()==='_method') &&
-    (!rule.methods.includes('POST') || !rule.incoming.includes('GET'))) ||
+    (!rule.methods.includes('POST') || !rule.incoming.includes('GET') || !!rule.navigation)) ||
   (!(rule.sessionFrom && rule.shareWith) && !rule.bearer && !rule.handler && rule.origin.startsWith('https://') &&
     !rule.query.length && rule.methods.length===1 && rule.methods[0]==='GET'))
   .refine(rule=>!rule.duplex || (rule.origin.startsWith('ws') && !rule.query.length))
@@ -255,6 +269,7 @@ export function covers(previous:Grant[], next:Grant): boolean {
     return next.rules.every(rule => rule.methods.every(method => rules.some(old =>
       JSON.stringify(rule.hostApi)===JSON.stringify(old.hostApi) && JSON.stringify(rule.oauth)===JSON.stringify(old.oauth) && rule.sessionFrom===old.sessionFrom && rule.shareWith===old.shareWith &&
       (!rule.duplex || old.duplex) && old.handler === rule.handler && (!rule.bearer || old.bearer === rule.bearer) && old.origin === rule.origin && old.local === rule.local && old.path === rule.path &&
+      old.xml===rule.xml && JSON.stringify(old.navigation)===JSON.stringify(rule.navigation) &&
       (rule.maxPosts??1)<=(old.maxPosts??1) && subset(rule.incoming??['GET'],old.incoming??['GET']) && rule.form===old.form && subset(rule.headers??[],old.headers??[]) && old.methods.includes(method) && subset(rule.query, old.query))))
   }
   return previous.some(old => {
