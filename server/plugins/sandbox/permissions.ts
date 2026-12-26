@@ -101,6 +101,7 @@ const httpRule = z.strictObject({
   oauth:oauth.optional(),
   queryBody:queryBody.optional(),
   viaBrowser:viaBrowser.optional(),
+  peerSession:z.literal(true).optional(),
   sessionFrom:key.optional(),
   shareWith:key.optional(),
   duplex:z.literal(true).optional(),
@@ -167,6 +168,7 @@ const httpRule = z.strictObject({
     (r.methods.every(m=>m==='GET') || (!!r.viaBrowser.incomingPath &&
       (!r.incoming.includes('GET') || (r.methods.every(m=>m==='POST') && !r.form && !!r.viaBrowser.singleItem))))))
   .refine(r=>!r.maxPosts || (r.handler==='request' && !!(r.sessionFrom || r.shareWith || r.viaBrowser || r.queryBody) && r.methods.includes('POST')))
+  .refine(rule=>!rule.peerSession || (rule.handler==='request' && !!(rule.sessionFrom || rule.shareWith)))
   .refine(rule=>!(rule.sessionFrom || rule.shareWith) ||
   (rule.handler==='request' && !(rule.sessionFrom && rule.shareWith) && !!rule.incoming &&
     !rule.path.includes('{') && !rule.headers?.includes('authorization') &&
@@ -319,6 +321,7 @@ export const permissionSchema = z.strictObject({
         value.optional.length<=1 && (!extra || (extra.length===1 && extra[0].type==='browser' &&
           extra[0].mode==='background' && extra[0].start===login.start && Object.keys(extra[0]).length===3))
     }
+    if (rules.some(r=>r.peerSession) && (!value.tenant || !rules.every(r=>r.peerSession))) return false
     if (rules.some(r=>r.pairing)) return !!value.tenant && !value.tenantPage && rules.length===1 &&
       value.required.length===1 && value.required[0].type==='network.http' &&
       value.optional.every(o=>o.grants.length===1 && (o.grants[0].type==='network.connect'||o.grants[0].type==='network.local'))
@@ -499,7 +502,7 @@ export function covers(previous:Grant[], next:Grant): boolean {
     const rules = previous.flatMap(p => p.type === next.type ? p.rules : [])
     return next.rules.every(rule => rule.methods.every(method => rules.some(old =>
       JSON.stringify(rule.webApi)===JSON.stringify(old.webApi) && JSON.stringify(rule.webAccount)===JSON.stringify(old.webAccount) && JSON.stringify(rule.pairing)===JSON.stringify(old.pairing) && JSON.stringify(rule.profile)===JSON.stringify(old.profile) && rule.adapterRoute===old.adapterRoute && JSON.stringify(rule.adapter)===JSON.stringify(old.adapter) &&
-      JSON.stringify(rule.queryBody)===JSON.stringify(old.queryBody) && JSON.stringify(rule.viaBrowser)===JSON.stringify(old.viaBrowser) && JSON.stringify(rule.hostApi)===JSON.stringify(old.hostApi) && JSON.stringify(rule.oauth)===JSON.stringify(old.oauth) && rule.sessionFrom===old.sessionFrom && rule.shareWith===old.shareWith &&
+      JSON.stringify(rule.queryBody)===JSON.stringify(old.queryBody) && JSON.stringify(rule.viaBrowser)===JSON.stringify(old.viaBrowser) && JSON.stringify(rule.hostApi)===JSON.stringify(old.hostApi) && JSON.stringify(rule.oauth)===JSON.stringify(old.oauth) && rule.peerSession===old.peerSession && rule.sessionFrom===old.sessionFrom && rule.shareWith===old.shareWith &&
       (!rule.duplex || old.duplex) && old.handler === rule.handler && (!rule.bearer || old.bearer === rule.bearer) && old.origin === rule.origin && old.local === rule.local && old.path === rule.path &&
       old.xml===rule.xml && JSON.stringify(old.navigation)===JSON.stringify(rule.navigation) &&
       (rule.maxPosts??1)<=(old.maxPosts??1) && subset(rule.incoming??['GET'],old.incoming??['GET']) && rule.form===old.form && subset(rule.headers??[],old.headers??[]) && old.methods.includes(method) && subset(rule.query, old.query))))

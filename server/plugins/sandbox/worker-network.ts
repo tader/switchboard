@@ -22,6 +22,7 @@ export function workerNetwork(grants:Grant[], send=approvedRequest, incoming='GE
   if (scoped && (!linked?.worker || rules.some(r=>!linked.worker!.routes.some(approved=>JSON.stringify(approved)===JSON.stringify(r)))))
     throw forbidden('Unapproved linked routes')
   const session=scoped ? linked : undefined
+  if (session?.forward) return session.forward
   const sent=new Map<string,number>()
   let posts=0, navigations=0
   let referer:string|undefined

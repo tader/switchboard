@@ -341,7 +341,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     if (login?.sessionCookie) for (const rule of routes) {
       if (rule.shareWith && rule.origin===new URL(login.start).origin) methodFields.push({
         key:shareField(rule),type:'boolean',default:false,label:'Let '+rule.shareWith+' use this session for '+rule.methods.join(', ')+' '+rule.origin+rule.path,
-        description:'Only your own linked connections can use this session. The endpoint may echo credentials.'+
+        description:(rule.peerSession?'A direct peer with authentication sharing can also use this route. The endpoint may echo credentials.':'Only your own linked connections can use this session. The endpoint may echo credentials.')+
           (rule.navigation && rule.incoming?.includes('GET')?' A read can send one XML POST matching the approved navigation template.':'')})
     }
     if (login) methodFields.push({key:'acceptBrowserNetwork',type:'boolean',label:'Allow the browser to reach internet and local network sites',description:'The browser starts at '+login.start+'. Redirects and page resources can contact other sites, including localhost.'+
@@ -452,7 +452,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
       if (!rule.shareWith) continue
       methodFields.push({key:shareField(rule),type:'boolean',default:false,
         label:'Let '+rule.shareWith+' use this session for '+rule.methods.join(', ')+' '+rule.origin+rule.path,
-        description:'The endpoint may echo credentials.'+(rule.navigation && rule.incoming?.includes('GET')?
+        description:(rule.peerSession?'A direct peer with authentication sharing can also use this route. ':'')+'The endpoint may echo credentials.'+(rule.navigation && rule.incoming?.includes('GET')?
           ' A read can send one XML POST matching the approved navigation template.':'')})
     }
     methods.push({

@@ -455,7 +455,7 @@ export async function requestPeer<T>(peerId: string, userId: string, operation: 
   const remote = (payload as any)?.connection;
   if (typeof remote !== 'string') throw badRequest('A shared connection id is required');
   const descriptor = peerConnection(userId, peerId, remote);
-  if (operation === 'credentials' && (!descriptor.credentialProvider || descriptor.route.length !== 1)) throw new HttpError(403, 'Peer authentication source is unavailable');
+  if ((operation === 'credentials' || operation==='session') && (!descriptor.credentialProvider || descriptor.route.length !== 1)) throw new HttpError(403, 'Peer authentication source is unavailable');
   // A provider may recover from a stale error by refreshing or using a newly reconnected session.
   // Keep unavailable services and ordinary data calls blocked; credential grants were checked above.
   if (descriptor.status !== 'ok' && operation !== 'contracts' && !(operation === 'credentials' && descriptor.status === 'error')) throw new HttpError(503, 'The shared connection is unavailable on its peer');

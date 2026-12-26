@@ -26,6 +26,22 @@ export function shareField(rule:Rule) {
 export function registerSessionLinks(service:ServiceDefinition,rules:Rule[],source:string,lifetime:AbortSignal,
   grants:(config:Record<string,unknown>)=>Grant[],renew?:Renew,methodServers?:Map<string,string>) {
   if (methodServers?.size) servers.set(service,methodServers)
+  for (const method of service.authMethods??[]) {
+    const origin=methodServers?.get(method.id)
+    if(!origin) continue
+    const source=rules.find(r=>r.peerSession && r.sessionFrom)?.sessionFrom
+    if(source){
+      const field=method.fields?.find(f=>f.key==='browserConnection')
+      if(!field) throw forbidden('Missing authentication source field')
+      field.type='credential-source'
+      field.credentialFormat=peerFormat(source,origin)
+    }
+    if(rules.some(r=>r.peerSession && r.shareWith)){
+      method.credentialProvider={format:peerFormat(service.id,origin),async provide(){
+        throw forbidden('This connection supports scoped requests only')
+      }}
+    }
+  }
   const receive=rules.find(rule=>rule.sessionFrom)
   if (receive) consumers.set(service,config=>grants(config).flatMap(g=>
     g.type==='network.http'?g.rules.filter(r=>r.sessionFrom):[]))
@@ -61,9 +77,9 @@ function approved(owner:string,ref:string,consumer:string,rules:Rule[],load:Load
 }
 
 export async function renewLinkedSession(owner:string,service:ServiceDefinition,connection:Connection,load:Load,
-  method:string,signal:AbortSignal,save:(id:string,credentials:unknown)=>void) {
+  method:string,signal:AbortSignal,save:(id:string,credentials:unknown)=>void,scoped?:Rule[]) {
   const config=connection.config
-  const rules=consumers.get(service)?.(config)
+  const rules=scoped??consumers.get(service)?.(config)
   if (!rules || config.browserRule!==binding(rules)) return
   const route=rules.find(rule=>rule.incoming?.some(m=>m===method))
   if (!route) return
@@ -93,9 +109,30 @@ function resolve(owner:string,ref:string,consumer:string,rules:Rule[],load:Load)
   return {id:conn.id,revision:conn.bindingRevision,cookie,lifetime:provider.lifetime,worker}
 }
 
+export function peerFormat(provider:string,origin:string){
+  return 'routes/'+createHash('sha256').update(JSON.stringify([provider,origin])).digest('hex')
+}
+export function consumerRules(service:ServiceDefinition,config:Record<string,any>,methodId?:string){
+  if(methodId && servers.has(service)) config.origin=servers.get(service)!.get(methodId)
+  return consumers.get(service)?.(config)
+}
+export function routeKey({sessionFrom,shareWith,...rule}:Rule) {
+  return createHash('sha256').update(JSON.stringify(rule)).digest('hex')
+}
+export function peerRoutes(service:ServiceDefinition,conn:Connection,consumer:string,keys:string[]){
+  const p=providers.get(service)
+  if(!p||p.lifetime.aborted||conn.config.sourceBinding!==p.source) throw forbidden('Session source unavailable')
+  const offers=p.grants(conn.config).flatMap(g=>g.type==='network.http'?g.rules:[])
+  return keys.map(key=>{
+    const candidates=offers.filter(r=>r.peerSession && r.shareWith===consumer && r.origin===conn.config.origin &&
+      routeKey(r)===key && conn.config[shareField(r)]===true)
+    if(candidates.length!==1) throw forbidden('Unapproved shared route')
+    const {shareWith,...rule}=candidates[0]
+    return {...rule,sessionFrom:service.id}
+  })
+}
 export function bindSessionLink(owner:string,service:ServiceDefinition,config:Record<string,any>,load:Load,methodId?:string) {
-  if (servers.has(service)) config.origin=servers.get(service)!.get(methodId??'')
-  const rules=consumers.get(service)?.(config)
+  const rules=consumerRules(service,config,methodId)
   if (!rules) return
   const source=resolve(owner,config.browserConnection,service.id,rules,load)
   config.browserConnection=source.id
@@ -103,9 +140,9 @@ export function bindSessionLink(owner:string,service:ServiceDefinition,config:Re
   config.browserRule=binding(rules)
 }
 
-export function linkedSession(owner:string,service:ServiceDefinition,connection:Connection,load:Load) {
+export function linkedSession(owner:string,service:ServiceDefinition,connection:Connection,load:Load,scoped?:Rule[]): (ReturnType<typeof resolve> & {close?:()=>void;forward?:(message:unknown,signal:AbortSignal)=>Promise<Response>;beforeSend:()=>Promise<void>})|undefined {
   const config=connection.config
-  const rules=consumers.get(service)?.(config)
+  const rules=scoped??consumers.get(service)?.(config)
   if (!rules) return
   if (config.browserRule!==binding(rules)) throw forbidden('Reconnect after session permissions changed')
   const source=resolve(owner,config.browserConnection,service.id,rules,load)
@@ -113,7 +150,7 @@ export function linkedSession(owner:string,service:ServiceDefinition,connection:
     throw forbidden('Reconnect after the browser connection changed')
   // Recheck after the worker and DNS lookup. A rotation must not send an
   // earlier credential or put an unmasked replacement into this request.
-  return {...source, beforeSend:async()=>{
+  return {...source,beforeSend:async()=>{
     source.lifetime.throwIfAborted()
     const current=resolve(owner,source.id,service.id,rules,load)
     if (current.id!==source.id || current.revision!==source.revision ||

@@ -289,6 +289,7 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
           <p>Exchange and refresh tokens with POST <code>{rule.oauth.tokenUrl}</code>. Send the access token to the route above and verify the account with GET <code>{rule.origin}{rule.oauth.identityPath}</code>. Only approve trusted endpoints.</p>
         </div>}
         {rule.shareWith && <p>Allow {rule.shareWith} to use the session for the route above if the owner agrees. The receiving plugin can read the response.</p>}
+        {rule.peerSession && <p>Allow the selected route over a directly shared authentication connection. The peer can read responses and perform approved actions. The session cookie stays on the sign-in device.</p>}
         {rule.sessionFrom && <p>Use a session from {rule.sessionFrom} for the route above. The owner chooses the connection. The endpoint may echo credentials.</p>}
         {rule.duplex && <div className="space-y-1">Clients with access to this connection can send and receive arbitrary WebSocket messages at this address, including commands that change data.</div>}
         {rule.handler === 'collect' && <p>Check for updates in the background while a subscription is active or during a manual refresh.</p>}
