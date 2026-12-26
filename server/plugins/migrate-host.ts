@@ -420,6 +420,7 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
     const [grant]=pkg.declaration.required
     check(grant.type==='program' && grant.bridge?.gateway && !pkg.dependencies.length &&
       digest===pkg.digest && row.method_id===method && row.account_id)
+    check(row.account_label)
     const dir=join(config.dataDir,'plugin-data',pin.id)
     check(lstatSync(join(config.dataDir,'plugin-data')).isDirectory() && lstatSync(dir).isDirectory())
     const file=join(dir,pin.gateway.ledger.file)
