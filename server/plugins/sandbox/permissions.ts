@@ -1,3 +1,4 @@
+import {apiContractsSchema} from './api-contract-policy.ts'
 import {pairingSchema} from './pairing-schema.ts'
 import { gateway } from './gateway-policy.ts'
 import {profileSchema} from './profile-schema.ts'
@@ -46,6 +47,7 @@ const xmlHeader=z.string().regex(/^[a-z]{3,48}$/).refine(name=>!reserved.test(na
 const publicOrigin=origin.refine(s=>s.startsWith('https://'))
 const hostScope=z.string().regex(/^[A-Za-z0-9._:/-]{1,128}$/)
 const hostApi=z.strictObject({
+  contracts:apiContractsSchema.optional(),
   identityOrigin:publicOrigin.optional(),
   identityPath:exactPath.optional(),
   serviceAccount:z.strictObject({
@@ -63,7 +65,7 @@ const hostApi=z.strictObject({
     confidential:z.literal(true).optional(),pkce:z.literal(false).optional(),
     showDialog:z.literal(true).optional(),commaSeparated:z.literal(true).optional(),
     offlineConsent:z.literal(true).optional(),
-    access:z.array(z.strictObject({scope:hostScope,readOnly:z.literal(true).optional()})).min(1).max(16).optional(),
+    access:z.array(z.strictObject({scope:hostScope,readOnly:z.literal(true).optional(),level:key.optional()})).min(1).max(16).optional(),
     scopes:z.array(hostScope).max(64),
     defaults:z.array(z.string().max(128)).max(64).optional(),
   }).refine(o=>(!o.deviceUrl || (URL.parse(o.deviceUrl)?.origin===URL.parse(o.tokenUrl)?.origin &&
@@ -318,7 +320,16 @@ export const permissionSchema = z.strictObject({
         (!adapter.tenant || (/^https:\/\/[a-z0-9-]+(?:[.][a-z0-9-]+)+$/.test(rules[0].origin) &&
           adapter.requests.every(r=>new URL(r.url).origin===rules[0].origin)))
     }
-    if (rules.some(r=>r.hostApi)) return rules.length===1 && !value.optional.length && all.length===1
+    if (rules.some(r=>r.hostApi)) {
+      if (rules.length!==1 || value.optional.length || all.length!==1) return false
+      const rule=rules[0],contracts=rule.hostApi?.contracts
+      if(!contracts) return true
+      const levels=rule.hostApi?.signIn?.access?.map(o=>o.level)
+      return !!levels && !levels.includes(undefined) && new Set(levels).size===levels.length &&
+        contracts.operations.every(op=>op.access.every(level=>levels.includes(level)) && op.routes.every(r=>
+          r.origin===rule.origin && (rule.path==='/' || r.path===rule.path || r.path.startsWith(rule.path+'/')) &&
+          r.methods.every(m=>rule.methods.includes(m))))
+    }
     if (rules.some(r=>r.handler==='request') && (rules.some(r=>r.handler!=='request') ||
       all.some(g=>g.type==='network.connect'||g.type==='network.local'))) return false
     if (rules.filter(r=>r.handler==='watch').length>1) return false

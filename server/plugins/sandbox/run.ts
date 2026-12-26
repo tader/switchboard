@@ -33,6 +33,7 @@ export interface SandboxRequest {
   args?: unknown
   signal?: AbortSignal
   timeoutMs?: number
+  contractResponse?:boolean
   loginResponse?:boolean
   handlerStatus?:boolean
   linkedPostBudget?:number
@@ -49,6 +50,17 @@ export interface SandboxRequest {
 async function reply(get: SandboxRequest['get'], message: any, signal: AbortSignal) {
   if (!get || message.body!==undefined || message.method !== (get.method ?? 'GET') || message.url !== get.url) return { error: 'permission_denied' }
   return bufferedReply(await get.execute(signal))
+}
+
+async function contractReply(response:Response) {
+  const retry=response.headers.get('retry-after')
+  const headers=retry && /^\d{1,8}$/.test(retry)?[['retry-after',retry]]:[]
+  if (!response.ok || response.redirected) {
+    await response.body?.cancel()
+    if(response.redirected || response.status<400) throw Error('Redirect rejected')
+    return {status:response.status,headers,body:null}
+  }
+  return {...await bufferedReply(response),headers}
 }
 
 async function bufferedReply(response:Response,login=false):Promise<{headers?:string[][];status?:number;body?:string|null;error?:string}> {
@@ -227,7 +239,7 @@ async function execute(request: SandboxRequest): Promise<unknown> {
             signal.throwIfAborted()
             const response = await Promise.race([
               request.handlerRequest(msg,signal).then(response=>
-                request.handlerStatus && response.status>=400 && !response.body ? {status:response.status,body:null} : bufferedReply(response,request.loginResponse)),aborted,
+                request.contractResponse ? contractReply(response) : request.handlerStatus && response.status>=400 && !response.body ? {status:response.status,body:null} : bufferedReply(response,request.loginResponse)),aborted,
             ]).catch(()=>{
               request.denied?.('network')
               return {error:'request_rejected'}

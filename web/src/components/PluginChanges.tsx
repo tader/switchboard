@@ -200,7 +200,7 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
         {rule.queryBody && <p>Only these lookup fields are allowed. <code>{JSON.stringify(rule.queryBody)}</code> Text limits are in characters. Numeric fields accept 1 to 32 digits between any specified prefix and suffix.</p>}
         {rule.viaBrowser && <p>Use the temporary browser session{rule.viaBrowser.projectForm?' to prepare and submit form changes':''}{rule.viaBrowser.incomingPath?' only for '+rule.viaBrowser.incomingPath:''}.{rule.viaBrowser.singleItem?' Require one JSON item with '+rule.viaBrowser.singleItem.key+' set to '+rule.viaBrowser.singleItem.value+'.':''}</p>}
         {rule.hostApi && <div className="mt-2 space-y-3">
-          <div className="space-y-1">Switchboard sends credentials to this path and all paths below it, with any query. The plugin cannot read credentials or responses.</div>
+          <div className="space-y-1">Switchboard sends credentials to this path and all paths below it, with any query. {rule.hostApi.contracts?'Credentials stay on the host. Contract calls can return data to the plugin.':'The plugin cannot read credentials or responses.'}</div>
           <div className="space-y-1">
             {rule.hostApi.identityPath && <p><strong>Account check</strong> <code className="block">{rule.hostApi.identityOrigin ?? rule.origin}{rule.hostApi.identityPath}</code></p>}
             {rule.hostApi.serviceAccount && <>
@@ -223,6 +223,16 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
               {rule.hostApi.signIn.pkce===false && <div className="space-y-1">Authorization codes do not use PKCE.</div>}
               {rule.hostApi.signIn.offlineConsent && <p>Request offline access and account selection.</p>}
             </div>
+            {rule.hostApi.contracts && <div>
+              <p>Plugin code can read the responses below during contract calls.{rule.hostApi.contracts.storage?' It can save data for this connection.':''}</p>
+              {rule.hostApi.contracts.operations.map(op=><details key={op.name}>
+                <summary>{op.name} · {op.access.join(', ')}</summary>
+                {op.routes.map((route,i)=><p key={i}>{route.methods.join(', ')} {route.origin}{route.path}
+                  {route.query?.length?' · Query '+route.query.join(', '):''}
+                  {route.fixed?' · '+new URLSearchParams(route.fixed).toString():''}
+                  {route.headers?.length?' · Headers '+route.headers.join(', '):''}</p>)}
+              </details>)}
+            </div>}
             {rule.hostApi.signIn.access ? <div>
               {!!rule.hostApi.signIn.scopes.length && <p><strong>Required scopes</strong> {rule.hostApi.signIn.scopes.join(', ')}</p>}
               <p>The connection owner selects one additional scope.</p>

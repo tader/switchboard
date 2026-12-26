@@ -619,7 +619,7 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
     const rule=grant.rules[0],auth=rule.hostApi?.signIn;
     check(auth?.access && auth.confidential && !auth.basic);
     const index=auth.access.findIndex(option=>option.scope===scope);
-    check(index>=0 && [scope,...auth.scopes].every(s=>retained.includes(s)) &&
+    check(index>=0 && (!auth.access[index].level || auth.access[index].level===access) && [scope,...auth.scopes].every(s=>retained.includes(s)) &&
       auth.access.every(option=>option.scope===scope || !retained.includes(option.scope)));
     const credentials=decrypt(row.credentials_enc),cfg=decrypt(row.config_enc);
     check(typeof credentials?.accessToken==='string' && credentials.accessToken && sameScopes(credentials.scope,retained));

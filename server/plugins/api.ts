@@ -46,7 +46,13 @@ export interface AuthAdapter {
     type?:'text'|'secret'|'select';required?:boolean;advanced?:boolean;default?:string;options?:{value:string;label:string}[]}[]}[]
 }
 
+export interface ApiContractPolicy {
+  storage?:true
+  operations:{name:string;access:string[];routes:{origin:string;path:string;methods:string[];headers?:string[];query?:string[];fixed?:Record<string,string>}[];
+    omit?:{backend:string;fields:string[]}[]}[]
+}
 export interface HostApi {
+  contracts?:ApiContractPolicy
   identityPath?:string
   serviceAccount?:{tokenUrl:string;access:{scope:string;readOnly?:true}[]}
   identityOrigin?:string
@@ -56,7 +62,7 @@ export interface HostApi {
   reference?:{url:string;format:'json'|'yaml'|'redoc'}
   signIn?:{
     authorizeUrl:string;tokenUrl:string;deviceUrl?:string;clientCredentials?:true;basic?:true
-    offlineConsent?:true;access?:{scope:string;readOnly?:true}[]
+    offlineConsent?:true;access?:{scope:string;readOnly?:true;level?:string}[]
     confidential?:true;pkce?:false;showDialog?:true;commaSeparated?:true;scopes:string[];defaults?:string[]
   }
 }

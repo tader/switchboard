@@ -1,3 +1,4 @@
+import {apiContracts} from './api-contracts.ts'
 import { passwordLogin } from './browser-password.ts'
 import {pairingService} from './pairing.ts'
 import {gatewayService} from './gateway-service.ts'
@@ -209,6 +210,17 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
   }
   if (rules[0]?.hostApi) {
     const {service,dispatch}=await hostService(p.id,info.name,rules[0],sourceBinding,lifetime.signal,clientId,clientSecret)
+    const api=rules[0].hostApi
+    if(api.contracts) {
+      service.contracts=apiContracts(api.contracts,info,pkg.bundle,pkg.identity,lifetime.signal,conn=>{
+        const match=/^(?:personal|oauth)-(\d+)-/.exec(conn.methodId)
+        const option=match && api.signIn?.access?.[Number(match[1])]
+        if(!option?.level || !service.authMethods.some(m=>m.id===conn.methodId && !m.unavailable)) return
+        const scopes=String(conn.credentials.scope??'').split(/\s+/)
+        if(!scopes.includes(option.scope)) return
+        return {origin:rules[0].origin,access:option.level,backend:'api',scopes:[option.scope]}
+      })
+    } else if(info.collect || info.contracts.length) throw forbidden('Missing contract permission')
     // Host API method IDs already include the source and approved rule.
     connectionBindings.set(service, conn => service.authMethods.some(method => method.id === conn.methodId))
     localDispatch.set(service,dispatch)
