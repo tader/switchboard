@@ -76,7 +76,7 @@ export type IsolatedPermission =
   | { type:'network.connect'|'network.local'|'storage' }
   | { type:'filesystem'; root:string; listing?:true; clientCreate?:true; clientModify?:true; contractOnly?:true; mode:'read'|'read-write' }
   | { type:'secrets.read'; name:string }
-  | { type:'browser'; mode:'interactive'|'background'; start:string; complete?:string; oidc?:{issuer:string;clientIds:string[];secret:string}; sessionQuery?:BrowserQuery; operation?:BrowserOperation; sessionCheck?:{path:string;cookiePath:string;extraCookies?:string[]}; sessionCookie?:string }
+  | { type:'browser'; mode:'interactive'|'background'; start:string; complete?:string; oidc?:{issuer:string;clientIds:string[];secret:string}; sessionQuery?:BrowserQuery; operation?:BrowserOperation; passwordForm?:true; sessionCheck?:{path:string;cookiePath:string;extraCookies?:string[]}; sessionCookie?:string }
   | { type:'program'; name:string; repository:string; actions:string[]; fixedCommand?:true; workflow?:{base:string}; bridge?:{account?:true}; background?:boolean };
 
 export interface IsolatedStore {

@@ -202,10 +202,11 @@ const grant = z.discriminatedUnion('type', [
     complete:z.string().max(2048).regex(/^\/[A-Za-z0-9._~\/-]*$/).refine(p=>!p.includes('//') && !p.split('/').some(s=>s==='.'||s==='..')).optional(),
     oidc:z.strictObject({secret:key,issuer:origin.refine(s=>s.startsWith('https://')),
       clientIds:z.array(z.string().regex(/^[A-Za-z0-9._~-]{1,128}$/)).min(1).max(8)}).optional(),
-    sessionQuery:sessionQuery.optional(),operation:operationPolicy.optional(),sessionCheck:sessionCheck.optional(), sessionCookie:cookieName.optional(), start:z.url({protocol:/^https$/}).refine(s => {
+    passwordForm:z.literal(true).optional(),sessionQuery:sessionQuery.optional(),operation:operationPolicy.optional(),sessionCheck:sessionCheck.optional(), sessionCookie:cookieName.optional(), start:z.url({protocol:/^https$/}).refine(s => {
     const url = URL.parse(s)
     return !!url && url.protocol === 'https:' && !url.username && !url.password && !s.includes('#') && url.href === s
   }) }).refine(g=>!g.sessionQuery || (!!g.complete && !g.sessionCookie && !g.oidc && !g.sessionCheck && !g.operation))
+    .refine(g=>!g.passwordForm || (!!g.sessionCheck && new URL(g.start).pathname!==g.complete))
     .refine(g=>!g.operation || (!!g.complete && !g.sessionCookie && !g.oidc && !g.sessionCheck))
     .refine(g=>!g.sessionCheck || (!!g.sessionCookie && !!g.complete && !g.oidc &&
     new Set([g.sessionCookie,...g.sessionCheck.extraCookies??[]]).size===1+(g.sessionCheck.extraCookies?.length??0)))
@@ -428,7 +429,7 @@ export function covers(previous:Grant[], next:Grant): boolean {
     switch (next.type) {
       case 'filesystem': return old.type === next.type && next.root === old.root && (!old.contractOnly || !!next.contractOnly) && (!next.listing || !!old.listing) && (!next.clientCreate || !!old.clientCreate) && (!next.clientModify || !!old.clientModify) &&
         (old.mode === 'read-write' || next.mode === 'read')
-      case 'browser': return old.type === next.type && next.mode === old.mode && next.start === old.start && old.complete === next.complete && old.sessionCookie === next.sessionCookie && JSON.stringify(old.sessionQuery)===JSON.stringify(next.sessionQuery) && JSON.stringify(old.operation)===JSON.stringify(next.operation) && JSON.stringify(old.sessionCheck)===JSON.stringify(next.sessionCheck) && JSON.stringify(old.oidc)===JSON.stringify(next.oidc)
+      case 'browser': return old.type === next.type && next.mode === old.mode && next.start === old.start && old.complete === next.complete && old.passwordForm===next.passwordForm && old.sessionCookie === next.sessionCookie && JSON.stringify(old.sessionQuery)===JSON.stringify(next.sessionQuery) && JSON.stringify(old.operation)===JSON.stringify(next.operation) && JSON.stringify(old.sessionCheck)===JSON.stringify(next.sessionCheck) && JSON.stringify(old.oidc)===JSON.stringify(next.oidc)
       case 'program': return old.type === next.type && next.name === old.name &&
         JSON.stringify(next.workflow)===JSON.stringify(old.workflow) && JSON.stringify(next.bridge)===JSON.stringify(old.bridge) && next.fixedCommand === old.fixedCommand && next.repository === old.repository && next.background === old.background && subset(next.actions, old.actions)
       case 'secrets.read': return old.type === next.type && next.name === old.name

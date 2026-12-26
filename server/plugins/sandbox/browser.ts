@@ -1,3 +1,4 @@
+import { fillLogin, type PasswordLogin } from './browser-password.ts'
 import { checkQuery } from './session-query.ts'
 import { captureOperation, checkOperation, type OperationState } from './operation-browser.ts'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -14,7 +15,7 @@ type Session = { binding:string; queryValues?:string[]; operation?:OperationStat
 type Attempt = { controller:AbortController; timer:NodeJS.Timeout; result?:Connected; failed?:boolean }
 
 export function browserBinding(login:Login) {
-  return createHash('sha256').update(JSON.stringify([login.mode,login.start,login.complete,login.sessionCookie,...(login.sessionQuery?[login.sessionQuery]:[]),...(login.operation?[login.operation]:[]),...(login.oidc?[login.oidc]:[]),...(login.sessionCheck?[login.sessionCheck.path,login.sessionCheck.cookiePath,login.sessionCheck.extraCookies]:[])])).digest('hex')
+  return createHash('sha256').update(JSON.stringify([login.mode,login.start,login.complete,login.sessionCookie,...(login.passwordForm?[true]:[]),...(login.sessionQuery?[login.sessionQuery]:[]),...(login.operation?[login.operation]:[]),...(login.oidc?[login.oidc]:[]),...(login.sessionCheck?[login.sessionCheck.path,login.sessionCheck.cookiePath,login.sessionCheck.extraCookies]:[])])).digest('hex')
 }
 
 export function formBinding(spec:FormLogin) {
@@ -29,16 +30,21 @@ export function browserSecret(grants:Grant[],session:Session|undefined,name:stri
 
 // The browser has ordinary host network access. No CDP command, browser DOM,
 // redirect URL, cookie or profile path is returned over the plugin channel.
-export async function signIn(profile:AuthenticationProfile, login:Login, signal:AbortSignal):Promise<Session> {
+export async function signIn(profile:AuthenticationProfile, login:Login, signal:AbortSignal,password?:PasswordLogin):Promise<Session> {
+  if (!!password!==!!login.passwordForm) throw forbidden('Unexpected browser sign-in method')
   const start = new URL(login.start)
   return profile.run({headless:login.mode==='background',signal,timeoutMs:300_000}, async (browser,active)=>{
     active.throwIfAborted()
     const page = await browser.page(start.href)
+    let submitted=false
     while (true) {
       active.throwIfAborted()
       const tree = await page.call('Page.getFrameTree')
       const frame = tree?.frameTree?.frame
       const current = typeof frame?.url === 'string' ? URL.parse(frame.url) : null
+      if (password && !submitted && current?.href===start.href && !frame.unreachableUrl) {
+        submitted=await fillLogin(page,frame.id,start.href,password)
+      }
       if (current && !frame.unreachableUrl && current.origin===start.origin &&
           (login.complete ? current.pathname===login.complete : login.sessionCookie || (current.pathname==='/' && start.pathname!=='/'))) {
         const binding = browserBinding(login)
@@ -164,20 +170,20 @@ export function browserAttempts(lifetime:AbortSignal,identify?:Identify) {
   }
   lifetime.addEventListener('abort',()=>{ for (const id of attempts.keys()) cancel(id) },{once:true})
   return {
-    begin(id:string, profile:AuthenticationProfile, login:Login, config:Record<string,unknown>):ConnectStep {
+    begin(id:string, profile:AuthenticationProfile, login:Login, config:Record<string,unknown>,password?:PasswordLogin):ConnectStep {
       lifetime.throwIfAborted()
       if (attempts.size>=8 || attempts.has(id)) throw forbidden('Too many browser sign-ins')
       const attempt:Attempt = {controller:new AbortController(),timer:setTimeout(()=>cancel(id),300_000).unref()}
       attempts.set(id,attempt)
       const signal=attempt.controller.signal
-      void signIn(profile,login,signal).then(async session=>{
+      void signIn(profile,login,signal,password).then(async session=>{
         if (login.sessionCheck && !identify) throw forbidden('No account check available')
         if (login.sessionQuery)
           await checkQuery(new URL(login.start).origin,login.sessionQuery,session.queryValues!,signal)
         const checked=login.operation ? await checkOperation(login,session.operation!,signal)
           : login.sessionCheck ? await identifySession(login,session,identify!,signal) : undefined
         if (checked) session.subject=checked.subject
-        if (!signal.aborted) attempt.result={credentials:{session},config,...(checked?{account:checked.account}:{})}
+        if (!signal.aborted) attempt.result={credentials:{session,...(password?{passwordLogin:password}:{})},config,...(checked?{account:checked.account}:{})}
       }).catch(()=>{attempt.failed=true})
       return {device:{browser:true,instructions:login.mode==='interactive'?'Complete sign-in using the browser on this device.':'Waiting for the managed browser to finish signing in.',expiresIn:300,interval:1},pending:{id}}
     },
@@ -200,12 +206,12 @@ export function browserAttempts(lifetime:AbortSignal,identify?:Identify) {
 // to the same cookie and HTTPS origin before reusing a connection's profile.
 export function compatibleRefresh(login:Login, other:Grant):other is Login {
   return login.mode==='interactive' && !!login.sessionCookie && other.type==='browser' &&
-    other.mode==='background' && other.sessionCookie===login.sessionCookie && JSON.stringify(login.sessionCheck)===JSON.stringify(other.sessionCheck) &&
+    other.mode==='background' && other.passwordForm===login.passwordForm && (!login.passwordForm || login.start===other.start) && other.sessionCookie===login.sessionCookie && JSON.stringify(login.sessionCheck)===JSON.stringify(other.sessionCheck) &&
     new URL(other.start).origin===new URL(login.start).origin
 }
 
 export async function renewSession(login:Login,allowed:Grant[],session:Session|undefined,target:string,method:string,
-  profile:()=>AuthenticationProfile,signal:AbortSignal,identify?:Identify,send=approvedRequest) {
+  profile:()=>AuthenticationProfile,signal:AbortSignal,identify?:Identify,send=approvedRequest,password?:PasswordLogin) {
   if (!session?.value || session.binding!==browserBinding(login) || (!login.sessionCheck && session.expires===undefined) ||
       (session.expires!==undefined && session.expires>Date.now()+30_000) || new URL(login.start).origin!==new URL(target).origin ||
       (!matchesHttp(allowed,target,method,false) && !matchesHttp(allowed,target,method,true))) return
@@ -225,7 +231,7 @@ export async function renewSession(login:Login,allowed:Grant[],session:Session|u
       active.throwIfAborted()
     }
   }
-  const fresh=await signIn(profile(),candidates[0],active)
+  const fresh=await signIn(profile(),candidates[0],active,password)
   if (login.sessionCheck) {
     const checked=await identifySession(candidates[0],fresh,identify!,active,send)
     if (checked.subject!==session.subject) throw forbidden('Browser account changed. Reconnect to continue.')

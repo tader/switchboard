@@ -119,6 +119,7 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
           </div>}
           {grant.operation.headers.map(h=><p key={h.name}>Send {h.fields.join(' or ')} as {h.name}{h.path?' on paths beginning with '+h.path:''}.</p>)}
         </>}
+        {grant.passwordForm && <p>Store your username and password and enter them on {grant.start}. This site can read them.</p>}
         {grant.sessionCheck && <p>Switchboard sends a session check to GET {grant.start && new URL(grant.start).origin}{grant.sessionCheck.path}. The plugin reads the response to identify the account. Cookie scope starts at {grant.sessionCheck.cookiePath}.{grant.sessionCheck.extraCookies?.length ? ' Additional cookies include '+grant.sessionCheck.extraCookies.join(', ')+'.' : ''}</p>}
         {grant.sessionCookie && <p>Switchboard can send the {grant.sessionCookie} cookie to approved HTTPS paths on the same origin.</p>}
       </div>}

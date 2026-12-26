@@ -1,3 +1,4 @@
+import { passwordLogin } from './sandbox/browser-password.ts';
 import { binding as routeBinding, sameRoute, shareField } from './sandbox/session-link.ts';
 import { bridgeService } from './sandbox/program-bridge.ts';
 import { fixedService } from './sandbox/fixed-command.ts';
@@ -66,7 +67,7 @@ const policy = z.union([
   transition.extend({fixedCommand:z.strictObject({
     digest:sessionPin.shape.digest, method:name, enabledBy:name, field:name, sha256:sessionPin.shape.digest,
   })}),
-  transition.extend({browser:sessionPin.extend({feature:name.optional()})}),
+  transition.extend({browser:sessionPin.extend({feature:name.optional(),passwordPage:z.string().url().optional()})}),
   transition.extend({form:sessionPin.extend({
     feature:name, issuer:z.string().max(512), relay:z.string().max(512).optional(),
     login:name, setupKey:name,
@@ -406,12 +407,19 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
     const sourceBinding=sha256(pkg.identity);
     const configValues:Record<string,unknown>={sourceBinding,origin};
     if (option) configValues[featureField(pkg.identity,option)]=true;
-    let profile, binding:string, names:string[], login;
+    let profile, binding:string, names:string[], login, storedPassword;
     if ('browser' in pin) {
       const browser=grants.find(g=>g.type==='browser');
       check(browser?.mode==='interactive' && browser.sessionCheck && browser.sessionCookie && new URL(browser.start).origin===origin);
       profile=one('SELECT * FROM browser_profiles WHERE id=? AND user_id=?',row.browser_profile_id,row.user_id);
       check(profile && (!profile.legacy_plugin || profile.legacy_plugin===pin.id));
+      check(!!browser.passwordForm===(pin.browser.passwordPage!==undefined));
+      if (!browser.passwordForm) check(previous?.password===undefined);
+      if (browser.passwordForm) {
+        check(browser.start===pin.browser.passwordPage && previous?.username===oldConfig?.username);
+        storedPassword=passwordLogin(previous.username,previous.password);
+        configValues.username=storedPassword.username;
+      }
       binding=browserBinding(browser);
       names=[browser.sessionCookie,...browser.sessionCheck.extraCookies??[]];
     } else {
@@ -450,11 +458,11 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
       const identity=JSON.stringify([pin.id,next,row.account_id,sourceBinding]);
       check(run(`UPDATE connections SET method_id=?,config_enc=?,credentials_enc=?,policy_identity_enc=?,updated_at=?
         WHERE id=? AND binding_revision=? AND method_id=?`,
-        next,encrypt(configValues),encrypt({session:{binding,value,extra,subject},recovery,login}),encrypt(identity),
+        next,encrypt(configValues),encrypt({session:{binding,value,extra,subject},recovery,login,passwordLogin:storedPassword}),encrypt(identity),
         Date.now(),id,row.binding_revision,method).changes===1);
     }
     return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,origin,names,review,
-      ...('form' in pin?{issuer:pin.form.issuer,relay:pin.form.relay}:{}),
+      ...('form' in pin?{issuer:pin.form.issuer,relay:pin.form.relay}:{passwordPage:pin.browser.passwordPage}),
       notice:'Session retained offline. The owner must approve linked routes and background renewal separately.'};
   }
   if ('worker' in pin) {

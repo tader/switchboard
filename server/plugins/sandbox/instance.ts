@@ -1,3 +1,4 @@
+import { passwordLogin } from './browser-password.ts'
 import {profileServices} from './host-profile.ts'
 import { workflowPrograms } from './workflow.ts'
 import {adapterService} from './auth-adapter.ts'
@@ -276,6 +277,10 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
       if (grant.type==='browser') methodFields.push({key:refresh.field,type:'boolean',default:false,
         label:'Renew expiring sessions in the background',description:grant.start+' can access the internet and local network through this browser profile.'})
     }
+    if (login?.passwordForm) methodFields.push(
+      {key:'username',label:'Username',required:true},
+      {key:'password',label:'Password',type:'secret',required:true,
+        description:'Switchboard stores this password and fills it into '+login.start+'. The site can read it.'})
     if (login?.sessionCookie) for (const rule of routes) {
       if (rule.shareWith && rule.origin===new URL(login.start).origin) methodFields.push({
         key:shareField(rule),type:'boolean',default:false,label:'Let '+rule.shareWith+' use this session for '+rule.methods.join(', ')+' '+rule.origin+rule.path,
@@ -321,6 +326,8 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
               !allowed.some(g=>g.type==='filesystem' && g.root===root && g.clientCreate)))
             throw forbidden('Enable folder listing and the approved creation feature first')
         }
+        const password=login?.passwordForm?passwordLogin(config.username,config.password):undefined
+        if (password) delete config.password
         const bound:Record<string,any> = {...config,sourceBinding,origin:server ?? selected(config.origin,allowed)}
         if (login && rules.some(r=>r.handler==='request' && r.shareWith)) bound.origin=new URL(login.start).origin
         if (login?.sessionCheck && refresh && config[refresh.field]===true) {
@@ -340,7 +347,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
             !allowed.some(g=>g.type==='network.http' && g.rules.includes(rule)))) throw forbidden('Choose one enabled relay on the selected server')
         if (login) {
           if (!browserProfile || input.acceptBrowserNetwork!==true || allowed.filter(g=>g.type==='browser' && !compatibleRefresh(login,g)).length!==1) throw forbidden('Approve one browser sign-in on this device')
-          return attempts.begin(state,browserProfile,login,bound)
+          return attempts.begin(state,browserProfile,login,bound,password)
         }
         if (info.localOperations.length) {
           if (connection && (connection.config.sourceBinding!==sourceBinding || !connection.account?.id))
@@ -524,7 +531,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
         if (!login || login.type!=='browser') return
         return await renewSession(login,allowed,conn.credentials.session,rule.origin+rule.path,rule.methods[0],
           ()=>pluginBrowserProfiles(p.id).forConnection(conn),
-          AbortSignal.any([signal,changed.signal,lifetime.signal]),identify)
+          AbortSignal.any([signal,changed.signal,lifetime.signal]),identify,undefined,conn.credentials.passwordLogin)
       } finally {off();offAccess()}
     },methodServers)
   if (duplex.length) bindRelay(service,lifetime.signal,sourceBinding,values=>selectedGrants(pkg.declaration,enabled(values)))
