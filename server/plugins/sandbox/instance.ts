@@ -213,7 +213,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     const api=rules[0].hostApi
     if(api.contracts) {
       service.contracts=apiContracts(api.contracts,info,pkg.bundle,pkg.identity,lifetime.signal,conn=>{
-        const match=/^(?:personal|oauth)-(\d+)-/.exec(conn.methodId)
+        const match=/^(?:linked-)?(?:personal|oauth)-(\d+)-/.exec(conn.methodId)
         const option=match && api.signIn?.access?.[Number(match[1])]
         if(!option?.level || !service.authMethods.some(m=>m.id===conn.methodId && !m.unavailable)) return
         const scopes=String(conn.credentials.scope??'').split(/\s+/)

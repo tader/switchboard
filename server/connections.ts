@@ -1,3 +1,4 @@
+import { fixedIssuer } from './plugins/sandbox/host-api.ts';
 import { bridgeOwners } from './plugins/sandbox/program-bridge.ts';
 import { connectionBindings, localOperations, deletionGuards, disconnecting, localInitializers } from './plugins/sandbox/local.ts';
 import { bindingStorageKey } from './local-clients.ts';
@@ -200,9 +201,18 @@ export function loadConnection(userId: string, ref: string, management = false) 
   if (row.credential_id && !management) assertBinding(row, conn, method);
   if (row.credential_id && method.reusable?.kind === 'oauth' && !management) {
     const auth = method;
+    const fixed = fixedIssuer(auth);
     const source = () => { const sourceRow = getCredential(userId, row.credential_id); return { sourceRow, ...sourceConnection(sourceRow) }; };
     const token: NonNullable<AuthMethod['token']> = async (_conn, opts) => {
-      const current = source();
+      const current = fixed ? { sourceRow:getCredential(userId,row.credential_id), method:auth, conn:_conn } : source();
+      if (fixed) {
+        const link = _conn.config.fixedLink;
+        const record = current.sourceRow;
+        if (!link || record.id !== link.id || record.service_id !== link.service || record.method_id !== 'oauth' ||
+            record.account_id !== link.account || record.status !== 'ok' || _conn.id !== row.id)
+          throw new HttpError(403, 'The shared OAuth source changed');
+        assertBinding(row, _conn, auth);
+      }
       // Source bundles can carry several API audiences. Project a token through the consumer's method/config.
       const issuer = auth.credentialConsumer ? auth : current.method;
       const issuerConnection = auth.credentialConsumer ? { ..._conn, credentials: importCredential(auth, decrypt(current.sourceRow.credentials_enc)) } : current.conn;
@@ -210,7 +220,7 @@ export function loadConnection(userId: string, ref: string, management = false) 
       try {
         let expected = current.sourceRow;
         const persist = (value: any) => { replaceCredential(expected, exportCredential(issuer, value)); expected = getCredential(userId, expected.id); };
-        const result = await credentialCall(userId, issuer, issuerConnection.config, () => issuer.token!(issuerConnection, { ...opts, persistCredentials: persist }));
+        const result = await credentialCall(userId, issuer, issuerConnection.config, () => fixed ? fixed(issuerConnection, opts) : issuer.token!(issuerConnection, { ...opts, persistCredentials: persist }));
         if (result.credentials !== undefined) persist(result.credentials);
         return { ...result, credentials: undefined };
       } catch (error: any) {
@@ -228,6 +238,7 @@ export function loadConnection(userId: string, ref: string, management = false) 
       await auth.reusable!.applyToken!(req, { ...target, credentials }, issued);
       if (!auth.reusable?.allowRequest?.(req, { ...target, credentials })) throw new HttpError(403, 'The provider changed the request outside this connection boundary');
     } };
+    if (fixed) delete shared.token;
     return { row, conn, service, method: attentionMethod(shared, row.id) };
   }
   if (!row.credential_id && method.reusable?.kind === 'oauth') {

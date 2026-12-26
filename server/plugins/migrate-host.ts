@@ -92,6 +92,11 @@ const policy = z.union([
     login:name, setupKey:name,
   })}),
   transition.extend({fixedAccess:z.strictObject({
+    shared:z.strictObject({
+      id:name,service:name,baseUrl:z.string().url(),hosts:z.array(z.string()).min(1),
+      scopes:z.array(z.string()).min(1),path:z.string().regex(/^\/[a-zA-Z0-9._/-]+$/),
+      methods:z.array(z.string()).min(1),readOnly:z.boolean(),
+    }).optional(),
     digest:sessionPin.shape.digest, access:name, scope:z.string().min(1).max(128),
     retained:z.array(z.string().regex(/^[A-Za-z0-9._:/-]{1,128}$/)).min(1).max(64),
     application:z.union([z.literal('personal'),z.strictObject({id:name,path:z.string().min(1),commit})]),
@@ -124,7 +129,7 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
   check(!pkg.review.requiresReview && pkg.previous?.digest === pkg.digest && !pkg.previous.unrestricted);
   const row = one(`SELECT * FROM connections WHERE id=? AND service_id=? AND status='ok'
     AND peer_id IS NULL AND kind='http'`, id, 'profile' in pin?pin.profile.service:'gateway' in pin?pin.gateway.service:pin.id);
-  check((row?.credential_id??undefined)===('profile' in pin?pin.profile.shared:undefined));
+  check((row?.credential_id??undefined)===('profile' in pin?pin.profile.shared:'fixedAccess' in pin?pin.fixedAccess.shared?.id:undefined));
   check(row?.binding_revision && (!!row.browser_profile_id === ('browser' in pin || 'operation' in pin)));
   check(!one('SELECT 1 FROM connection_policies WHERE connection_id=?', id));
   check(!one('SELECT 1 FROM connect_flows WHERE connection_id=?', id));
@@ -612,7 +617,7 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
     return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,transfer,grants,review};
   }
   if ('fixedAccess' in pin) {
-    const {digest,access,scope,retained,application}=pin.fixedAccess;
+    const {digest,access,scope,retained,application,shared}=pin.fixedAccess;
     check(row.account_id && row.method_id==='oauth' && digest===pkg.digest && !pkg.dependencies.length);
     const grant=pkg.declaration.required[0];
     check(grant.type==='network.http' && grant.rules.length===1);
@@ -621,7 +626,33 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
     const index=auth.access.findIndex(option=>option.scope===scope);
     check(index>=0 && (!auth.access[index].level || auth.access[index].level===access) && [scope,...auth.scopes].every(s=>retained.includes(s)) &&
       auth.access.every(option=>option.scope===scope || !retained.includes(option.scope)));
-    const credentials=decrypt(row.credentials_enc),cfg=decrypt(row.config_enc);
+    const cfg=decrypt(row.config_enc);
+    let credentials=decrypt(row.credentials_enc),linked;
+    if (shared) {
+      check(!row.credentials_enc && row.account_label && !rule.hostApi?.uploadOrigin);
+      linked=one('SELECT * FROM credentials WHERE id=? AND user_id=?',shared.id,row.user_id);
+      check(linked?.service_id===shared.service && linked.method_id==='oauth' && linked.status==='ok' &&
+        linked.account_id===row.account_id && linked.kind==='oauth' && linked.format==='oauth2/bearer/v1' &&
+        linked.config_keys==='["clientId","clientSecret"]');
+      const base=new URL(shared.baseUrl);
+      check(base.origin===rule.origin && !base.username && !base.password && !base.search && !base.hash &&
+        shared.hosts.includes(base.host) && [scope,...auth.scopes].every(s=>shared.scopes.includes(s)) &&
+        (base.pathname==='/' || shared.path===base.pathname || shared.path.startsWith(base.pathname+'/')) &&
+        (rule.path===shared.path || rule.path.startsWith(shared.path+'/')) &&
+        (!shared.readOnly || auth.access[index].readOnly) &&
+        rule.methods.every(m=>auth.access![index].readOnly && !['GET','HEAD'].includes(m) || shared.methods.includes(m)));
+      const lifecycle=decrypt(linked.config_enc);
+      for(const field of ['clientId','clientSecret']) {
+        check(!Object.hasOwn(cfg,field) || cfg[field]===lifecycle[field]);
+        cfg[field]=lifecycle[field];
+      }
+      if (Object.hasOwn(cfg,'__credentialScopes')) {
+        check(Array.isArray(cfg.__credentialScopes) && cfg.__credentialScopes.every((s:unknown)=>
+          typeof s==='string' && (retained.includes(s) || shared.scopes.includes(s))));
+        delete cfg.__credentialScopes;
+      }
+      credentials=decrypt(linked.credentials_enc);
+    }
     check(typeof credentials?.accessToken==='string' && credentials.accessToken && sameScopes(credentials.scope,retained));
     check(cfg?.access===access && Object.keys(cfg).every(key=>['access','clientId','clientSecret'].includes(key)));
     const personal=application==='personal';
@@ -648,18 +679,28 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
     }
     const {service}=await hostService(pin.id,manifest.name,rule,sha256(pkg.identity),new AbortController().signal,
       personal?undefined:clientId,personal?undefined:clientSecret);
-    const method=service.authMethods.find(m=>m.id.startsWith((personal?'personal-':'oauth-')+index+'-') && !m.unavailable);
+    const prefix=(shared?'linked-':'')+(personal?'personal-':'oauth-')+index+'-';
+    const method=service.authMethods.find(m=>m.id.startsWith(prefix) && !m.unavailable);
     check(method);
-    const review=sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc,provider,method.id]));
+    let binding;
+    if(shared) {
+      const context=method.reusable!.context(cfg);
+      const original={context,baseUrl:shared.baseUrl,hosts:shared.hosts,scopes:shared.scopes};
+      check(context===decrypt(linked.context_enc) &&
+        JSON.stringify(original)===JSON.stringify(decrypt(row.credential_binding_enc)));
+      binding={context,baseUrl:service.baseUrl,hosts:[new URL(rule.origin).host],scopes:[...auth.scopes,scope]};
+    }
+    const review=sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc,provider,method.id,linked]));
     if (apply!==undefined) {
       check(db.isTransaction && apply===review);
       if (!personal) run('UPDATE plugins SET settings_enc=? WHERE id=?',encrypt(settings),pin.id);
-      const values={retainedScopes:retained,...(personal?{clientId,clientSecret}:{})};
-      check(run(`UPDATE connections SET method_id=?,config_enc=?,policy_identity_enc=NULL,updated_at=?
+      const values={retainedScopes:retained,...(shared?{fixedLink:{id:shared.id,service:shared.service,account:row.account_id}}:
+        personal?{clientId,clientSecret}:{})};
+      check(run(`UPDATE connections SET method_id=?,config_enc=?,credential_binding_enc=?,policy_identity_enc=NULL,updated_at=?
         WHERE id=? AND binding_revision=? AND method_id='oauth'`,
-        method.id,encrypt(values),Date.now(),id,row.binding_revision).changes===1);
+        method.id,encrypt(values),binding?encrypt(binding):null,Date.now(),id,row.binding_revision).changes===1);
     }
-    return {plugin:pin.id,connection:id,from:pin.from,to:pin.to,application,access,scope,retained,rule,review};
+    return {plugin:pin.id,connection:id,from:pin.from,to:pin.to,application,access,scope,retained,shared,rule,review};
   }
   check(row.account_id && pin.methods.includes(row.method_id));
   const grant = pkg.declaration.required[0];

@@ -16,6 +16,10 @@ type Rule=Extract<Grant,{type:'network.http'}>['rules'][number]
 const digest=(data:unknown)=>createHash('sha256').update(JSON.stringify(data)).digest('hex')
 const validToken=(s:unknown):s is string=>typeof s==='string' && /^[a-zA-Z0-9._~+/-]{1,16384}=*$/.test(s) && s.length<=16384
 
+// Only host-created, migration-only methods may refresh a shared grant here.
+const fixedIssuers=new WeakMap<AuthMethod,NonNullable<AuthMethod['token']>>()
+export const fixedIssuer=(method:AuthMethod)=>fixedIssuers.get(method)
+
 export function sameScopes(value:unknown,expected:string[]) {
   if(typeof value!=='string') return false
   const granted=new Set(value.split(/\s+/).filter(Boolean))
@@ -116,6 +120,7 @@ export async function hostService(id:string,name:string,rule:Rule,source:string,
     return {id:String(subject),label:String(subject)}
   }
   const methods:AuthMethod[]=[]
+  const migrated:AuthMethod[]=[]
   function add(method:AuthMethod,readOnly=false) {
     const authorize=method.authorize
     // Changing source, app identity or the approved API retires prior methods.
@@ -276,6 +281,49 @@ export async function hostService(id:string,name:string,rule:Rule,source:string,
             return legacy.authorize(request,connection,opts)
           }
           add(method,option.readOnly)
+          if (!auth.confidential || auth.basic) continue
+          // The converter alone supplies the link and retained scope set. Never
+          // request those broader scopes at sign-in or offer a new link.
+          const blocked=()=>{throw forbidden('Use a new independent sign-in')}
+          const linked:AuthMethod={
+            id:'linked-'+method.id,name:method.name,hidden:true,unavailable:method.unavailable,
+            connect:blocked,authorize:blocked,token:blocked,
+            reusable:{
+              kind:'oauth',format:'oauth2/bearer/v1',configKeys:['clientId','clientSecret'],
+              context:cfg=>JSON.stringify([auth.tokenUrl,personal?cfg.clientId:clientId,'post','delegated-user',null]),
+              requiredScopes:cfg=>cfg.fixedLink ? fixed : blocked(),
+              grantedScopes:creds=>String(creds.scope??'').split(/\s+/),
+              applyToken:(req,_conn,token)=>{req.headers.set('authorization','Bearer '+token.accessToken)},
+              validate:conn=>conn.config.fixedLink ? account(conn.credentials.accessToken) : blocked(),
+              allowRequest:(req,conn)=>{
+                try {
+                  checkApiTarget(rule,req.url,req.method)
+                  decodeURIComponent(req.url.pathname)
+                  return !lifetime.aborted && !linked.unavailable && conn.methodId===linked.id &&
+                    conn.config.fixedLink?.account===conn.account?.id && Array.isArray(conn.config.retainedScopes) &&
+                    sameScopes(conn.credentials.scope,conn.config.retainedScopes) &&
+                    (!option.readOnly || ['GET','HEAD'].includes(req.method)) &&
+                    !['x-http-method-override','x-http-method','x-method-override'].some(h=>req.headers.has(h))
+                } catch {return false}
+              }
+            },
+          }
+          // Keep the refresh callback out of the public token method and out
+          // of fallback issuer selection for unrelated consumers.
+          fixedIssuers.set(linked,async(conn,opts)=>{
+            lifetime.throwIfAborted()
+            const {retainedScopes:retained,fixedLink}=conn.config
+            if (linked.unavailable || conn.methodId!==linked.id || !fixedLink || fixedLink.account!==conn.account?.id ||
+                !Array.isArray(retained) || !fixed.every(scope=>retained.includes(scope)) ||
+                !sameScopes(conn.credentials.scope,retained)) blocked()
+            const issuer=authorizationCode({...browser,
+              ...(personal?{clientId:conn.config.clientId,clientSecret:conn.config.clientSecret}:{}),
+              exchange:form=>exchange(form,false,retained)})
+            const result=await issuer.token!(conn,opts)
+            lifetime.throwIfAborted()
+            return result
+          })
+          migrated.push(linked)
         }
       }
     } else add(authorizationCode(browser))
@@ -284,6 +332,7 @@ export async function hostService(id:string,name:string,rule:Rule,source:string,
     if (auth.clientCredentials) add(clientCredentials({...shared,id:'app',name:'Application access',
       identify:()=>({id:'app',label:'Application'}),unavailable:clientId && secret?undefined:unavailable}))
   }
+  methods.push(...migrated)
   let cache:{at:number;doc:object}|undefined
   const ref=api.reference
   const service:ServiceDefinition={id,name,baseUrl,allowedHosts:[new URL(baseUrl).host,...(api.uploadOrigin?[new URL(api.uploadOrigin).host]:[])],
