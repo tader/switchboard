@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.27.0](https://github.com/tader/switchboard/compare/v0.26.1...v0.27.0) (2026-12-26)
+
+
+### Features
+
+* migrate isolated connections and support delegated service accounts ([#146](https://github.com/tader/switchboard/issues/146)) ([668dc4b](https://github.com/tader/switchboard/commit/668dc4b55dd7b6ec23c2148ba7b0c32c1f4abff0))
+* preserve retired plugin settings and review sign-in migrations ([#143](https://github.com/tader/switchboard/issues/143)) ([7a6ab3a](https://github.com/tader/switchboard/commit/7a6ab3a4992cdcfff4b28c18899d9d285e6802b3))
+* scope isolated worker routes by client method and query fields ([#144](https://github.com/tader/switchboard/issues/144)) ([c850c1d](https://github.com/tader/switchboard/commit/c850c1dec1c413bbd59e930fe0957b6af0a7f9cb))
+
 ## [0.26.1](https://github.com/tader/switchboard/compare/v0.26.0...v0.26.1) (2026-12-26)
 
 
