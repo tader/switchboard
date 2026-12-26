@@ -2,7 +2,7 @@
   "name": "switchboard",
   "private": true,
   "type": "module",
-  "version": "0.27.0",
+  "version": "0.28.0-alpha.4",
   "scripts": {
     "prepare:programs": "node server/plugins/prepare-programs.ts",
     "migrate:local": "node server/plugins/migrate-local.ts",
