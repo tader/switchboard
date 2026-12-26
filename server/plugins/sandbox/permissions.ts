@@ -27,7 +27,7 @@ const oauth=z.strictObject({
 // Only worker requests support typed, whole-segment placeholders.
 const requestPath=z.string().max(2048).refine(path=>path.startsWith('/') &&
   path.slice(1).split('/').every(part=>part==='{id}' || part==='{slug}' ||
-    (part!=='.' && part!=='..' && /^[A-Za-z0-9._~-]+$/.test(part))))
+    (part!=='.' && part!=='..' && /^[A-Za-z0-9._~():-]+$/.test(part))))
 const requestHeader=z.string().max(64).regex(/^(?:accept|authorization|x-[a-z0-9-]+)$/)
   .refine(h=>!/^x-(?:forwarded|http|method|original|rewrite|real-ip|switchboard|hub|proxy|host)/.test(h))
 const publicOrigin=origin.refine(s=>s.startsWith('https://'))
@@ -66,6 +66,7 @@ const httpRule = z.strictObject({
   handler:z.string().regex(/^(?:request|watch|collect|view\/[a-z0-9][a-z0-9._-]{0,63}(?:\/[a-z0-9][a-z0-9._-]{0,63})?|contract\/[a-zA-Z0-9._-]{1,128})$/).optional(),
   local: z.boolean().default(false),
   path:z.union([exactPath,requestPath]),
+  incoming:list(z.enum(['GET','POST','PUT','PATCH','DELETE'])).optional(),
   headers:z.array(requestHeader).max(16).optional(),
   form:z.literal(true).optional(),
   methods: list(z.enum(['GET','HEAD','POST','PUT','PATCH','DELETE'])),
@@ -77,8 +78,8 @@ const httpRule = z.strictObject({
     (!r.hostApi.signIn || ![r.origin,r.hostApi.uploadOrigin].includes(URL.parse(r.hostApi.signIn.tokenUrl)?.origin))))
   .refine(r=>r.handler==='request'
     ? r.origin.startsWith('https://') && !r.local && !r.bearer && !r.oauth && !r.sessionFrom && !r.shareWith &&
-      !r.query.length && r.methods.every(m=>m==='GET'||m==='POST') && (!r.form || r.methods.includes('POST'))
-    : !r.headers && !r.form && !r.path.includes('{'))
+      (!r.query.length || !!r.incoming) && r.methods.every(m=>m==='GET'||m==='POST') && (!r.form || r.methods.includes('POST'))
+    : !r.incoming && !r.headers && !r.form && !r.path.includes('{'))
   .refine(rule=>!rule.oauth || (!rule.bearer && !rule.handler && !rule.sessionFrom && !rule.shareWith &&
     rule.origin.startsWith('https://') &&
     ![rule.oauth.authorizeUrl,rule.oauth.tokenUrl].includes(rule.origin+rule.path) &&
@@ -183,7 +184,7 @@ export function covers(previous:Grant[], next:Grant): boolean {
     return next.rules.every(rule => rule.methods.every(method => rules.some(old =>
       JSON.stringify(rule.hostApi)===JSON.stringify(old.hostApi) && JSON.stringify(rule.oauth)===JSON.stringify(old.oauth) && rule.sessionFrom===old.sessionFrom && rule.shareWith===old.shareWith &&
       (!rule.duplex || old.duplex) && old.handler === rule.handler && (!rule.bearer || old.bearer === rule.bearer) && old.origin === rule.origin && old.local === rule.local && old.path === rule.path &&
-      rule.form===old.form && subset(rule.headers??[],old.headers??[]) && old.methods.includes(method) && subset(rule.query, old.query))))
+      subset(rule.incoming??['GET'],old.incoming??['GET']) && rule.form===old.form && subset(rule.headers??[],old.headers??[]) && old.methods.includes(method) && subset(rule.query, old.query))))
   }
   return previous.some(old => {
     switch (next.type) {
