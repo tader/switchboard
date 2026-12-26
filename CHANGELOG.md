@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.26.0](https://github.com/tader/switchboard/compare/v0.25.0...v0.26.0) (2026-12-26)
+
+
+### ⚠ BREAKING CHANGES
+
+* require administrator approval before running installed plugins ([#138](https://github.com/tader/switchboard/issues/138))
+
+### Features
+
+* require administrator approval before running installed plugins ([#138](https://github.com/tader/switchboard/issues/138)) ([7185708](https://github.com/tader/switchboard/commit/7185708d3939257591031e9715b59fe64ef309f8))
+
 ## [0.25.0](https://github.com/tader/switchboard/compare/v0.24.0...v0.25.0) (2026-12-21)
 
 
