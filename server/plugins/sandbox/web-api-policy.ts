@@ -1,3 +1,4 @@
+import {relayPolicy} from './relay-policy.ts'
 import {transferPolicy,downloadPolicy} from './transfer-policy.ts'
 import {apiContractsSchema} from './api-contract-policy.ts'
 import {z} from 'zod'
@@ -25,7 +26,7 @@ const application=z.strictObject({
 })
 export const webApiSchema=z.strictObject({
   contracts:apiContractsSchema.optional(),
-  mapper:transferPolicy.optional(),download:downloadPolicy.optional(),
+  relay:relayPolicy.optional(),mapper:transferPolicy.optional(),download:downloadPolicy.optional(),
   service:key,backend:key,account:webAccountSchema,identityPath:path,
   app:application.optional(),identityScope:scope,
   access:z.array(z.strictObject({value:key,label:z.string().min(1).max(256),scopes:scopes.min(1)})).max(12),
@@ -37,7 +38,12 @@ export const webApiSchema=z.strictObject({
   headers:z.array(z.string().regex(/^[a-z][a-z-]{2,63}$/).refine(h=>
     !/(?:host|content|origin|referer|cookie|method|forward|length|auth|proxy|connection|transfer|upgrade|expect|trailer|signature|switchboard|hub|^te$|^via$)/.test(h))).max(8).optional(),
   reference:key.optional(),alternatives:z.array(key).max(32).optional(),
- }).refine(v=>(!v.mapper || !v.contracts && !v.download && !v.custom && !v.fallback && !!v.app &&
+ }).refine(v=>!v.relay || (!v.mapper && !v.app && !v.custom && !v.download && !v.fallback &&
+   v.account.clients.some(c=>c.id===v.relay!.client) && v.access.some(a=>a.value===v.relay!.write) &&
+   !v.relay.exchange.path.includes('{') && v.relay.exchange.origin!==v.account.issuer &&
+   [v.relay.exchange,...v.relay.routes].every(r=>!r.audience || r.origin!==v.account.issuer &&
+     v.account.audiences?.some(a=>a.backend===r.audience))))
+ .refine(v=>(!v.mapper || !v.contracts && !v.download && !v.custom && !v.fallback && !!v.app &&
   [...v.mapper.write,...v.mapper.owner?.except??[]].every(key=>v.access.some(a=>a.value===key)) &&
   v.mapper.routes.every(r=>!r.path.some(k=>typeof k==='object' && k.owner) || !!v.mapper?.owner)) &&
   (!v.download || !v.custom && !v.contracts && !v.fallback && v.download.service!==v.service))

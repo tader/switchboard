@@ -170,9 +170,14 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
             </div>}
         {rule.webApi && <div className="space-y-1">
           <strong>Delegated access to {rule.webApi.service}</strong>
+          {rule.webApi.relay && <>
+            <p>The isolated adapter can read responses, store data for each connection and request writes with {rule.webApi.relay.write} access.</p>
+            <code className="block">Exchange · POST {rule.webApi.relay.exchange.origin}{rule.webApi.relay.exchange.path}</code>
+            <p>Approved services include a regional server under {rule.webApi.relay.exchange.domain} and {[...new Set(rule.webApi.relay.routes.map(r=>r.origin).filter(Boolean))].join(', ')}.</p>
+          </>}
           {rule.webApi.mapper && <p>The adapter in {rule.webApi.app?.owner} can read API responses to process your requests. {rule.webApi.mapper.write.length?'It can upload changes during a write request. ':''}Review the approved destinations and routes below.</p>}
           {(rule.webApi.mapper?.redirects || rule.webApi.download) && <p>Switchboard can follow file links to these domains and their subdomains without forwarding authorization headers. {(rule.webApi.mapper?.redirects ?? rule.webApi.download?.redirects)?.join(', ')}</p>}
-          <p>Switchboard can use the account you select, including a shared browser account, to send authenticated requests to {rule.webApi.mapper?'the routes listed below':'paths under this API with any query'}. The worker does not receive tokens.</p>
+          <p>Switchboard can use the account you select, including a shared browser account, to send authenticated requests to {rule.webApi.mapper||rule.webApi.relay?'the routes listed below':'paths under this API with any query'}. The worker does not receive tokens.</p>
           <code className="block">Identity check · GET {rule.origin}{rule.webApi.identityPath}{rule.webApi.account.identity.query ? '?'+rule.webApi.account.identity.query : ''}</code>
           <code className="block">Renew · POST {rule.webApi.account.issuer}/&lt;tenant&gt;{rule.webApi.account.tokenPath}</code>
           <p>Browser account scopes include {rule.webApi.account.scopes.join(', ')}.</p>

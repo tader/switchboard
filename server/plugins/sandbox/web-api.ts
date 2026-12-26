@@ -1,3 +1,4 @@
+import {relayAdapter} from './web-relay.ts'
 import {directDownload,internal,localCheck,mappedTransfer,translated} from './transfer.ts'
 import {onAccessChange} from '../../access-events.ts'
 import {onConnectionChange} from '../../connection-events.ts'
@@ -48,7 +49,8 @@ export async function webApiService(id:string,name:string,pkg:Package,lifetime:A
     }
   } else if(pkg.dependencies.length) deny()
   const consumer=webConsumer(policy,lifetime,send,obtain)
-  const authMethods=api.mapper?[{...consumer,reusable:undefined,token:undefined,authorize:async(req:import('../api.ts').OutgoingRequest,conn:Connection,opts:{signal?:AbortSignal;force?:boolean})=>{
+  const relay=api.relay?relayAdapter(policy,pkg,consumer,send,lifetime):undefined
+  const authMethods=relay?[relay.auth]:api.mapper?[{...consumer,reusable:undefined,token:undefined,authorize:async(req:import('../api.ts').OutgoingRequest,conn:Connection,opts:{signal?:AbortSignal;force?:boolean})=>{
     localCheck(policy,req.url,req.method,conn.config)
     const result=await consumer.token!(conn,opts)
     req.headers.set('authorization','Bearer '+result.accessToken)
@@ -62,11 +64,11 @@ export async function webApiService(id:string,name:string,pkg:Package,lifetime:A
       return !!kind && !!api.app && conn.config.binding===oauthConfig(policy,app,kind,conn.config).binding
     } catch {return false}
   }
-  const base=(conn:Connection)=>api.mapper?internal:select(conn.config).origin+select(conn.config).path
+  const base=(conn:Connection)=>api.mapper||relay?internal:select(conn.config).origin+select(conn.config).path
   const preview=api.preview
   const service:ServiceDefinition={
     id:api.service,name,icon:'icon.svg',baseUrl:base,allowedHosts:conn=>[new URL(base(conn)).host],authMethods,
-    outputPreviews:preview?[{origin:api.mapper?internal:rule.origin,method:'GET',path:preview.path,
+    outputPreviews:preview?[{origin:api.mapper||relay?internal:rule.origin,method:'GET',path:preview.path,
       fields:{[preview.field]:{maxBytes:preview.maxBytes}},authMethods:authMethods.map(m=>m.id)}]:undefined,
     openapi:api.reference?conn=>{
       if(!bound(conn)) return
@@ -83,7 +85,13 @@ export async function webApiService(id:string,name:string,pkg:Package,lifetime:A
     const offAccess=onAccessChange(()=>changed.abort())
     return {release:()=>{off();offAccess()},active:AbortSignal.any([lifetime,changed.signal,...(signal?[signal]:[])])}
   }
-  async function dispatch(url:URL,verb:string,signal?:AbortSignal,scope?:{headers?:Headers;connection:string;values?:Choices;body?:string|Uint8Array|null;upload?:Upload}) {
+  async function dispatch(url:URL,verb:string,signal?:AbortSignal,scope?:{headers?:Headers;user?:string;connection:string;values?:Choices;body?:string|Uint8Array|null;upload?:Upload}) {
+    if(relay) {
+      if(!scope?.values || scope.upload) return deny()
+      const {release,active}=watch(scope,signal)
+      try {return await relay.dispatch(url,verb,scope,AbortSignal.any([active,AbortSignal.timeout(140000)]))}
+      finally {release()}
+    }
     const authorization=scope?.headers?.get('authorization')
     if(!scope?.values || !authorization) return deny()
     if(!api.mapper) check(scope.values,url,verb,!!scope.values.authenticationSource)
@@ -107,11 +115,11 @@ export async function webApiService(id:string,name:string,pkg:Package,lifetime:A
     const c=conn.config,access=c.access
     const {origin}=select(c)
     const requested=policy.chosen(c)
-    const scope=(origin===rule.origin?conn.credentials:conn.credentials.resources?.[api.fallback!.backend])?.scope
+    const scope=(relay?relay.sessionFor(conn):origin===rule.origin?conn.credentials:conn.credentials.resources?.[api.fallback!.backend])?.scope
     if(typeof scope!=='string') return
     const granted=scope.split(/\s+/).map(s=>s.startsWith('https://')?s:origin+'/'+s)
     if(!policy.covers(granted,requested.map(s=>origin+'/'+s))) return
-    return {origin,access,backend:c.backend??api.backend,scopes:requested}
+    return {subject:relay?{...relay.sessionFor(conn).identity,name:conn.account?.label}:undefined,origin:relay?internal:origin,access,backend:c.backend??api.backend,scopes:requested}
   }
   function download() {
     const d=api.download

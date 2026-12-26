@@ -30,13 +30,13 @@ export function webConsumer(policy:Policy,lifetime:AbortSignal,send=approvedRequ
     const account=await identify(bundle,signal)
     return {account,bundle}
   }
-  async function issue(conn:Connection,opts:Parameters<AuthMethod['authorize']>[2]) {
+  async function issue(conn:Connection,opts:Parameters<AuthMethod['authorize']>[2]&{target?:URL}) {
     const active=AbortSignal.any([lifetime,opts.signal??lifetime])
     active.throwIfAborted()
     if(!conn.account?.id||conn.methodId!==linked) deny()
     const c=conn.config
     const original=checkWebBundle(api.account,conn.credentials,conn.account?.id)
-    const backend=select(c).origin===source.origin?undefined:api.fallback!.backend
+    let backend=select(c).origin===source.origin?undefined:api.fallback!.backend
     let bundle=original,current=false
     async function acquire(force:boolean) {
       const replacement=await load(c,active,force,webSubject(original))
@@ -44,9 +44,12 @@ export function webConsumer(policy:Policy,lifetime:AbortSignal,send=approvedRequ
       bundle={...replacement.bundle,resources:{...resources,...replacement.bundle.resources}}
       current=true
     }
-    const refresh=async()=>{bundle=(await renew(bundle,active,opts.persistCredentials,backend)).bundle}
-    if(opts.force || !fresh(c,bundle)) {
-      if(opts.force) try {await acquire(false)} catch(error:any) {
+    const refresh=async()=>{
+      if(api.relay && bundle.clientId!==api.relay.client) return deny()
+      bundle=(await renew(bundle,active,opts.persistCredentials,backend)).bundle
+    }
+    async function refreshBackend() {
+      if(opts.force && !current) try {await acquire(false)} catch(error:any) {
         if(error?.code!=='peer_offline' || active.aborted) throw error
       }
       try {await refresh()} catch(error) {
@@ -56,6 +59,19 @@ export function webConsumer(policy:Policy,lifetime:AbortSignal,send=approvedRequ
           if(!(retry instanceof InteractionRequired)) throw retry
           await acquire(true)
           await refresh()
+        }
+      }
+    }
+    if(opts.force || !fresh(c,bundle)) await refreshBackend()
+    if(api.relay) {
+      const relay=api.relay
+      const required=new Set([relay.exchange.audience,...relay.routes.filter(r=>!r.when || opts.target && r.when.includes(opts.target.pathname)).map(r=>r.audience)])
+      for(let attempt=0;attempt<2;attempt++) for(const value of required) {
+        if(!value) continue
+        backend=value
+        if(opts.force && !attempt || (bundle.resources?.[value]?.expiresAt??0)<=Date.now()+120000) {
+          if(bundle.clientId!==relay.client) return deny()
+          await refreshBackend()
         }
       }
     }
@@ -79,6 +95,7 @@ export function webConsumer(policy:Policy,lifetime:AbortSignal,send=approvedRequ
       applyToken:(req,_conn,t)=>req.headers.set('authorization','Bearer '+t.accessToken)},
     async connect({config,connection}) {
       const {account,bundle}=await load(config,lifetime,false,connection?.methodId===linked?connection.account?.id:undefined)
+      if(api.relay && (bundle.clientId!==api.relay.client || config.envelope!==undefined)) return deny()
       const c={...config,backend:api.backend}
       let session=bundle
       if(!valid(c,bundle)&&api.fallback) {

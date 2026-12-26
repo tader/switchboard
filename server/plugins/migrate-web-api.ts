@@ -1,3 +1,4 @@
+import {profileTransition,profileSnapshot,copyProfile} from './migrate-relay.ts'
 import {readFileSync,lstatSync} from 'node:fs'
 import {join} from 'node:path'
 import {z} from 'zod'
@@ -20,7 +21,7 @@ const sibling=z.strictObject({id:key,digest,path:z.string().min(1),to:z.string()
 export const webTransition=z.strictObject({
   digest,method:z.enum(['oauth','device','authentication-source']),service:key,backend:key,target:z.url(),
   owner:sibling.extend({from:z.string().regex(/^[a-f0-9]{40}$/)}),application:z.boolean(),
-  provider:z.union([sibling,z.literal('peer')]).optional(),shared:z.string().min(1).max(128).optional(),
+  profile:profileTransition.optional(),provider:z.union([sibling,z.literal('peer')]).optional(),shared:z.string().min(1).max(128).optional(),
 })
 function check(value:unknown):asserts value {
   if(!value) throw Error('Incompatible web account transition')
@@ -44,7 +45,7 @@ export function inspectWebApi(pin:{id:string;repo:string;from:string;to:string;w
   const {digest,method,service,backend,target,owner,provider,shared,application}=pin.webApi
   const p=webPolicy(pkg)
   const {api,select,source}=p
-  check(digest===pkg.digest && row.method_id===method && row.account_id && (api.service===service || api.download?.service===service) && api.app?.owner===owner.id)
+  check(digest===pkg.digest && row.method_id===method && row.account_id && (api.service===service || api.download?.service===service) && (api.relay?pin.id:api.app?.owner)===owner.id)
   const parent=approved(pin.repo,owner)
   if(owner.id!==pin.id) {
     check(pkg.dependencies.length===1 && pkg.dependencies[0]===owner.id)
@@ -53,7 +54,8 @@ export function inspectWebApi(pin:{id:string;repo:string;from:string;to:string;w
   } else check(!pkg.dependencies.length && owner.digest===digest && owner.from===pin.from && owner.to===pin.to)
   const cfg=decrypt(row.config_enc)??{}
   const fields=hostFields({id:owner.id,manifest:parent.manifest,source:parent.source})
-  check(fields.length===3)
+  check(api.relay?!!pin.webApi.profile && !application && !shared && method==='authentication-source':!pin.webApi.profile && fields.length===3)
+  let snapshot
   const settings=parent.settings
   if(application) {
     const archive=settings[recoveryKey].at(-1)
@@ -72,6 +74,10 @@ export function inspectWebApi(pin:{id:string;repo:string;from:string;to:string;w
   if(api.mapper || service!==api.service) check(!shared)
   const scope=api.custom?'scopes':'access'
   if(method==='authentication-source') {
+    if(api.relay) {
+      check(!cfg.backend && backend===api.backend)
+      cfg.backend=backend
+    }
     check(provider && cfg.backend===backend && Object.keys(cfg).every(k=>[scope,'authenticationSource','backend'].includes(k)))
     if(api.mapper && !cfg.access && api.access.length===1) cfg.access=api.access[0].value
     const resource=select(cfg)
@@ -80,6 +86,13 @@ export function inspectWebApi(pin:{id:string;repo:string;from:string;to:string;w
     format=accountFormat(source)
     let ref=cfg.authenticationSource
     let bundle=decrypt(row.credentials_enc)
+    if(api.relay && pin.webApi.profile) {
+      const pinProfile=pin.webApi.profile
+      snapshot=profileSnapshot(pinProfile,pin.id,bundle)
+      cfg.envelope=pinProfile.envelope
+      bundle=bundle[cfg.envelope]
+      check(bundle?.clientId===api.relay.client)
+    }
     if(shared) {
       check(!bundle && !ref)
       credential=one("SELECT * FROM credentials WHERE id=? AND user_id=? AND status='ok'",shared,row.user_id)
@@ -120,10 +133,11 @@ export function inspectWebApi(pin:{id:string;repo:string;from:string;to:string;w
     check(cfg.clientId || application)
     cfg.binding=oauthConfig(p,{clientId,secret,tenant},method,cfg).binding
   }
-  const review=sha256(JSON.stringify([pin,pkg.previous,connectionStamp(row),encrypted,parent.row.settings_enc,
+  const review=sha256(JSON.stringify([pin,snapshot,pkg.previous,connectionStamp(row),encrypted,parent.row.settings_enc,
     parent.pkg.previous,credential,providerStamp,cfg,binding]))
   if(apply!==undefined) {
     check(db.isTransaction && apply===review)
+    if(snapshot) copyProfile(snapshot,pkg.identity,row.user_id,row.id)
     if(application) run('UPDATE plugins SET settings_enc=? WHERE id=?',encrypt(settings),owner.id)
     if(credential && credential.format!==format)
       check(run('UPDATE credentials SET format=?,context_enc=?,version=version+1 WHERE id=? AND version=?',

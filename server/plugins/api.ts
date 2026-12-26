@@ -799,7 +799,15 @@ export interface WebApiRoute {
   exact?:true; prefixes:string[]; access?:string[]; read:string[]; write:string[]; send?:string[]; sendPaths?:string[]
 }
 type TransferPattern=(string|{prefix?:string;suffix?:string;owner?:true})[]
+type RelayRequest={path:string;method:'GET'|'POST'|'PUT'|'PATCH'|'DELETE'}
 export interface WebApi {
+  relay?:{
+    client:string;write:string;readPost:string[]
+    exchange:{origin:string;path:string;audience:string;header:string;value:string;result:string[];lifetime:string[]
+      subject:string;subjectPrefix:string;zone:string;server:string[];domain:string;credential:'authentication'|'authorization';prefix:string}
+    routes:(RelayRequest & {origin?:string;audience?:string;readPost?:true;query?:string[];fixed?:Record<string,string>
+      when?:string[];selfPrefix?:string;invoke?:RelayRequest[]})[]
+  }
   mapper?:{
     routes:{path:TransferPattern;action:'read'|'download'|'replace'|'create';fixed?:Record<string,string>;query?:string[]}[]
     write:string[];redirects?:string[]

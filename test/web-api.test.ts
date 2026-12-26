@@ -197,3 +197,74 @@ test('delegated adapter is restricted to fixed routes, owner, verb, query and ac
   assert.equal(await (await invoke('edit')).json(),'sample')
   assert.equal(writes,1)
 })
+
+test('regional API sessions bind the selected user, token audience and operation before worker access',async()=>{
+  const domain='files.api.example.org'
+  const regional='https://west.'+domain
+  const audience=resource.backend
+  const relay={client:'sample',write:'edit',readPost:[],
+    exchange:{origin,path:'/exchange',audience,header:'x-mode',value:'renew',result:['value'],lifetime:['ttl'],
+      subject:'sub',subjectPrefix:'',zone:'zone',server:['endpoint'],domain,credential:'authorization',prefix:'Session '},
+    routes:[{path:'/notes/{id}',method:'GET'},{path:'/notes/{id}',method:'POST',invoke:[{path:'/save',method:'POST'}]}]}
+  const declaration=permissionSchema.parse(make({...webApi,app:undefined,fallback:undefined,relay} as unknown as typeof webApi))
+  const pkg={...setup(),declaration,code:`export default async function(ctx,args) {
+    if(JSON.stringify(args).includes('synthetic-secret')) throw Error()
+    const issue=(url,method='GET')=>ctx.call('relay','request',{url,method})
+    const deny=async result=>{try{await result}catch{return}throw Error()}
+    const path='/notes/one'
+    await deny(issue('https://east.${domain}'+path))
+    await deny(issue(args.origin+path+'?extra=1'))
+    await deny(issue(args.origin+'/notes/%2F'))
+    await deny(issue(args.origin+'/other'))
+    if(args.method==='GET') await deny(issue(args.origin+path,'POST'))
+    const response=await issue(args.origin+path,args.method)
+    await ctx.call('relay','reply',response.data)
+    return {status:200}
+  }`}
+  const identity={tenant:randomUUID(),oid:randomUUID()}
+  const session={identity,format:account.format,clientId:'sample',origin:account.clients[0].origins[0],
+    refreshToken:'synthetic-secret-refresh',accessToken:'synthetic-secret-primary',expiresAt:Date.now()+3600000,scope:'Profile Edit',
+    generation:randomUUID(),resources:{[audience]:{accessToken:'synthetic-secret-alt',expiresAt:Date.now()+3600000,scope:'extra'}}}
+  let endpoint=regional,sub=identity.oid,token='',writes=0,reads=0,exchanges=0
+  const controller=new AbortController()
+  const result=await webApiService('sample','Sample',pkg,controller.signal,{},undefined,
+    async(_g,raw,_signal,method,_body,_cookie,_values,_stream,_upload,_check,headers)=>{
+      if(raw===origin+'/exchange') {
+        exchanges++
+        assert.equal(method,'POST')
+        assert.equal(headers?.authorization,'Bearer synthetic-secret-alt')
+        token='e30.'+Buffer.from(JSON.stringify({sub,realm:identity.tenant})).toString('base64url')+'.fixture'
+        return Response.json({value:token,ttl:3600,zone:'west',endpoint})
+      }
+      if(method==='POST') writes++
+      else reads++
+      assert.equal(raw,regional+'/notes/one')
+      assert.equal(headers?.authorization,'Session '+token)
+      return Response.json({ok:true})
+    })
+  const auth=result.service.authMethods[0]
+  assert.equal(auth.token,undefined)
+  const conn={id:'id',name:'Sample',methodId:auth.id,serviceId:result.service.id,account:{label:'Example',id:identity.tenant+':'+identity.oid},
+    config:{authenticationSource:'source',access:'read'},credentials:session} as Connection
+  async function invoke(method='GET') {
+    const input=req('https://isolated.invalid/save',method)
+    await auth.authorize(input,conn,{})
+    const context={connection:conn.id,user:'test',headers:input.headers,values:conn.config}
+    const response=await result.dispatch(input.url,method,controller.signal,context)
+    await assert.rejects(result.dispatch(input.url,method,controller.signal,context))
+    return response.json()
+  }
+  await assert.rejects(invoke('POST'))
+  assert.equal(exchanges,0)
+  assert.deepEqual(await invoke(),{ok:true})
+  assert.equal(writes,0)
+  conn.config.access='edit'
+  assert.deepEqual(await invoke('POST'),{ok:true})
+  assert.equal(writes,1)
+  endpoint=regional+'.invalid'
+  await assert.rejects(invoke())
+  endpoint=regional
+  sub=randomUUID()
+  await assert.rejects(invoke())
+  assert.equal(reads,1)
+})

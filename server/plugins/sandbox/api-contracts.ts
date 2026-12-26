@@ -9,7 +9,7 @@ import {runIsolated} from './run.ts'
 import {storageFor} from './storage.ts'
 import {apiContractsSchema,type ApiContracts} from './api-contract-policy.ts'
 
-type Account={origin:string,access:string,backend:string,scopes:string[]}
+type Account={subject?:{tenant:string;oid:string;name?:string};origin:string,access:string,backend:string,scopes:string[]}
 type Operation=ApiContracts['operations'][number]
 const failure=z.strictObject({
   contractError:z.enum(['invalid_cursor','not_found','conflict','invalid_request','permission_denied',
@@ -75,7 +75,7 @@ export function apiContracts(policy:ApiContracts,describe:{contracts:string[],co
     const store=storage && storageFor(config.dataDir,identity,user,ctx.connection.id)
     let written=false,retry:string|undefined,attempts=0
     const result=await runIsolated({source:'',bundle,signal,timeoutMs:30000,contractResponse:true,extendedContract:op.extended,
-      args:{...args,account:{connection:sha256(JSON.stringify([identity,ctx.connection.id,ctx.connection.account?.id])),origin:account.origin,access:account.access,backend:account.backend,scopes:account.scopes}},
+      args:{...args,account:{subject:account.subject,connection:account.subject?ctx.connection.id:sha256(JSON.stringify([identity,ctx.connection.id,ctx.connection.account?.id])),origin:account.origin,access:account.access,backend:account.backend,scopes:account.scopes}},
       storage:store?async msg=>{await check(signal);return store(msg)}:undefined,
       handlerRequest:async(msg,active)=>{
         const request=contractRequest(op,account.origin,readOnly,msg)
