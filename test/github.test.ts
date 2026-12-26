@@ -1733,3 +1733,50 @@ for(const tenant of [false,true]) test('linked worker uses the owner session thr
     await gh.uninstall(source);
   } finally {commit=old;}
 });
+
+test('request workers can protect pending records with a read-only disconnect check',async()=>{
+  const gh=await import('../server/plugins/github.ts');
+  const {createUser}=await import('../server/users.ts');
+  const {startConnect,deleteConnection}=await import('../server/connections.ts');
+  const {disconnecting}=await import('../server/plugins/sandbox/local.ts');
+  const {execute}=await import('../server/proxy.ts');
+  const user=createUser('guard-owner','admin');
+  const old=commit, id='guarded-worker';
+  const permissions={version:1,required:[{type:'storage'},{type:'network.http',rules:[
+    {origin:'https://example.invalid',path:'/records',handler:'request',methods:['GET'],incoming:['GET','POST']},
+  ]}]};
+  commit='dd943';
+  versions[commit]=await tarball('guarded',{
+    'plugins/hello/plugin.json':JSON.stringify({name:'Guarded records',id,version:'1.0.0',permissions}),
+    'plugins/hello/index.ts':`export default async ({storage},{action,method,body})=>{
+      if (action==='describe') return {name:'Guarded records',protectDisconnect:true}
+      const db=storage.persistent
+      if (action==='canDisconnect') {
+        if (await db.delete('pending').then(()=>true,()=>false)) throw Error('Guard must be read only')
+        return (await db.get('pending'))===null
+      }
+      if (method==='POST') {
+        if (body.pending) await db.set('pending','yes')
+        else await db.delete('pending')
+      }
+      return {pending:await db.get('pending')}
+    }`,
+  });
+  try {
+    const plan=await gh.previewInstall({repo:'owner/repo',path:'plugins/hello'});
+    await gh.applyPlan(plan.planId,{},[{id,features:[]}]);
+    const opened=await startConnect(user,{service:id,config:{}});
+    if (opened.status!=='connected') assert.fail('Expected a new connection');
+    const key=opened.connection.id;
+    const set=(pending:boolean)=>execute(user,key,{method:'POST',url:'/record',body:JSON.stringify({pending})});
+    assert.deepEqual(await (await set(true)).response.json(),{pending:'yes'});
+    await assert.rejects(deleteConnection(user.id,key),/Resolve pending/);
+    disconnecting.add(key);
+    try { await assert.rejects(set(false),/Disconnect in progress/) }
+    finally {disconnecting.delete(key)}
+    await assert.rejects(deleteConnection(user.id,key),/Resolve pending/);
+    await set(false);
+    await deleteConnection(user.id,key);
+    await gh.uninstall(id);
+  } finally {commit=old;}
+});

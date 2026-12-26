@@ -88,6 +88,15 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     return parsed.origin
   }
   let manager:ReturnType<typeof backgroundPrograms>|undefined
+  const guardedStore = (scope:Scope,signal?:AbortSignal)=>{
+    const store=storageFor(config.dataDir,pkg.identity,scope.user,scope.connection)
+    return (message:unknown)=>{
+      lifetime.signal.throwIfAborted()
+      signal?.throwIfAborted()
+      if (disconnecting.has(scope.connection)) throw forbidden('Disconnect in progress')
+      return store(message)
+    }
+  }
   const describe = {action:'describe'}
   const invoke = (args:object, signal?:AbortSignal, target?:string, scope?:Scope, method='GET', features:string[]=[], grants:Grant[]=[]) => runIsolated({
     // The first worker after unpacking a runtime can incur native translation costs.
@@ -101,7 +110,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
       return call(operation,input,signal)
     },
     resources:scope && grants.some(g=>g.type==='program'||g.type==='filesystem') ? resources(config.dataDir,p.id,resourceSource,grants,scope.user,scope.values ?? {},manager ? {connection:scope.connection,manager} : undefined) : undefined,
-    storage:scope && grants.some(g => g.type === 'storage') ? storageFor(config.dataDir,pkg.identity,scope.user,scope.connection) : undefined,
+    storage:scope && grants.some(g => g.type === 'storage') ? guardedStore(scope,signal) : undefined,
     source:pkg.code, bundle:pkg.bundle, args:{...args, features, target,
       ...(scope?.linked?.worker?{linked:{origin:scope.linked.worker.origin,account:scope.linked.worker.account}}:{})},
     secrets:scope ? Object.fromEntries(secretNames.flatMap(name=>{
@@ -139,7 +148,10 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     cancellation.set(instance,cancel)
     return instance
   }
-  if ((info.initializeStorage || info.protectDisconnect) && !info.localOperations.length) throw forbidden('Missing local operations')
+  if (info.initializeStorage && !info.localOperations.length) throw forbidden('Missing local operations')
+  if (info.protectDisconnect && !info.localOperations.length &&
+      (!pkg.declaration.required.some(g=>g.type==='storage') || !rules.some(r=>r.handler==='request')))
+    throw forbidden('A disconnect guard requires local operations or a worker with required storage')
   if (info.localOperations.length && (!pkg.declaration.required.some(g=>g.type==='storage') ||
       grants.some(g=>g.type!=='storage') || info.helperOnly || info.contracts.length || info.helpers.length))
     throw forbidden('Local operations require a storage-only plugin')
@@ -374,7 +386,9 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
   if (info.protectDisconnect) deletionGuards.set(service,async (user,conn,storageKey)=>{
     const allowed=await localHandler('disconnect',{action:'canDisconnect',storageKey},true,
       user,conn.id,conn.methodId,conn.config,undefined,lifetime.signal,()=>lifetime.signal.throwIfAborted())
-    if (allowed!==true) throw forbidden('Empty the local data in the connection view before disconnecting')
+    if (allowed!==true) throw forbidden(info.localOperations.length
+      ? 'Empty the local data in the connection view before disconnecting'
+      : 'Resolve pending operations before disconnecting')
   })
   if (watch) liveReceivers.set(service,conn=>!lifetime.signal.aborted &&
     !!approvedWatch(conn,sourceBinding,selectedGrants(pkg.declaration,enabled(conn.config))))
@@ -404,6 +418,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
   if (grants.some(g=>g.type==='program' && g.background)) manager=backgroundPrograms()
   localDispatch.set(service,async (url,method,signal,scope) => {
     if (info.localOperations.length) throw forbidden('Use local operations')
+    if (scope && disconnecting.has(scope.connection)) throw forbidden('Disconnect in progress')
     if (url.origin !== origin || !['GET','HEAD','POST','PUT','PATCH','DELETE'].includes(method)) throw forbidden('Unsupported isolated operation')
     if (scope?.sharedToken!==undefined) {
       if (!reusable) throw forbidden('Credential sharing unavailable')

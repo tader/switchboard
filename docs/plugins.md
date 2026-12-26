@@ -83,7 +83,7 @@ For new connections, set `initializeStorage: true` in the description to prepare
 
 The worker receives `action: "local"`, `operation`, `input`, a binding-specific `storageKey`, a `callerKey` and, when applicable, a `callerRoleKey`. Check document permissions against those host-supplied keys on every operation. Removing a connection from a token’s scope retires its individual key for that connection. A read-only operation can read storage only. Return `{status: 200, data}` or `{status: 201, data}` on success. Errors use status 400, 403, 404, 409, 413 or 422 and a short lowercase `code` with optional underscores.
 
-Owner views also receive `storageKey`, `clients` and `clientRoles`. These lists use connection-specific keys and pseudonyms. If the description includes `protectDisconnect: true`, the active service receives a read-only `canDisconnect` action before disconnection. Return the boolean `true` only when it is safe to disconnect. This check depends on the active plugin and does not replace backups.
+Owner views also receive `storageKey`, `clients` and `clientRoles`. These lists use connection-specific keys and pseudonyms. If the description includes `protectDisconnect: true`, the active service receives a read-only `canDisconnect` action before disconnection. Return the boolean `true` only when it is safe to disconnect. A request worker with required storage may also set `protectDisconnect: true` to protect pending operations. Its disconnect check has read-only access to the connection’s storage, with no network access. The host rejects concurrent dispatch and storage updates during this check. This check depends on the active plugin and does not replace backups.
 
 ### Migrate a local connection offline
 
