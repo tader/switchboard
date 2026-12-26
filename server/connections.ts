@@ -1,3 +1,4 @@
+import { bridgeOwners } from './plugins/sandbox/program-bridge.ts';
 import { connectionBindings, localOperations, deletionGuards, disconnecting, localInitializers } from './plugins/sandbox/local.ts';
 import { bindingStorageKey } from './local-clients.ts';
 import { assertOriginActive, originKey, requestOrigin } from './request-origin.ts';
@@ -547,6 +548,7 @@ export async function startConnect(
   const flowId = randomToken(24);
   const browserProfile = method.browserProfile ? await reserveBrowserProfile(user.id, plugins.services.get(service.id)!.pluginId, flowId, existingRow?.browser_profile_id, input.browserProfileId, input.browserProfileName) : undefined;
   const args: ConnectArgs = { browserProfile, config: cfg, callbackUrl: redirectUri ?? callbackUrl(), state: flowId, connection: existing };
+  bridgeOwners.set(args,user.id);
   const reuseOnly = cfg.__credentialRequest?.reuseOnly;
   let step: ConnectStep | undefined;
   try {

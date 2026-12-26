@@ -35,6 +35,7 @@ import { bindViews } from './views.ts'
 import { isolatedViews } from '../../view-schema.ts'
 import { sharedBearer } from './shared-bearer.ts'
 import type { Upload } from './upload.ts'
+import { bridgeService } from './program-bridge.ts'
 import { fixedService } from './fixed-command.ts'
 import { forwardStream } from './stream.ts'
 import { runIsolated, streamResult } from './run.ts'
@@ -151,6 +152,16 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     contracts:z.array(z.string().max(128)).max(128).default([]),
     helperOnly:z.boolean().default(false),
   }).parse(await invoke(describe))
+  if (grants[0]?.type==='program' && grants[0].bridge) {
+    if (pkg.dependencies.length) throw forbidden('A local bridge must be independent')
+    const {service,bound,dispatch}=bridgeService(config.dataDir,p.id,info.name,resourceSource,pkg,lifetime.signal)
+    connectionBindings.set(service,bound)
+    localDispatch.set(service,dispatch)
+    const cancel=()=>lifetime.abort()
+    const instance={services:[service],dispose:async()=>cancel()}
+    cancellation.set(instance,cancel)
+    return instance
+  }
   if (grants[0]?.type==='program' && grants[0].fixedCommand) {
     if (pkg.dependencies.length) throw forbidden('A fixed command must be independent')
     const {service,bound,dispatch}=fixedService(config.dataDir,p.id,info.name,resourceSource,sourceBinding,grants[0],lifetime.signal)

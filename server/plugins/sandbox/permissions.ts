@@ -209,7 +209,7 @@ const grant = z.discriminatedUnion('type', [
     new Set([g.sessionCookie,...g.sessionCheck.extraCookies??[]]).size===1+(g.sessionCheck.extraCookies?.length??0)))
     .refine(g=>!g.oidc || (!g.sessionCookie && !!g.complete && g.mode==='interactive')),
   z.strictObject({ type:z.literal('secrets.read'), name:key }),
-  z.strictObject({ type:z.literal('program'), name:key, repository:z.string().regex(/^[\w.-]+\/[\w.-]+$/), actions:list(key), workflow:z.strictObject({base:z.string().regex(/^\/[a-z][a-z0-9-]{0,63}$/)}).optional(), fixedCommand:z.literal(true).optional(), background:z.boolean().default(false) }),
+  z.strictObject({ type:z.literal('program'), name:key, repository:z.string().regex(/^[\w.-]+\/[\w.-]+$/), actions:list(key), workflow:z.strictObject({base:z.string().regex(/^\/[a-z][a-z0-9-]{0,63}$/)}).optional(), fixedCommand:z.literal(true).optional(), bridge:z.strictObject({account:z.literal(true).optional()}).optional(), background:z.boolean().default(false) }),
 ])
 export const tenantTemplate='https://tenant.invalid'
 export const tenantOrigins=z.array(origin.refine(raw=>raw.startsWith('https://') &&
@@ -230,6 +230,14 @@ export const permissionSchema = z.strictObject({
 }).refine(value => new Set(value.optional.map(o => o.feature)).size === value.optional.length)
   .refine(value=>{
     const all=[...value.required,...value.optional.flatMap(o=>o.grants)]
+    if (all.some(g=>g.type==='program' && g.bridge)) {
+      const [base]=value.required
+      return value.required.length===1 && base.type==='program' && !!base.bridge && !value.tenant &&
+        base.actions[0]==='read' && value.optional.every(o=>o.grants.length===1) &&
+        all.every(g=>g.type==='program' && g.name===base.name && g.repository===base.repository &&
+          !g.workflow && !g.background && !g.fixedCommand && !!g.bridge && JSON.stringify(g.bridge)===JSON.stringify(base.bridge) &&
+          g.actions.length===1 && (g===base || g.actions[0]==='write' || g.actions[0]==='send'))
+    }
     if (all.some(g=>g.type==='program' && g.fixedCommand)) {
       const [program]=value.required
       return all.length===1 && program?.type==='program' && !program.workflow && !program.background &&
@@ -420,7 +428,7 @@ export function covers(previous:Grant[], next:Grant): boolean {
         (old.mode === 'read-write' || next.mode === 'read')
       case 'browser': return old.type === next.type && next.mode === old.mode && next.start === old.start && old.complete === next.complete && old.sessionCookie === next.sessionCookie && JSON.stringify(old.sessionQuery)===JSON.stringify(next.sessionQuery) && JSON.stringify(old.operation)===JSON.stringify(next.operation) && JSON.stringify(old.sessionCheck)===JSON.stringify(next.sessionCheck) && JSON.stringify(old.oidc)===JSON.stringify(next.oidc)
       case 'program': return old.type === next.type && next.name === old.name &&
-        JSON.stringify(next.workflow)===JSON.stringify(old.workflow) && next.fixedCommand === old.fixedCommand && next.repository === old.repository && next.background === old.background && subset(next.actions, old.actions)
+        JSON.stringify(next.workflow)===JSON.stringify(old.workflow) && JSON.stringify(next.bridge)===JSON.stringify(old.bridge) && next.fixedCommand === old.fixedCommand && next.repository === old.repository && next.background === old.background && subset(next.actions, old.actions)
       case 'secrets.read': return old.type === next.type && next.name === old.name
       default: return old.type === next.type
     }

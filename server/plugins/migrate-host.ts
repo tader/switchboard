@@ -1,4 +1,5 @@
 import { binding as routeBinding, sameRoute, shareField } from './sandbox/session-link.ts';
+import { bridgeService } from './sandbox/program-bridge.ts';
 import { fixedService } from './sandbox/fixed-command.ts';
 import { profiles } from './sandbox/host-profile.ts';
 import { adapterPolicy } from './sandbox/auth-adapter.ts';
@@ -57,6 +58,10 @@ const policy = z.union([
     provider:z.string().regex(/^[a-z][a-z0-9-]{0,63}$/), providerPath:z.string().min(1),
     providerDigest:sessionPin.shape.digest, reference:name, pagePath:z.string().min(2).max(512).optional(),
     access:name, features:z.array(name).max(32),
+  })}),
+  transition.extend({bridge:z.strictObject({
+    digest:sessionPin.shape.digest, method:name, sha256:sessionPin.shape.digest,
+    localId:z.string().min(1).max(128).optional(),
   })}),
   transition.extend({fixedCommand:z.strictObject({
     digest:sessionPin.shape.digest, method:name, enabledBy:name, field:name, sha256:sessionPin.shape.digest,
@@ -330,6 +335,40 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
     }
     return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,origin,pagePath,
       provider,providerConnection:parent.id,access,features,rules,review};
+  }
+  if ('bridge' in pin) {
+    const {digest,method,sha256:hash,localId}=pin.bridge;
+    const [grant]=pkg.declaration.required;
+    check(grant.type==='program' && grant.bridge && !pkg.dependencies.length &&
+      digest===pkg.digest && row.method_id===method && row.account_id);
+    const previous=decrypt(row.credentials_enc);
+    const original=decrypt(row.config_enc)??{};
+    check(typeof previous?.token==='string' && /^[A-Za-z0-9_-]{43}$/.test(previous.token) &&
+      Object.keys(previous).every(k=>k==='token'||k==='scope'));
+    const next=bridgeService(config.dataDir,pin.id,manifest.name,pin.repo+'/'+pin.path,pkg,new AbortController().signal);
+    const entry=next.approved(row.user_id,['read']);
+    check(entry.sha256===hash);
+    const scope=previous.scope??{local:true};
+    const values:Record<string,string>={};
+    if (grant.bridge.account) {
+      check(!localId && scope.accountId===row.account_id && typeof scope.email==='string' &&
+        Object.keys(scope).every(key=>key==='accountId' || key==='email') &&
+        Object.keys(original).every(key=>key==='email' && typeof original.email==='string' &&
+          original.email.trim().toLowerCase()===scope.email.toLowerCase()));
+      values.account=scope.email;
+    } else {
+      check(localId===row.account_id && scope.local===true && Object.keys(scope).length===1 && !Object.keys(original).length);
+    }
+    const session={binding:next.binding,scope,subject:row.account_id,stamp:sha256(JSON.stringify([entry.directory,entry.sha256]))};
+    const review=sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc,next.method,entry]));
+    if (apply!==undefined) {
+      check(db.isTransaction && apply===review);
+      const recovery={config:row.config_enc,credentials:row.credentials_enc};
+      check(run(`UPDATE connections SET method_id=?,config_enc=?,credentials_enc=?,policy_identity_enc=NULL,updated_at=?
+        WHERE id=? AND binding_revision=? AND method_id=?`,
+        next.method,encrypt(values),encrypt({session,recovery}),Date.now(),id,row.binding_revision,method).changes===1);
+    }
+    return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,hash,review,actions:['read']};
   }
   if ('fixedCommand' in pin) {
     const {digest,method,enabledBy,field,sha256:hash}=pin.fixedCommand;

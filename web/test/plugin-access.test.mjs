@@ -36,6 +36,11 @@ test('review renders distinct browser, program, API and unrestricted warnings', 
   const program = render({ type: 'program', name: 'sample', repository: 'example/tool', actions: ['inspect'] });
   for (const phrase of ['example/tool', 'inspect', 'server account', 'Separate host approval', 'after revocation'])
     assert.ok(program.includes(phrase));
+  const fixed=render({type:'program',name:'sample',repository:'example/tool',fixedCommand:true,actions:['run']});
+  assert.ok(fixed.includes('exact command') && fixed.includes('server account'));
+  const bridge=render({type:'program',name:'sample',repository:'example/tool',bridge:{},actions:['write']});
+  for (const phrase of ['write','external program sample','full permissions','approve its files','survive revocation'])
+    assert.ok(bridge.includes(phrase),phrase);
   const flow = render({type:'program',name:'sample',repository:'example/tool',workflow:{base:'/drafts'},background:true,actions:['preview','commit','cancel']});
   for (const phrase of ['Transfer approved browser lookup cookies','/drafts/{id}/preview','five-minute','exact preview'])
     assert.ok(flow.includes(phrase),phrase);

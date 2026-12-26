@@ -473,6 +473,18 @@ A host-only service declares exactly one required `program` with `fixedCommand: 
 
 To migrate a previously enabled connection offline, add a `fixedCommand` section with the approved package `digest`, original `method`, old boolean setting name in `enabledBy`, original credential field name in `field`, and the approved command digest in `sha256`. Never include the command in review files. A separate local policy decision must already match the original owner.
 
+#### Local program bridges
+
+A `program` with `bridge: {}` and `actions: ["read"]` declares a local service. Use `bridge: {"account":true}` for a service that requires an account name. Keep a single required program and no dependencies. Declare `["write"]` and `["send"]` separately as optional features of the same program. A connection owner must enable those actions, even when installation permits them.
+
+**The external program has the full privileges of the server account.** Review the entry point, all imported modules and native helpers independently. They must enforce the action list, validate account scope and interpret requests only as data. Use a protected, dedicated directory with `entry.mjs`, its local files and at most one `lib` subdirectory. Do not rely on an external module tree or use links. Protect parent directories and the resource policy from replacement.
+
+Add an entry to `bridges` in the resource file with the exact `plugin`, `source`, `user`, grant `name`, `repository`, permitted `actions`, canonical absolute `directory`, lowercase `sha256` and `allowUnrestrictedProcess: true`. The digest covers a compact JSON array of pairs of relative file names and lowercase SHA-256 file digests, in sorted depth-first directory order. The host checks it before and after each invocation. Reconnect after reviewing any change to the files or location.
+
+Switchboard runs the local module with its Node runtime, passes the persistent plugin data directory as an argument and sends one JSON object on standard input. A connect request includes `operation: "connect"`, any account name and approved actions. Return status 200 and a body containing `account` with ID and label and a `scope` object. Other requests use `operation: "request"`, `method`, `path`, any JSON body, saved scope and actions. Return a JSON object with `status` and `body`. Only the host and local program handle connection data. Removing approval interrupts pending work. Check the result of a mutation in the local application before retrying.
+
+For compatible local connections, the offline migration file’s `bridge` section pins the new package `digest`, original `method` and bridge `sha256`. Include `localId` for a single local account. Named accounts require a matching stored account ID and email. Migration keeps a recovery copy and enables reads only. Reconnect to approve optional actions.
+
 #### External programs
 
 **External programs run with the server account’s permissions.** They can bypass the plugin’s network and file restrictions. A foreground `program` grant lists a name, repository and actions. Each matching host entry also needs `name`, `repository`, `action`, an absolute executable `path`, its independently verified lowercase `sha256`, fixed `args` and `allowUnrestrictedProcess` set to true. Provision the executable locally. Switchboard checks the bytes before launching a temporary copy. `ctx.program.run(name, action)` returns standard output. There is no shell argument field. Use only a trusted, standalone executable that can finish within four seconds.

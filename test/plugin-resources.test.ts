@@ -288,7 +288,7 @@ test('Windows refuses folder grants even with matching writable host policy',{sk
   mkdirSync(folder)
   const grants=[{type:'filesystem',root:'docs',mode:'read-write',listing:true,clientCreate:true,clientModify:true} as const]
   assert.equal(executable(grants[0]),false)
-  const config={commands:[],programs:[],folders:[{plugin:'sample',source:'manual',user:'one',root:'docs',alias:'shared',
+  const config={bridges:[],commands:[],programs:[],folders:[{plugin:'sample',source:'manual',user:'one',root:'docs',alias:'shared',
     path:folder,writable:true,listing:true as const,clientCreate:true as const,clientModify:true as const}]}
   for(const op of ['read','create','list','clientCreate','clientModify'] as const) {
     assert.throws(()=>approvedFolder(config,join(root,'data'),'sample','manual',grants,'one',{folder_docs:'shared'},'docs',op),/Folder denied/)
