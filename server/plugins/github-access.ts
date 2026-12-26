@@ -20,6 +20,11 @@ export interface GithubContext {
   preferredConnectionId?: string;
   /** Internal operation scope, never accepted from HTTP request data. */
   installation?: boolean;
+  /** Shared only within one administrator's check or install plan. */
+  batch?: {
+    limits: Map<string, { status: number; headers: Headers; until: number }>;
+    releases: Map<string, Promise<PluginRelease[]>>;
+  };
 }
 interface Credential { connectionId?: string; configured?: boolean; peer?: boolean }
 
@@ -83,7 +88,37 @@ function credentials(ctx: GithubContext): Credential[] {
   return [{}, ...(config.githubToken ? [{ configured: true }] : []), ...connections.map((c) => ({ connectionId: c.id, peer: !!c.peer }))];
 }
 
+function limited(res: Response) {
+  return res.status === 429 || res.status === 403 && (res.headers.get('x-ratelimit-remaining') === '0' || res.headers.has('retry-after'));
+}
+
+function retryTime(res: Response) {
+  const after = res.headers.get('retry-after');
+  const reset = res.headers.get('x-ratelimit-remaining') === '0' ? Number(res.headers.get('x-ratelimit-reset')) * 1000 : 0;
+  const delay = after && /^\d+$/.test(after) ? Date.now() + Number(after) * 1000 : Date.parse(after ?? '');
+  const time = Math.max(reset || 0, delay || 0);
+  return time > Date.now() && time <= 8.64e15 ? time : undefined;
+}
+
 async function request(url: string, accept: string, credential: Credential, ctx: GithubContext, fresh = false): Promise<Response> {
+  const key = credential.connectionId ? 'connection:' + credential.connectionId : credential.configured ? 'configured' : 'anonymous';
+  const previous = ctx.batch?.limits.get(key);
+  if (previous && previous.until > Date.now()) return new Response(null, { status: previous.status, headers: previous.headers });
+  const response = await sendRequest(url, accept, credential, ctx, fresh);
+  if (ctx.batch && limited(response)) {
+    const headers = new Headers();
+    for (const name of ['x-ratelimit-remaining', 'x-ratelimit-reset', 'retry-after']) {
+      const value = response.headers.get(name);
+      if (value !== null) headers.set(name, value);
+    }
+    const until = retryTime(response) ?? Date.now() + 60_000;
+    if (headers.has('retry-after')) headers.set('retry-after', new Date(until).toUTCString());
+    ctx.batch.limits.set(key, { status: response.status, headers, until });
+  }
+  return response;
+}
+
+async function sendRequest(url: string, accept: string, credential: Credential, ctx: GithubContext, fresh = false): Promise<Response> {
   const headers: Record<string, string> = { accept, 'user-agent': 'switchboard', 'x-github-api-version': '2022-11-28' };
   if (fresh) headers['cache-control'] = 'no-cache';
   if (credential.connectionId) {
@@ -93,9 +128,8 @@ async function request(url: string, accept: string, credential: Credential, ctx:
   try {
     const options: RequestInit = { headers, redirect: 'manual', signal: AbortSignal.timeout(fresh ? 10_000 : 120_000), ...(fresh ? { cache: 'no-store' as const } : {}) };
     const response = await fetch(url, options);
-    const limited = response.status === 429 || response.status === 403 && (response.headers.get('x-ratelimit-remaining') === '0' || response.headers.has('retry-after'));
     const target = new URL(url);
-    if (!credential.configured && ctx.installation && config.pluginInstallGithubToken && limited
+    if (!credential.configured && ctx.installation && config.pluginInstallGithubToken && limited(response)
         && target.origin === 'https://api.github.com' && !target.username && !target.password) {
       await response.body?.cancel();
       return await fetch(url, { ...options, headers: { ...headers, authorization: `Bearer ${config.pluginInstallGithubToken}` } });
@@ -110,8 +144,9 @@ async function githubError(res: Response, repo: string): Promise<Error> {
   if (res.status === 404) return badRequest(`Repository or ref ${repo} was not found or is inaccessible. Check the ref, GitHub connection and repository permissions.`);
   if (res.status === 401) return badRequest('GitHub rejected the credentials; reconnect the account');
   if (res.status === 403 || res.status === 429) {
-    const limited = res.status === 429 || res.headers.get('x-ratelimit-remaining') === '0' || res.headers.has('retry-after');
-    return badRequest(limited ? 'GitHub rate limit reached; try again later or choose another GitHub connection' : 'GitHub denied access; check repository permissions and organization authorization');
+    if (!limited(res)) return badRequest('GitHub denied access; check repository permissions and organization authorization');
+    const retry = retryTime(res);
+    return badRequest(retry ? `GitHub rate limit reached; try again after ${new Date(retry).toUTCString()}` : 'GitHub rate limit reached; try again later or choose another GitHub connection');
   }
   return badRequest(`GitHub responded ${res.status}; try again later`);
 }
@@ -168,37 +203,45 @@ export interface PluginRelease { tag: string; name: string; prerelease: boolean;
 
 /** Published releases only; never infer a release from a branch or an unassociated tag. */
 export async function repositoryReleases(input: RepoRef, ctx: GithubContext = {}): Promise<PluginRelease[]> {
+  const key = JSON.stringify([input.repo, ctx.githubConnectionId, ctx.preferredConnectionId]);
+  const pending = ctx.batch?.releases.get(key) ?? fetchReleases(input.repo, ctx);
+  ctx.batch?.releases.set(key, pending);
+  const releases = await pending;
+  // release-please supports both repository-wide v1.2.3 and component-v1.2.3 tags.
+  const component = input.path?.split('/').at(-1);
+  const scoped = component ? releases.filter((r) => r.tag.startsWith(`${component}-v`)) : [];
+  const result = scoped.length ? scoped : releases.filter((r) => !/^[a-z][a-z0-9-]*-v\d/.test(r.tag));
+  return result;
+}
+
+async function fetchReleases(repo: string, ctx: GithubContext): Promise<PluginRelease[]> {
   let error: Error | undefined;
   for (const credential of credentials(ctx)) {
     const releases: PluginRelease[] = [];
     let denied = false;
     for (let page = 1; ; page++) {
       let res: Response;
-      try { res = await request(`https://api.github.com/repos/${input.repo}/releases?per_page=100&page=${page}`, 'application/vnd.github+json', credential, ctx); }
+      try { res = await request(`https://api.github.com/repos/${repo}/releases?per_page=100&page=${page}`, 'application/vnd.github+json', credential, ctx); }
       catch (e) {
         if (retryCredential(e, credential, ctx)) { error = e; denied = true; break; }
         throw e;
       }
       if (!res.ok) {
         const retry = accessFailure(res);
-        error = await githubError(res, input.repo);
+        error = await githubError(res, repo);
         if (!retry) throw error;
         denied = true; break;
       }
       const items = await res.json();
       if (!Array.isArray(items)) throw badRequest('GitHub returned an invalid release list');
       for (const r of items) if (!r.draft && r.published_at && typeof r.tag_name === 'string') {
-        releases.push({ tag: r.tag_name, name: r.name || r.tag_name, prerelease: !!r.prerelease, publishedAt: r.published_at, url: `https://github.com/${input.repo}/releases/tag/${encodeURIComponent(r.tag_name)}` });
+        releases.push({ tag: r.tag_name, name: r.name || r.tag_name, prerelease: !!r.prerelease, publishedAt: r.published_at, url: `https://github.com/${repo}/releases/tag/${encodeURIComponent(r.tag_name)}` });
       }
       if (items.length < 100) break;
       if (page === 100) throw badRequest('Too many releases to list; choose a repository with fewer releases');
     }
     if (denied) continue;
-    // release-please supports both repository-wide v1.2.3 and component-v1.2.3 tags.
-    const component = input.path?.split('/').at(-1);
-    const scoped = component ? releases.filter((r) => r.tag.startsWith(`${component}-v`)) : [];
-    const result = scoped.length ? scoped : releases.filter((r) => !/^[a-z][a-z0-9-]*-v\d/.test(r.tag));
-    return result;
+    return releases;
   }
   throw error ?? badRequest('No usable GitHub credentials');
 }

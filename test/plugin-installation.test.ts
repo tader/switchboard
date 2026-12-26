@@ -773,3 +773,37 @@ async function installReviewed(...args:Parameters<typeof import('../server/plugi
   const plan = await github.previewInstall(...args);
   return (await github.applyPlan(plan.planId,args[1],fixtureApprovals(plan))).ids;
 }
+
+test('one update check shares release pages and stops retrying exhausted credentials', async () => {
+  const gh = await import('../server/plugins/github.ts');
+  const repo = 'owner/shared-pages';
+  const sha = await fixture(repo, [{ id: 'page-one' }, { id: 'page-two' }]);
+  await installReviewed({ repo });
+  const spec = repos.get(repo)!;
+  spec.releases = ['page-one', 'page-two'].map(id => ({ tag_name: id + '-v2', published_at: '2026-02-01T00:00:00Z' }));
+  spec.refs.set('page-one-v2', sha);
+  spec.refs.set('page-two-v2', 'f'.repeat(40));
+  try {
+    catalogResponse = (_, auth) => auth ? undefined : new Response(null, { status: 403, headers: { 'x-ratelimit-remaining': '0' } });
+    seen.length = 0;
+    const checks = await gh.checkUpdates({ user: bob });
+    assert.equal(checks.find(r => r.id === 'page-one')?.latest, sha);
+    assert.equal(checks.find(r => r.id === 'page-two')?.latest, 'f'.repeat(40));
+    assert.equal(seen.filter(r => !r.authorization).length, 1);
+    assert.equal(seen.filter(r => r.url.includes('/shared-pages/releases?') && r.authorization === 'Bearer bob-good').length, 1);
+
+    await fixture('owner/install-limited', [{ id: 'install-limited' }]);
+    seen.length = 0;
+    await gh.previewInstall({ repo: 'owner/install-limited' }, { user: bob });
+    assert.equal(seen.filter(r => !r.authorization).length, 1);
+    assert(seen.some(r => r.url.includes('/tarball/') && r.authorization === 'Bearer bob-good'));
+
+    catalogResponse = () => new Response(null, { status: 429, headers: { 'retry-after': '120' } });
+    seen.length = 0;
+    const denied = await gh.checkUpdates({ user: bob, githubConnectionId: bobToken });
+    assert.equal(seen.length, 1);
+    assert.match(denied.find(r => r.id === 'page-one')?.error, /rate limit reached; try again after .*GMT/);
+    catalogResponse = undefined;
+    assert.equal((await gh.checkUpdates({ user: bob })).find(r => r.id === 'page-one')?.latest, sha);
+  } finally { catalogResponse = undefined; }
+});
