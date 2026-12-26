@@ -1,0 +1,111 @@
+// Offline only. The operator supplies an independently reviewed transition file.
+// Never read migration policy from a plugin, a catalog, or a request.
+import { readFileSync, lstatSync } from 'node:fs';
+import { join } from 'node:path';
+import { z } from 'zod';
+import { config } from '../config.ts';
+import { db, one, openCurrentDb, run } from '../db.ts';
+import { initKey, encrypt, decrypt, sha256 } from '../crypto.ts';
+import { lockInstance } from '../updates/instance-lock.ts';
+import { isolatedPackage } from './sandbox/approval.ts';
+import { hostFields, hostService } from './sandbox/host-api.ts';
+import { validateManifest } from './manager.ts';
+import { connectionStamp, recoveryKey } from './upgrade-settings.ts';
+
+const commit = z.string().regex(/^[0-9a-f]{40}$/);
+const policy = z.strictObject({
+  id: z.string().regex(/^[a-z][a-z0-9-]{0,63}$/), repo: z.string(), path: z.string(),
+  from: commit, to: commit, permissions: z.unknown(),
+  methods: z.array(z.enum(['token', 'oauth', 'device', 'app'])).min(1),
+});
+function check(condition: unknown): asserts condition {
+  if (!condition) throw Error('Incompatible migration');
+}
+
+export async function inspectHost(input: unknown, id: string, apply?: string) {
+  const pin = policy.parse(input);
+  const installed = one('SELECT source,settings_enc FROM plugins WHERE id=? AND enabled=1', pin.id);
+  const source = JSON.parse(installed.source);
+  check(source.type === 'github' && source.repo.toLowerCase() === pin.repo && source.path === pin.path && source.commit === pin.to);
+  const dir = join(config.dataDir, 'plugins', pin.id);
+  check(lstatSync(join(config.dataDir, 'plugins')).isDirectory() && lstatSync(dir).isDirectory());
+  const manifest = JSON.parse(readFileSync(join(dir,'plugin.json'),'utf8'));
+  validateManifest(manifest);
+  check(manifest.id === pin.id && JSON.stringify(manifest.permissions) === JSON.stringify(pin.permissions));
+  const pkg = isolatedPackage(dir, manifest, source);
+  check(!pkg.review.requiresReview && pkg.previous?.digest === pkg.digest && !pkg.previous.unrestricted);
+  const grant = pkg.declaration.required[0];
+  check(grant.type === 'network.http' && grant.rules.length === 1);
+  const rule = grant.rules[0];
+  check(rule.hostApi && !rule.hostApi.signIn?.access);
+  const row = one(`SELECT * FROM connections WHERE id=? AND service_id=? AND status='ok'
+    AND peer_id IS NULL AND credential_id IS NULL AND browser_profile_id IS NULL AND kind='http'`, id, pin.id);
+  check(row?.account_id && row.binding_revision && pin.methods.includes(row.method_id));
+  check(!one('SELECT 1 FROM connection_policies WHERE connection_id=?', id));
+  check(!one('SELECT 1 FROM connect_flows WHERE connection_id=?', id));
+  const settings = decrypt(installed.settings_enc);
+  const stamp = connectionStamp(row);
+  const entry = settings[recoveryKey].at(-1);
+  check(entry.source.repo.toLowerCase() === pin.repo && entry.source.path === pin.path && entry.source.commit === pin.from &&
+    entry.destination.commit === pin.to && entry.connections.includes(stamp));
+  const {clientId, clientSecret} = entry.values;
+  const fields = hostFields({id:pin.id, manifest, source});
+  const personal = row.method_id === 'token';
+  if (!personal) {
+    check(fields.length === 2 && typeof clientId === 'string' && clientId.length > 0);
+    for (const [i, value] of [clientId, clientSecret].entries()) {
+      const key = fields[i].key;
+      check(settings[key] === undefined || settings[key] === value);
+      if (value !== undefined) {
+        check(typeof value === 'string' && value.length <= 4096);
+        settings[key] = value;
+      }
+    }
+  }
+  const credentials = decrypt(row.credentials_enc);
+  const cfg = decrypt(row.config_enc) ?? {};
+  check(Object.keys(cfg).every(key => ['scopes','access'].includes(key)));
+  check(typeof (personal ? credentials.token : credentials.accessToken) === 'string');
+  if (!personal) {
+    const scopes = String(credentials.scope ?? cfg.scopes ?? cfg.access ?? '').split(/[ ,]+/).filter(Boolean);
+    check(scopes.every(s => rule.hostApi?.signIn?.scopes.includes(s)));
+    if (cfg.access !== undefined) { cfg.scopes = cfg.access; delete cfg.access; }
+  }
+  const {service} = await hostService(pin.id, manifest.name, rule, sha256(pkg.identity), new AbortController().signal, clientId, clientSecret);
+  const method = service.authMethods.find(m => m.id.startsWith(row.method_id + '-') && !m.unavailable);
+  check(method);
+  const review = sha256(JSON.stringify([pin, pkg.digest, pkg.previous, stamp, installed.settings_enc, method.id]));
+  if (apply !== undefined) {
+    check(db.isTransaction && apply === review);
+    if (!personal) run('UPDATE plugins SET settings_enc=? WHERE id=?', encrypt(settings),pin.id);
+    check(run('UPDATE connections SET method_id=?,config_enc=?,policy_identity_enc=NULL,updated_at=? WHERE id=? AND binding_revision=?',
+      method.id, encrypt(cfg), Date.now(), id, row.binding_revision).changes === 1);
+  }
+  return { plugin: pin.id, method: row.method_id, from: pin.from, to: pin.to, permissions: pin.permissions, review };
+}
+
+if (import.meta.main) {
+  try {
+    const [file,id,flag,code,...extra] = process.argv.slice(2);
+    check(file && id && !extra.length && (flag === undefined || (flag === '--apply' && /^[a-f0-9]{64}$/.test(code))));
+    const pin = JSON.parse(readFileSync(file, 'utf8'));
+    const unlock = lockInstance(config.dataDir);
+    try {
+      check(config.secretKey || lstatSync(join(config.dataDir,'secret.key')).isFile());
+      initKey();
+      openCurrentDb(!code);
+      try {
+        if (code) db.exec('BEGIN IMMEDIATE');
+        const result = await inspectHost(pin,id,code);
+        if (code) db.exec('COMMIT');
+        console.log(code ? 'Connection migrated.' : JSON.stringify(result,null,2));
+      } finally {
+        if (db.isTransaction) db.exec('ROLLBACK');
+        db.close();
+      }
+    } finally { unlock(); }
+  } catch {
+    console.error('Migration stopped. Check the reviewed transition, approved package, independent connection and current review code.');
+    process.exitCode = 1;
+  }
+}
