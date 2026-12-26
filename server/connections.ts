@@ -483,7 +483,11 @@ export async function startConnect(
   const method = methodId ? findMethod(service, methodId) : undefined;
   if (!method) throw badRequest(`Unknown sign-in method "${methodId}"`);
   // Check before reusing secrets, invalidating a live connection or starting a sign-in flow.
-  if (existing) checkReconnect(service, existing);
+  if (existing) {
+    checkReconnect(service, existing);
+    if (findMethod(service,existing.methodId)?.browserProfile?.verifyReconnectAccount && method.id!==existing.methodId)
+      throw badRequest('Reconnect must keep its original browser sign-in method');
+  }
   if (method.ownerBootstrap) {
     // Preflight ships without a provider. Stop before reserving a profile or calling plugin code.
     const { acknowledgementField } = method.ownerBootstrap;
@@ -499,7 +503,9 @@ export async function startConnect(
   if (method.unavailable) throw badRequest(method.unavailable);
   if (method.browserProfile?.freshLocal) {
     if (!entry.localBrowserRequest || requestOrigin.getStore()) throw new HttpError(403, 'Use Switchboard on this device to start browser sign-in');
-    if (existing || input.browserProfileId || input.browserProfileName !== undefined || input.credentialId) {
+    const verifiedReconnect = method.browserProfile.verifyReconnectAccount && existing?.methodId===method.id &&
+      existingRow?.browser_profile_id && existingRow.account_id;
+    if ((existing && !verifiedReconnect) || input.browserProfileId || input.browserProfileName !== undefined || input.credentialId) {
       throw badRequest('This sign-in requires a fresh browser profile');
     }
   }
@@ -522,7 +528,7 @@ export async function startConnect(
   const inputConfig = { ...(input.config ?? {}) };
   if (source) for (const key of JSON.parse(source.config_keys)) if (inputConfig[key] === '' || inputConfig[key] === undefined) delete inputConfig[key];
   const cfg = validateConfig(method, source ? { ...decrypt(source.config_enc), ...importCredential(method, decrypt(source.credentials_enc)), ...inputConfig } : inputConfig, previous);
-  bindSessionLink(user.id, service, cfg, loadConnection);
+  bindSessionLink(user.id, service, cfg, loadConnection, method.id);
   if (source) {
     const candidate = { ...existing, id: existing?.id ?? '', name: existing?.name ?? '', serviceId, methodId: method.id, config: cfg, credentials: importCredential(method, decrypt(source.credentials_enc)) } as Connection;
     assertCompatible(source, candidate, method);
@@ -793,7 +799,9 @@ function storeConnectionUnchecked(user: User, f: FlowInfo, result: Connected): C
     if (plugins.service(f.service.id) !== f.service) throw badRequest('Plugin changed during sign-in. Start again.');
     if (original) checkReconnect(f.service, rowToConnection(original));
   }
-  if (f.connectionId && usesProviderBrowser(f.method)) {
+  if (f.connectionId && f.method.browserProfile?.verifyReconnectAccount && f.method.id!==original?.method_id)
+    throw badRequest('Browser sign-in changed during reconnect');
+  if (f.connectionId && (usesProviderBrowser(f.method) || f.method.browserProfile?.verifyReconnectAccount)) {
     if (!original?.account_id) throw badRequest(missingReconnectIdentity);
     if (account?.id !== original.account_id) throw badRequest(`Choose ${original.account_label ?? original.name} to reconnect.`);
   }

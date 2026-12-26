@@ -1,5 +1,5 @@
 import type { Upload } from './plugins/sandbox/upload.ts';
-import { linkedSession } from './plugins/sandbox/session-link.ts';
+import { linkedSession, renewLinkedSession } from './plugins/sandbox/session-link.ts';
 import { localDispatch } from './plugins/sandbox/instance.ts';
 import { checkResponseTransport, canStream } from './public-transport.ts';
 import { observeOutput, type OutputSecret } from './activity-output.ts';
@@ -358,8 +358,16 @@ async function executeLoaded(loaded: ReturnType<typeof loadConnection>, user: Us
     let response: Response;
     try {
       const isolated = localDispatch.get(service);
+      if (isolated && authorized.config.browserConnection) {
+        await withLock(authorized.config.browserConnection,async()=>{
+          beforeSend?.()
+          await renewLinkedSession(user.id,service,authorized,loadConnection,method,
+            signal ?? AbortSignal.timeout(30_000),saveCredentials)
+        })
+        beforeSend?.()
+      }
       const linked = isolated && linkedSession(user.id, service, authorized, loadConnection);
-      if (linked) attemptSecrets.push({value:linked.cookie.slice(linked.cookie.indexOf('=')+1),kind:'secret'});
+      if (linked) for (const pair of linked.cookie.split('; ')) attemptSecrets.push({value:pair.slice(pair.indexOf('=')+1),kind:'secret'});
       response = isolated ? await isolated(req.url, method, signal, {
         headers:req.headers, streaming, upload, linked, user:user.id, connection:conn.id, origin:authorized.config.origin,
         session:authorized.credentials?.session, values:authorized.config, body,

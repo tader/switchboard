@@ -6,13 +6,16 @@ import { sessionHeader } from './browser.ts'
 
 type Rule=Extract<Grant,{type:'network.http'}>['rules'][number]
 type Source={conn:Connection;service:ServiceDefinition;row:{status:string}}
+type Renew=(conn:Connection,allowed:Grant[],rule:Rule,signal:AbortSignal)=>Promise<unknown>
 type Load=(owner:string,ref:string)=>Source
 
 // Store an immutable reference in connection config, never a copy of the cookie.
-const consumers=new WeakMap<ServiceDefinition,Rule>()
+const servers=new WeakMap<ServiceDefinition,Map<string,string>>()
+const consumers=new WeakMap<ServiceDefinition,(config:Record<string,unknown>)=>Rule[]>()
 const providers=new WeakMap<ServiceDefinition,{
   lifetime:AbortSignal
   source:string
+  renew?:Renew
   grants:(config:Record<string,unknown>)=>Grant[]
 }>()
 
@@ -21,13 +24,28 @@ export function shareField(rule:Rule) {
 }
 
 export function registerSessionLinks(service:ServiceDefinition,rules:Rule[],source:string,lifetime:AbortSignal,
-  grants:(config:Record<string,unknown>)=>Grant[]) {
+  grants:(config:Record<string,unknown>)=>Grant[],renew?:Renew,methodServers?:Map<string,string>) {
+  if (methodServers?.size) servers.set(service,methodServers)
   const receive=rules.find(rule=>rule.sessionFrom)
-  if (receive) consumers.set(service,receive)
-  if (rules.some(rule=>rule.shareWith)) providers.set(service,{source,lifetime,grants})
+  if (receive) consumers.set(service,config=>grants(config).flatMap(g=>
+    g.type==='network.http'?g.rules.filter(r=>r.sessionFrom):[]))
+  if (rules.some(rule=>rule.shareWith)) providers.set(service,{source,lifetime,grants,renew})
 }
 
-function resolve(owner:string,ref:string,consumer:string,rule:Rule,load:Load) {
+function binding(rules:Rule[]) {
+  if (!rules.length) throw forbidden('No linked routes approved')
+  if (rules.length===1 && !rules[0].handler) return shareField(rules[0])
+  return 'share_'+createHash('sha256').update(JSON.stringify(rules)).digest('hex')
+}
+
+function sameRoute(a:Rule,b:Rule) {
+  const shape=({sessionFrom,shareWith,...rule}:Rule)=>JSON.stringify(rule)
+  return shape(a)===shape(b)
+}
+
+function approved(owner:string,ref:string,consumer:string,rules:Rule[],load:Load) {
+  const [rule]=rules
+  if (!rule) throw forbidden('No linked routes approved')
   if (!ref) throw forbidden('Choose a browser connection')
   const {conn,service,row}=load(owner,ref)
   const provider=providers.get(service)
@@ -35,37 +53,69 @@ function resolve(owner:string,ref:string,consumer:string,rule:Rule,load:Load) {
       service.id!==rule.sessionFrom || conn.serviceId!==service.id || conn.config.sourceBinding!==provider.source ||
       conn.config.origin!==rule.origin) throw forbidden('Incompatible browser connection')
   const grants=provider.grants(conn.config)
-  const share=grants.flatMap(g=>g.type==='network.http'?g.rules:[]).find(candidate=>
-    candidate.shareWith===consumer && candidate.origin===rule.origin && candidate.path===rule.path &&
-    candidate.local===rule.local && conn.config[shareField(candidate)]===true)
-  if (!share) throw forbidden('The browser connection does not allow this service')
-  const cookie=sessionHeader(grants,conn.credentials.session,rule.origin+rule.path,'GET')
-  if (!cookie) throw forbidden('The browser session is unavailable')
-  return {id:conn.id,revision:conn.bindingRevision,cookie,lifetime:provider.lifetime}
+  const shares=grants.flatMap(g=>g.type==='network.http'?g.rules:[])
+  if (!rules.every(route=>shares.some(candidate=>candidate.shareWith===consumer &&
+      sameRoute(candidate,route) && conn.config[shareField(candidate)]===true)))
+    throw forbidden('The browser connection does not allow this service')
+  return {conn,provider,grants,rule}
 }
 
-export function bindSessionLink(owner:string,service:ServiceDefinition,config:Record<string,any>,load:Load) {
-  const rule=consumers.get(service)
-  if (!rule) return
-  const source=resolve(owner,config.browserConnection,service.id,rule,load)
+export async function renewLinkedSession(owner:string,service:ServiceDefinition,connection:Connection,load:Load,
+  method:string,signal:AbortSignal,save:(id:string,credentials:unknown)=>void) {
+  const config=connection.config
+  const rules=consumers.get(service)?.(config)
+  if (!rules || config.browserRule!==binding(rules)) return
+  const route=rules.find(rule=>rule.incoming?.some(m=>m===method))
+  if (!route) return
+  const read=()=>approved(owner,config.browserConnection,service.id,rules,load)
+  const {conn,provider,grants}=read()
+  const old=conn.credentials.session
+  if (!provider.renew || conn.id!==config.browserConnection || conn.bindingRevision!==config.browserRevision ||
+      !old?.subject || (old.expires!==undefined && old.expires>Date.now()+30_000) ||
+      conn.account?.id!==new URL(route.origin).host+':'+old.subject) return
+  signal.throwIfAborted()
+  const session=await provider.renew(conn,grants,route,signal)
+  if (!session) return
+  signal.throwIfAborted()
+  const current=read()
+  if (provider!==current.provider || current.conn.id!==conn.id || current.conn.bindingRevision!==conn.bindingRevision ||
+      current.conn.account?.id!==conn.account.id || JSON.stringify(current.conn.credentials.session)!==JSON.stringify(old))
+    throw forbidden('Session changed during renewal')
+  save(conn.id,{...conn.credentials,session})
+}
+
+function resolve(owner:string,ref:string,consumer:string,rules:Rule[],load:Load) {
+  const {conn,provider,grants,rule}=approved(owner,ref,consumer,rules,load)
+  const cookie=sessionHeader(grants,conn.credentials.session,rule.origin+rule.path,rule.methods[0])
+  if (!cookie) throw forbidden('The browser session is unavailable')
+  const worker=rule.handler==='request'?{origin:rule.origin,routes:rules,
+    account:conn.account?.id?{id:conn.credentials.session.subject??conn.account.id,name:conn.account.label}:undefined}:undefined
+  return {id:conn.id,revision:conn.bindingRevision,cookie,lifetime:provider.lifetime,worker}
+}
+
+export function bindSessionLink(owner:string,service:ServiceDefinition,config:Record<string,any>,load:Load,methodId?:string) {
+  if (servers.has(service)) config.origin=servers.get(service)!.get(methodId??'')
+  const rules=consumers.get(service)?.(config)
+  if (!rules) return
+  const source=resolve(owner,config.browserConnection,service.id,rules,load)
   config.browserConnection=source.id
   config.browserRevision=source.revision
-  config.browserRule=shareField(rule)
+  config.browserRule=binding(rules)
 }
 
 export function linkedSession(owner:string,service:ServiceDefinition,connection:Connection,load:Load) {
-  const rule=consumers.get(service)
-  if (!rule) return
   const config=connection.config
-  if (config.browserRule!==shareField(rule)) throw forbidden('Reconnect after session permissions changed')
-  const source=resolve(owner,config.browserConnection,service.id,rule,load)
+  const rules=consumers.get(service)?.(config)
+  if (!rules) return
+  if (config.browserRule!==binding(rules)) throw forbidden('Reconnect after session permissions changed')
+  const source=resolve(owner,config.browserConnection,service.id,rules,load)
   if (source.id!==config.browserConnection || source.revision!==config.browserRevision)
     throw forbidden('Reconnect after the browser connection changed')
   // Recheck after the worker and DNS lookup. A rotation must not send an
   // earlier credential or put an unmasked replacement into this request.
   return {...source, beforeSend:async()=>{
     source.lifetime.throwIfAborted()
-    const current=resolve(owner,source.id,service.id,rule,load)
+    const current=resolve(owner,source.id,service.id,rules,load)
     if (current.id!==source.id || current.revision!==source.revision ||
         current.lifetime!==source.lifetime || current.cookie!==source.cookie)
       throw forbidden('Browser session changed during the request')

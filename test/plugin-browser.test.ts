@@ -164,3 +164,96 @@ test('interactive session storage shares only named token fields with both appro
   assert.equal(browserSecret(grants,session,'other'),undefined)
   assert.equal(sessionHeader(grants,session,origin+'/done','GET'),undefined)
 })
+
+test('account checks bind secure scoped cookies to a reviewed page and a linked service',async()=>{
+  const {permissionSchema}=await import('../server/plugins/sandbox/permissions.ts')
+  const {identifySession}=await import('../server/plugins/sandbox/browser.ts')
+  const sessionCheck={cookiePath:'/app/',path:'/app/account?mode=basic',extraCookies:['secondary']}
+  const checked={...login,sessionCheck}
+  const share={type:'network.http',rules:[{origin,handler:'request',shareWith:'reader',methods:['GET'],incoming:['GET'],path:'/app/items'}]}
+  const declaration=(browser:object)=>permissionSchema.parse({version:1,required:[browser,share]})
+  const allowed=declaration(checked).required
+  for(const change of [{path:'//other.invalid/app/'},{path:'/admin'},{path:'/app/../outside'},
+    {path:'/app/account?_method=DELETE'},{extraCookies:['session']},{extraCookies:['one','one']},{cookiePath:'/other/'}])
+    assert.throws(()=>declaration({...checked,sessionCheck:{...sessionCheck,...change}}))
+  assert.throws(()=>declaration({...checked,complete:undefined}))
+  assert.equal(covers(allowed,{...checked,sessionCheck:{...sessionCheck,path:'/app/new'}}),false)
+  const profile:AuthenticationProfile={id:'fixture',async run(options,operation){
+    return operation({call:async()=>assert.fail(),subscribe:()=>()=>{},exit:Promise.resolve(),page:async()=>({
+      targetId:'t',sessionId:'s',async call(method,params) {
+        if(method==='Page.getFrameTree')return {frameTree:{frame:{url:origin+'/done'}}}
+        assert.equal(method,'Network.getCookies')
+        assert.deepEqual(params,{urls:[origin+'/app/']})
+        return {cookies:[{...cookie,path:'/app'},{...cookie,path:'/app-other',value:'wrong'},
+          {...cookie,name:'secondary',value:'second-value'},{...cookie,name:'unrelated',value:'ignored'}]}
+      }
+    })},options.signal!)
+  }}
+  const signal=AbortSignal.timeout(3000)
+  const session=await signIn(profile,checked,signal)
+  const header='session=synthetic; secondary=second-value'
+  assert.equal(sessionHeader(allowed,session,origin+'/app/items','GET'),header)
+  assert.equal(sessionHeader([...allowed,api],session,origin+'/me','GET'),undefined)
+  const parse=async(page:string)=>{
+    assert.equal(page,'example account')
+    return {id:'subject',label:'Example'}
+  }
+  const result=await identifySession(checked,session,parse,signal,async(_,url,_signal,method,_body,cookie)=>{
+    assert.equal(url,origin+sessionCheck.path)
+    assert.equal(method,'GET')
+    assert.equal(cookie,header)
+    return new Response('example account')
+  })
+  assert.deepEqual(result,{subject:'subject',account:{id:'login.example.invalid:subject',label:'Example'}})
+  for(const response of [new Response('second-value'),new Response('synthetic'),new Response(null,{status:302})])
+    await assert.rejects(identifySession(checked,session,async()=>assert.fail(),signal,async()=>response))
+  await assert.rejects(identifySession({...checked,sessionCheck:{...sessionCheck,path:'/app/new'}},session,parse,signal,async()=>assert.fail()))
+})
+
+test('checked renewal verifies the original subject and refuses a different account page',async()=>{
+  const {renewSession,browserBinding}=await import('../server/plugins/sandbox/browser.ts')
+  const interactive={...login,sessionCheck:{cookiePath:'/',path:'/account'}}
+  const refresh={...interactive,mode:'background' as const,start:origin+'/renew'}
+  const expired={binding:browserBinding(interactive),value:'previous',expires:1,subject:'one'}
+  let visits=0
+  const profile:AuthenticationProfile={id:'fixture',async run(options,operation){
+    visits++
+    assert.equal(options.headless,true)
+    return operation({page:async()=>({sessionId:'s',targetId:'t',call:async method=>method==='Page.getFrameTree'?
+      {frameTree:{frame:{url:origin+'/done'}}}:{cookies:[cookie]}}),
+      call:async()=>assert.fail(),subscribe:()=>()=>{},exit:Promise.resolve()},options.signal!)
+  }}
+  const check=(id:string,grant:Grant=refresh)=>renewSession(interactive,[interactive,api,grant],expired,
+    origin+'/me','GET',()=>profile,AbortSignal.timeout(2000),async page=>{
+      assert.equal(page,'profile')
+      return {id,label:'Example'}
+    },async(_,url,_signal,method,_body,cookie)=>{
+      assert.equal(url,origin+'/account')
+      assert.equal(method,'GET')
+      assert.equal(cookie,'session=synthetic')
+      return new Response('profile')
+    })
+  assert.equal(await check('one',{...refresh,sessionCheck:{cookiePath:'/',path:'/other'}}),undefined)
+  assert.equal(visits,0)
+  await assert.rejects(check('two'),/account changed/)
+  assert.equal(expired.value,'previous')
+  const session=await check('one')
+  assert.equal(session?.subject,'one')
+  assert.equal(session?.binding,expired.binding)
+  assert.equal(session?.value,'synthetic')
+  const noExpiry=(status:number,id='one')=>renewSession(interactive,[interactive,api,refresh],{...expired,expires:undefined},
+    origin+'/me','GET',()=>profile,AbortSignal.timeout(2000),async()=>({id,label:'Example'}),
+    async(_,url,_signal,method,_body,cookie)=>{
+      assert.equal(method,'GET')
+      assert.equal(url,origin+'/account')
+      return new Response('profile',{status:cookie==='session=previous'?status:200})
+    })
+  const before=visits
+  assert.equal(await noExpiry(200),undefined)
+  await assert.rejects(noExpiry(200,'two'),/account changed/)
+  await assert.rejects(noExpiry(500),/check rejected/)
+  assert.equal(visits,before)
+  assert.equal((await noExpiry(401))?.subject,'one')
+  assert.equal((await noExpiry(302))?.value,'synthetic')
+  assert.equal(visits,before+2)
+})

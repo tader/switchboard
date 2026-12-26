@@ -152,7 +152,7 @@ admin.post('/plugins/reload', async (c) => {
 });
 
 admin.post('/plugins/:id/access', async c => {
-  const input = z.strictObject({revision:z.string().length(64),action:z.enum(['revoke','unrestricted','isolated']),features:z.array(z.string()).max(64).default([])}).safeParse(await c.req.json());
+  const input = z.strictObject({revision:z.string().length(64),action:z.enum(['revoke','unrestricted','isolated']),tenants:z.array(z.string().max(512)).max(16).optional(),features:z.array(z.string()).max(64).default([])}).safeParse(await c.req.json());
   if (!input.success) throw badRequest('Invalid access decision');
   await plugins.changeAccess(c.req.param('id'),c.get('user').id,input.data);
   return c.json(view(plugins.get(c.req.param('id'))));

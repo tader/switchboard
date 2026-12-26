@@ -26,12 +26,15 @@ export interface HostApi {
   }
 }
 
+export type XmlPart = string | {type:'identifier'|'integer'|'date-dmy'}
+export type XmlNavigation = (XmlPart | {type:'repeat';min:number;max:number;parts:XmlPart[]})[]
+
 export type IsolatedPermission =
-  | { type:'network.http'; rules:{ origin:string; hostApi?:HostApi; headers?:string[]; form?:true; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; sessionFrom?:string; shareWith?:string; duplex?:true; handler?:string; bearer?:string; local?:boolean; path:string; methods:('GET'|'HEAD'|'POST'|'PUT'|'PATCH'|'DELETE')[]; query?:string[] }[] }
+  | { type:'network.http'; rules:{ origin:string; hostApi?:HostApi; headers?:string[]; incoming?:string[]; maxPosts?:number; form?:true; xml?:true; navigation?:XmlNavigation; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; sessionFrom?:string; shareWith?:string; duplex?:true; handler?:string; bearer?:string; local?:boolean; path:string; methods:('GET'|'HEAD'|'POST'|'PUT'|'PATCH'|'DELETE')[]; query?:string[] }[] }
   | { type:'network.connect'|'network.local'|'storage' }
   | { type:'filesystem'; root:string; listing?:true; clientCreate?:true; clientModify?:true; contractOnly?:true; mode:'read'|'read-write' }
   | { type:'secrets.read'; name:string }
-  | { type:'browser'; mode:'interactive'|'background'; start:string; complete?:string; oidc?:{issuer:string;clientIds:string[];secret:string}; sessionCookie?:string }
+  | { type:'browser'; mode:'interactive'|'background'; start:string; complete?:string; oidc?:{issuer:string;clientIds:string[];secret:string}; sessionCheck?:{path:string;cookiePath:string;extraCookies?:string[]}; sessionCookie?:string }
   | { type:'program'; name:string; repository:string; actions:string[]; background?:boolean };
 
 export interface IsolatedStore {
@@ -76,7 +79,7 @@ export type IsolatedRequest =
 
 export interface PluginManifest {
   /** Presence selects the isolated entry protocol. Missing declarations require explicit unrestricted approval. */
-  permissions?: {version:1; required:IsolatedPermission[]; optional?: {feature:string; reason:string; grants:IsolatedPermission[]}[]};
+  permissions?: {version:1; tenant?:true; tenantPage?:true; required:IsolatedPermission[]; optional?: {feature:string; reason:string; grants:IsolatedPermission[]}[]};
   kind?: 'contract';
   /** Data-only contract requirements, separate from executable dependencies. */
   contractDependencies?: ContractRequirement[];
@@ -341,7 +344,7 @@ export interface AuthMethod {
    * The named boolean Connect field must be explicitly acknowledged on this request. */
   ownerBootstrap?: { acknowledgementField: string };
   /** Opt in for a browser on the host. freshLocal requires local Connect with a new profile. */
-  browserProfile?: { freshLocal?: boolean; legacyPath?(connection: Connection): string | undefined; browserPath?: string; browserFamily?: 'chrome' | 'edge' };
+  browserProfile?: { freshLocal?: boolean; verifyReconnectAccount?: boolean; legacyPath?(connection: Connection): string | undefined; browserPath?: string; browserFamily?: 'chrome' | 'edge' };
   /** Release pending plugin resources when a connect flow is cancelled or expires. */
   cancel?(pending: any): void | Promise<void>;
   /** Sharing API access never implies sharing credentials. Providers require an explicit peer credential grant. */
