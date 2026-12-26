@@ -68,8 +68,11 @@ const objectShape=z.object({
   type:z.literal('object'),properties:z.record(propertyName,scalar),
   required:z.array(propertyName).max(64).optional(),additionalProperties:z.literal(false).optional(),
 })
+// An object-valued field is opaque. Keep the label for the caller but never
+// walk a nested schema or resolve references supplied by the plugin.
+const opaqueObject=z.object({type:z.literal('object'),description:z.string().max(2048).optional()})
 const bodyShape=objectShape.extend({
-  properties:z.record(propertyName,z.union([scalar,z.object({
+  properties:z.record(propertyName,z.union([scalar,opaqueObject,z.object({
     type:z.literal('array'),maxItems:z.number().int().min(1).max(1000).optional(),
     items:z.union([scalar,objectShape]),
   })])),

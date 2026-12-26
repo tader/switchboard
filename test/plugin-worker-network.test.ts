@@ -82,6 +82,11 @@ test('static write references project bounded fields without following external 
   const doc=parse({type:'string',example:'discarded'})
   assert(!JSON.stringify(doc).includes(origin))
   assert(!JSON.stringify(doc).includes('discarded'))
+  const object=parse({type:'object',description:'Display options',properties:{child:{$ref:origin}}})
+  assert.deepEqual(object.paths['/items'].post?.requestBody?.content['application/json'].schema.properties.title,
+    {type:'object',description:'Display options'})
+  assert(!JSON.stringify(object).includes(origin))
+  assert.throws(()=>parse({type:'object',description:'x'.repeat(2049)}))
   assert.throws(()=>parse({$ref:origin}))
   assert.throws(()=>parse({type:'array',items:{type:'array'}}))
   assert.equal(parse({type:'array',items:{type:'object',properties:{label:{type:'string'}}}})
