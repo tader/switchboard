@@ -1593,6 +1593,97 @@ test('approved host API signs in through managed settings and keeps proxy calls 
   }finally{commit=old;}
 });
 
+test('approved HTTP sign-in confines both factors to the issuer and pins the linked identity',async t=>{
+  const {createUser}=await import('../server/users.ts');
+  const {plugins}=await import('../server/plugins/manager.ts');
+  const {startConnect}=await import('../server/connections.ts');
+  const {one}=await import('../server/db.ts');
+  const {decrypt}=await import('../server/crypto.ts');
+  const {default:https}=await import('node:https');
+  const {EventEmitter}=await import('node:events');
+  const {Readable}=await import('node:stream');
+  const {Secret}=await import('otpauth');
+  const gh=await import('../server/plugins/github.ts');
+  const user=createUser('form-owner','admin');
+  const id='form-provider',old=commit;
+  const origin='https://93.184.216.34',issuer='https://93.184.216.35';
+  const base='https://tenant.invalid';
+  const formLogin={origin:base,issuer,start:'/login',sessionCookie:'sample',sessionCheck:{cookiePath:'/',path:'/profile'},
+    verificationField:'guard',challenges:['username','password','code'].map(kind=>({kind,path:'/'+kind,fields:[kind]})),
+    returns:{fields:['ticket'],service:['/finish']}};
+  const credentials={username:'reader',password:'test-password',setupKey:new Secret().base32};
+  let subject='sample';
+  let calls=0;
+  t.mock.method(https,'request',(options:any,done:any)=>Object.assign(new EventEmitter(),{end:(body?:string)=>{
+    calls++;
+    const reply=(text:string,headers:Record<string,unknown>={},statusCode=200)=>
+      done(Object.assign(Readable.from([Buffer.from(text)]),{statusCode,headers}));
+    if (options.headers.host===new URL(origin).host) {
+      if (options.path==='/login')return reply('',{location:issuer+'/start'},302);
+      if (options.path==='/finish') {
+        assert.equal(body,'ticket=fixture');
+        return reply('done',{'set-cookie':['sample=fixture-session; Secure; Path=/']});
+      }
+      assert.equal(options.path,'/profile');
+      assert.equal(options.headers.cookie,'sample=fixture-session');
+      return reply(subject);
+    }
+    assert.equal(options.headers.host,new URL(issuer).host);
+    const prompt=(kind:string)=>reply('<form method="post" action="/'+kind+'"><input type="hidden" name="guard" value="guard"><input type="'+
+      (kind==='password'?'password':'text')+'" name="'+kind+'"></form>');
+    if (options.path==='/start')return prompt('username');
+    const data=new URLSearchParams(body);
+    if (options.path==='/username'){assert.equal(data.get('username'),credentials.username);return prompt('password');}
+    if (options.path==='/password'){assert.equal(data.get('password'),credentials.password);return prompt('code');}
+    assert.match(data.get('code')!,/^[0-9]{6}$/);
+    return reply('<form method="post" action="'+origin+'/finish"><input type="hidden" name="ticket" value="fixture"></form>');
+  }}));
+  try {
+    commit='fe219';
+    const permissions={version:1,tenant:true,
+      required:[{type:'network.http',rules:[{origin:base,path:'/items',shareWith:'reader',handler:'request',methods:['GET'],incoming:['GET']}]}],
+      optional:[{feature:'login',reason:'Authenticate',grants:[{type:'network.http',rules:[],formLogin}]}]};
+    versions[commit]=await tarball(id,{
+      'plugins/hello/plugin.json':JSON.stringify({name:id,id,version:'1.0.0',permissions}),
+      'plugins/hello/index.ts':`export default async (ctx,args)=>{
+        if(args.action==='describe') return {name:'Sample'}
+        if(args.action!=='identify' || Object.keys(args).length!==2) throw Error()
+        return {id:args.page,label:'Example'}
+      }`,
+    });
+    const plan=()=>gh.previewInstall({repo:'owner/repo',path:'plugins/hello'});
+    const tenants=[origin,'https://second.example.org'];
+    await assert.rejects(gh.applyPlan((await plan()).planId,{},[{id,tenants,features:[]}]),/sign-in method/);
+    await gh.applyPlan((await plan()).planId,{},[{id,tenants,features:['login']}]);
+    const methods=plugins.service(id)!.authMethods;
+    assert.equal(methods.length,2);
+    const connect=(config:object,connection?:string,method=methods[0].id)=>startConnect(user,{service:id,connection,method,config,name:'form-user'});
+    await assert.rejects(connect(credentials),/Approve/);
+    assert.equal(calls,0);
+    const result=await connect({...credentials,acceptForm:true,renewForm:true});
+    if(result.status!=='connected')assert.fail();
+    const ref=result.connection.id;
+    assert(!JSON.stringify(result).includes(credentials.password));
+    assert(!JSON.stringify(result).includes(credentials.setupKey));
+    const row=()=>one('SELECT * FROM connections WHERE id=?',ref);
+    const before=row();
+    assert.equal(decrypt(before.credentials_enc).login.setupKey,credentials.setupKey);
+    assert(!JSON.stringify(decrypt(before.config_enc)).includes(credentials.setupKey));
+    const reconnect={username:'reader',acceptForm:true,renewForm:true};
+    const count=calls;
+    await assert.rejects(connect(reconnect,ref,methods[1].id));
+    assert.equal(calls,count);
+    subject='another';
+    await assert.rejects(connect(reconnect,ref));
+    assert.equal(row().credentials_enc,before.credentials_enc);
+    subject='sample';
+    await connect({...reconnect,renewForm:false},ref);
+    assert.equal(decrypt(row().credentials_enc).login,undefined);
+    assert.equal(row().account_id,before.account_id);
+    await gh.uninstall(id);
+  } finally {commit=old;}
+});
+
 for(const tenant of [false,true,'page']) test('linked worker uses the owner session through the proxy only for enabled operations'+(tenant==='page'?' on a selected page':tenant?' on an approved tenant':''),async t=>{
   const suffix=tenant==='page'?'-selected':tenant?'-tenant':'';
   const {createUser}=await import('../server/users.ts');

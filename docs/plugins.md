@@ -371,6 +371,14 @@ The browser connection owner approves each shared route separately. The receivin
 
 Use a relative path such as `ctx.http.fetch('/items?offset=2')`. GET redirects can only lead to another approved GET route on the same origin. POST redirects are rejected. By default only non-GET client operations can trigger POST requests. A POST route allows one submission per operation by default. For batch operations set `maxPosts` on both sides to a value from 1 to 100. An operation can submit at most 100 ordinary POST requests across all linked routes. Concurrent operations on the same linked account return HTTP 409. After an interrupted operation verify what the service saved before retrying.
 
+#### Host-managed HTTP sign-in
+
+A linked session provider can offer an optional `network.http` grant with an empty `rules` array and a `formLogin` object. Put this grant in its own feature. Use separate optional features for browser sign-in and background browser renewal. Approve at least one sign-in method. The connection owner chooses one method and approves each shared route.
+
+The host follows up to 24 steps over HTTPS. It can read pages on the approved `origin`, `issuer` and optional `relay`. The service starts at `start`. Cookies are isolated by origin. The host submits the username, password and a six-digit authenticator code only to the issuer, once each, in that order. Each POST challenge declares a `kind` of `username`, `password` or `code`, an allowed `path`, and input names in `fields`. Optionally require a `formId` and hidden field names in `required`. Set `verificationField` to the hidden anti-forgery field. Return forms must contain a named field in `returns.fields` and target a path in `returns.service` or `returns.relay`. A path ending in a slash includes descendants. Check those destinations and path scopes before approval.
+
+Use `sessionCookie` and `sessionCheck` as for browser identity checks. Switchboard sends the account page to the isolated identification function. Sign-in forms, the setup key and cookie jar remain on the host. A linked endpoint may echo credentials. Choosing automatic sign-in stores the password and setup key together in the encrypted credentials on the instance. Anyone who obtains both can sign in as the account owner. Without that choice, supply both factors again on reconnect.
+
 #### Linked XML requests
 
 For a linked POST route, set `xml: true` on both services to send a string body with `Content-Type: text/xml`. First load an approved page with GET. Switchboard supplies the origin, referring page and cookie. List any application header names in `headers` using lowercase letters only. Switchboard reserves transport and credential headers. XML must start with `<`, end with `>` and omit declarations beginning with `<!`.

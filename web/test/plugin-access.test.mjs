@@ -54,6 +54,12 @@ test('review renders distinct browser, program, API and unrestricted warnings', 
   }]});
   for (const phrase of ['with XML','Review XML request template','A read can send one POST','&lt;select&gt;','integer'])
     assert.ok(xml.includes(phrase),phrase);
+  const form=render({type:'network.http',rules:[],formLogin:{
+    origin:'https://example.org',issuer:'https://identity.example.org',relay:'https://relay.example.org',
+    sessionCookie:'sample',sessionCheck:{path:'/profile'},
+  }});
+  for (const phrase of ['both factors','identity.example.org','relay.example.org','example.org/profile','setup key','sample'])
+    assert.ok(form.includes(phrase),phrase);
   const unrestricted = renderToStaticMarkup(createElement(UnrestrictedNotice));
   for (const phrase of ['all credentials', 'local networks', 'start other programs', 'dependency', 'independent processes'])
     assert.ok(unrestricted.includes(phrase));

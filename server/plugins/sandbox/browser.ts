@@ -2,7 +2,7 @@ import { captureOperation, checkOperation, type OperationState } from './operati
 import { setTimeout as delay } from 'node:timers/promises'
 import { createHash } from 'node:crypto'
 import type { AuthenticationProfile, Connected, ConnectStep, PollResult } from '../api.ts'
-import { matchesHttp, type Grant } from './permissions.ts'
+import { formLogin, matchesHttp, type Grant, type FormLogin } from './permissions.ts'
 import { approvedRequest } from './network.ts'
 import { limitedText } from '../../public-network.ts'
 import { z } from 'zod'
@@ -14,6 +14,10 @@ type Attempt = { controller:AbortController; timer:NodeJS.Timeout; result?:Conne
 
 export function browserBinding(login:Login) {
   return createHash('sha256').update(JSON.stringify([login.mode,login.start,login.complete,login.sessionCookie,...(login.operation?[login.operation]:[]),...(login.oidc?[login.oidc]:[]),...(login.sessionCheck?[login.sessionCheck.path,login.sessionCheck.cookiePath,login.sessionCheck.extraCookies]:[])])).digest('hex')
+}
+
+export function formBinding(spec:FormLogin) {
+  return createHash('sha256').update(JSON.stringify(['form',formLogin.parse(spec)])).digest('hex')
 }
 
 export function browserSecret(grants:Grant[],session:Session|undefined,name:string) {
@@ -96,7 +100,7 @@ export function validCookie(value:unknown):value is string {
   return typeof value==='string' && /^[\x21-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]{1,4096}$/.test(value)
 }
 
-function cookieHeader(login:Login,session:Session) {
+function cookieHeader(login:Login|FormLogin,session:Session) {
   const values=[session.value,...session.extra??[]]
   const names=[login.sessionCookie,...login.sessionCheck?.extraCookies??[]]
   if (!login.sessionCookie || names.length!==values.length || !values.every(validCookie))
@@ -106,13 +110,15 @@ function cookieHeader(login:Login,session:Session) {
 
 type Identify=(page:string,signal:AbortSignal)=>Promise<unknown>
 
-class SignInRequired extends Error {}
+export class SignInRequired extends Error {}
 
-export async function identifySession(login:Login,session:Session,identify:Identify,signal:AbortSignal,send=approvedRequest) {
-  if (!login.sessionCheck || session.binding!==browserBinding(login) || (session.expires!==undefined && session.expires<=Date.now()))
+export async function identifySession(login:Login|FormLogin,session:Session,identify:Identify,signal:AbortSignal,send=approvedRequest,privateValues:string[]=[]) {
+  const start='issuer' in login?login.origin:login.start
+  const binding='issuer' in login?formBinding(login):browserBinding(login)
+  if (!login.sessionCheck || session.binding!==binding || (session.expires!==undefined && session.expires<=Date.now()))
     throw forbidden('Invalid browser binding')
-  const url=new URL(login.sessionCheck.path,login.start)
-  if (url.origin!==new URL(login.start).origin) throw forbidden('Invalid account endpoint')
+  const url=new URL(login.sessionCheck.path,start)
+  if (url.origin!==new URL(start).origin) throw forbidden('Invalid account endpoint')
   const rule={origin:url.origin,path:url.pathname,query:[...url.searchParams.keys()],methods:['GET' as const],local:false}
   const response=await send([{type:'network.http',rules:[rule]}],url.href,signal,'GET',undefined,cookieHeader(login,session),
     undefined,false,undefined,undefined,undefined,true)
@@ -124,7 +130,7 @@ export async function identifySession(login:Login,session:Session,identify:Ident
   }
   const page=await limitedText(response,192*1024)
   signal.throwIfAborted()
-  const secrets=[session.value,...session.extra??[]]
+  const secrets=[session.value,...session.extra??[],...privateValues]
   if (secrets.some(value=>value && page.includes(value))) throw forbidden('Unsafe account response')
   const result=z.strictObject({id:z.string().regex(/^[A-Za-z0-9._@-]{1,160}$/),label:z.string().min(1).max(256)})
     .parse(await identify(page,signal))
@@ -134,10 +140,11 @@ export async function identifySession(login:Login,session:Session,identify:Ident
 
 export function sessionHeader(grants:Grant[],session:Session|undefined,target:string,method:string) {
   if (!session?.value) return
-  const login = grants.find((g):g is Login=>g.type==='browser' && browserBinding(g)===session.binding)
+  const login = grants.find((g):g is Login=>g.type==='browser' && browserBinding(g)===session.binding) ??
+    grants.flatMap(g=>g.type==='network.http' && g.formLogin && formBinding(g.formLogin)===session.binding?[g.formLogin]:[])[0]
   if (!login?.sessionCookie || (session.expires!==undefined && session.expires<=Date.now())) throw forbidden('Browser session expired or revoked')
   const url = new URL(target)
-  if (new URL(login.start).origin!==url.origin) return
+  if (('issuer' in login?login.origin:new URL(login.start).origin)!==url.origin) return
   // Broad transport permission alone never authorizes forwarding a cookie.
   if (!matchesHttp(grants,target,method,false) && !matchesHttp(grants,target,method,true)) return
   if (login.sessionCheck && !url.pathname.startsWith(login.sessionCheck.cookiePath)) return

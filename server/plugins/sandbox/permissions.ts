@@ -150,8 +150,33 @@ const sessionCheck=z.strictObject({
   cookiePath:exactPath,
   extraCookies:z.array(cookieName).max(5).optional(),
 }).refine(check=>check.path.startsWith(check.cookiePath) && check.cookiePath.endsWith('/'))
+const fieldName=z.string().regex(/^[A-Za-z0-9._-]{1,128}$/)
+const fields=z.array(fieldName).min(1).max(16)
+const loginOrigin=publicOrigin.refine(s=>!s.includes('*'))
+const paths=z.array(exactPath).min(1).max(16)
+export const formLogin=z.strictObject({
+  origin:loginOrigin,
+  issuer:loginOrigin,
+  relay:loginOrigin.optional(),
+  start:exactPath,
+  sessionCheck,
+  sessionCookie:cookieName,
+  verificationField:fieldName,
+  challenges:z.array(z.strictObject({
+    kind:z.enum(['username','password','code']),fields,path:exactPath.refine(path=>path!=='/'),
+    formId:fieldName.optional(),required:fields.optional(),
+  })).min(3).max(12),
+  returns:z.strictObject({fields,service:paths,relay:paths.optional()}),
+  continuation:z.strictObject({success:fieldName,location:fieldName,fallback:fieldName.optional()}).optional(),
+}).refine(spec=>new Set([spec.origin,spec.issuer,spec.relay]).size===3 &&
+  !!spec.relay===!!spec.returns.relay &&
+  ['username','password','code'].every(kind=>spec.challenges.some(c=>c.kind===kind)) &&
+  new Set([spec.sessionCookie,...spec.sessionCheck.extraCookies??[]]).size===1+(spec.sessionCheck.extraCookies?.length??0))
+export type FormLogin=z.output<typeof formLogin>
+
 const grant = z.discriminatedUnion('type', [
-  z.strictObject({ type:z.literal('network.http'), rules:list(httpRule) }),
+  z.strictObject({ type:z.literal('network.http'), rules:z.array(httpRule).max(128), formLogin:formLogin.optional() })
+    .refine(g=>g.formLogin ? !g.rules.length : !!g.rules.length),
   z.strictObject({ type:z.literal('network.connect') }),
   z.strictObject({ type:z.literal('network.local') }),
   z.strictObject({ type:z.literal('storage') }),
@@ -196,6 +221,13 @@ export const permissionSchema = z.strictObject({
     if (all.some(g=>g.type==='browser' && g.oidc &&
       !all.some(s=>s.type==='secrets.read' && s.name===g.oidc?.secret))) return false
     const rules=all.flatMap(g=>g.type==='network.http'?g.rules:[])
+    const forms=all.flatMap(g=>g.type==='network.http' && g.formLogin?[g.formLogin]:[])
+    if (forms.length && (forms.length!==1 || !rules.length ||
+      !value.optional.some(o=>o.grants.length===1 && o.grants[0].type==='network.http' && o.grants[0].formLogin) ||
+      value.required.some(g=>g.type==='browser') ||
+      all.some(g=>g.type==='browser' && !g.sessionCheck) ||
+      rules.some(r=>!r.shareWith || r.handler!=='request' || r.origin!==forms[0].origin ||
+        !r.path.startsWith(forms[0].sessionCheck.cookiePath)))) return false
     if (value.tenantPage && (!value.tenant || !value.required.some(g=>g.type==='network.http' &&
       g.rules.some(r=>r.path==='/__page__' && r.methods.length===1 && r.methods[0]==='GET')))) return false
     if (value.tenant && (!rules.length || !all.every(g=>g.type==='network.http' ||
@@ -232,7 +264,7 @@ export const permissionSchema = z.strictObject({
           new Set(rules.map(r=>r.path)).size!==rules.length) return false
       if (link.sessionFrom) return all.every(g=>g.type==='network.http')
       return all.every(g=>g.type==='network.http' || g.type==='browser') &&
-        all.some(g=>g.type==='browser' && !!g.sessionCookie && new URL(g.start).origin===link.origin)
+        (forms.length>0 || all.some(g=>g.type==='browser' && !!g.sessionCookie && new URL(g.start).origin===link.origin))
     }
     if (rules.some(r=>r.sessionFrom) && (rules.length!==1 || value.optional.length || all.length!==1)) return false
     if (rules.some(r=>r.oauth)) {
@@ -255,6 +287,8 @@ export function bindTenant(grants:Grant[],server:string,page?:string):Grant[] {
   return grants.map(g=>{
     if (g.type==='browser' && new URL(g.start).origin===tenantTemplate)
       return {...g,start:server+g.start.slice(tenantTemplate.length)}
+    if (g.type==='network.http' && g.formLogin?.origin===tenantTemplate)
+      return {...g,formLogin:formLogin.parse({...g.formLogin,origin:server})}
     if (g.type==='network.http' && g.rules.every(r=>r.origin===tenantTemplate))
       return {...g,rules:g.rules.map(r=>({
         ...r,origin:server,path:page && r.path==='/__page__'?page:r.path,
@@ -267,12 +301,13 @@ export function bindTenant(grants:Grant[],server:string,page?:string):Grant[] {
 
 export function validTenants(declaration:Permissions,entries?:string[]) {
   if (!declaration.tenant) return entries===undefined
-  if (!declaration.tenantPage) return tenantOrigins.safeParse(entries).success
-  if (!tenantPages.safeParse(entries).success) return false
+  if (!(declaration.tenantPage?tenantPages:tenantOrigins).safeParse(entries).success) return false
   const grants=[...declaration.required,...declaration.optional.flatMap(o=>o.grants)]
   return entries!.every(entry=>{
     const {origin,pathname}=new URL(entry)
-    const bound=bindTenant(grants,origin,pathname)
+    let bound:Grant[]
+    try { bound=bindTenant(grants,origin,declaration.tenantPage?pathname:undefined) }
+    catch { return false }
     const routes=bound.flatMap(g=>g.type==='network.http'?g.rules:[])
     return routes.every(rule=>httpRule.safeParse(rule).success) &&
       new Set(routes.map(r=>r.path)).size===routes.length
@@ -325,6 +360,7 @@ function subset<T>(next:T[], previous:T[]) {
 // Compare scopes, including individual methods and destinations, never just type names.
 export function covers(previous:Grant[], next:Grant): boolean {
   if (next.type === 'network.http') {
+    if (next.formLogin) return previous.some(g=>g.type==='network.http' && JSON.stringify(g.formLogin)===JSON.stringify(next.formLogin))
     const rules = previous.flatMap(p => p.type === next.type ? p.rules : [])
     return next.rules.every(rule => rule.methods.every(method => rules.some(old =>
       rule.adapterRoute===old.adapterRoute && JSON.stringify(rule.adapter)===JSON.stringify(old.adapter) &&

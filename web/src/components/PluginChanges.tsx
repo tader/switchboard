@@ -118,6 +118,15 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
       {grant.type === 'network.connect' && <strong>Internet access to a server chosen per connection, including all paths and methods.</strong>}
       {grant.type === 'network.local' && <strong>Local network access including localhost, all paths and methods on the chosen server.</strong>}
       {grant.type === 'storage' && <p>Own storage per connection. Persistent data is backed up. Private data stays on this device. Cache may be cleared.</p>}
+      {grant.formLogin && <div className="space-y-1">
+        <strong>HTTP sign-in with a password and authenticator code</strong>
+        <p>Switchboard sends both factors to {grant.formLogin.issuer}. The connection owner can store the password and authenticator setup key together for automatic sign-in.</p>
+        <p>Sign-in can load pages on {grant.formLogin.origin}, {grant.formLogin.issuer}{grant.formLogin.relay && ' and '+grant.formLogin.relay}. The plugin reads the account page at {grant.formLogin.origin}{grant.formLogin.sessionCheck.path}.</p>
+        <details>
+          <summary className="cursor-pointer">Review sign-in destinations, form fields and cookies</summary>
+          <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all">{JSON.stringify(grant.formLogin,null,2)}</pre>
+        </details>
+      </div>}
       {grant.rules?.map((rule, j) => <div key={j} className="mt-1">
         <span className="font-medium">{rule.local ? 'Local network' : 'Internet'}</span>
         <code className="block">{rule.methods.join(', ')} {rule.origin}{rule.path}</code>
@@ -186,8 +195,8 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
           <p>Open <code>{rule.oauth.authorizeUrl}</code> in your browser.</p>
           <p>Exchange and refresh tokens with POST <code>{rule.oauth.tokenUrl}</code>. Send the access token to the route above and verify the account with GET <code>{rule.origin}{rule.oauth.identityPath}</code>. Only approve trusted endpoints.</p>
         </div>}
-        {rule.shareWith && <p>Allow {rule.shareWith} to use the browser session for the route above if the owner agrees. The receiving plugin can read the response.</p>}
-        {rule.sessionFrom && <p>Use a browser session from {rule.sessionFrom} for the route above. The owner chooses the connection. The endpoint may echo credentials.</p>}
+        {rule.shareWith && <p>Allow {rule.shareWith} to use the session for the route above if the owner agrees. The receiving plugin can read the response.</p>}
+        {rule.sessionFrom && <p>Use a session from {rule.sessionFrom} for the route above. The owner chooses the connection. The endpoint may echo credentials.</p>}
         {rule.duplex && <div className="space-y-1">Clients with access to this connection can send and receive arbitrary WebSocket messages at this address, including commands that change data.</div>}
         {rule.handler === 'collect' && <p>Check for updates in the background while a subscription is active or during a manual refresh.</p>}
         {rule.handler === 'watch' && <div className="space-y-1">Receive live messages in the background with owner approval. The plugin processes each message. Reception can continue for 15 minutes after activity ends.</div>}

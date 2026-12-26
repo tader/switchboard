@@ -188,6 +188,9 @@ export function approve(pkg:ReturnType<typeof isolatedPackage>, actor:string, fe
   const enabled = features ?? pkg.review.candidate.features
   if (enabled.some(f => !pkg.declaration.optional.some(o => o.feature === f))) throw badRequest('Unknown optional feature')
   const grants = selectedGrants(pkg.declaration,enabled)
+  if (grants.some(g=>g.type==='network.http' && g.rules.some(r=>r.handler==='request' && r.shareWith)) &&
+      !grants.some(g=>g.type==='browser' && g.mode==='interactive' || g.type==='network.http' && g.formLogin))
+    throw badRequest('Choose a sign-in method for this service')
   if (!grants.every(executable)) throw badRequest('This runtime does not support a selected permission')
   return {source:pkg.identity, tenants, dependencies:pkg.dependencies, digest:pkg.digest, grants, features:enabled, actor, at:now()}
 }

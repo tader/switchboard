@@ -46,8 +46,21 @@ export interface BrowserOperation {
   identity:{path:string; id:string; label:string[]; reject?:{field:string; value:string}};
   headers:{name:string; fields:string[]; path?:string}[];
 }
+export interface FormLogin {
+  origin:string
+  issuer:string
+  relay?:string
+  start:string
+  sessionCookie:string
+  sessionCheck:{path:string;cookiePath:string;extraCookies?:string[]}
+  verificationField:string
+  challenges:{kind:'username'|'password'|'code';fields:string[];path:string;formId?:string;required?:string[]}[]
+  returns:{fields:string[];service:string[];relay?:string[]}
+  continuation?:{success:string;location:string;fallback?:string}
+}
+
 export type IsolatedPermission =
-  | { type:'network.http'; rules:{ origin:string; adapter?:AuthAdapter; adapterRoute?:"exact"|"prefix"; hostApi?:HostApi; headers?:string[]; incoming?:string[]; maxPosts?:number; viaBrowser?:{incomingPath?:string;singleItem?:{key:string;value:string}}; form?:true; xml?:true; navigation?:XmlNavigation; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; sessionFrom?:string; shareWith?:string; duplex?:true; handler?:string; bearer?:string; local?:boolean; path:string; methods:('GET'|'HEAD'|'POST'|'PUT'|'PATCH'|'DELETE')[]; query?:string[] }[] }
+  | { type:'network.http'; formLogin?:FormLogin; rules:{ origin:string; adapter?:AuthAdapter; adapterRoute?:"exact"|"prefix"; hostApi?:HostApi; headers?:string[]; incoming?:string[]; maxPosts?:number; viaBrowser?:{incomingPath?:string;singleItem?:{key:string;value:string}}; form?:true; xml?:true; navigation?:XmlNavigation; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; sessionFrom?:string; shareWith?:string; duplex?:true; handler?:string; bearer?:string; local?:boolean; path:string; methods:('GET'|'HEAD'|'POST'|'PUT'|'PATCH'|'DELETE')[]; query?:string[] }[] }
   | { type:'network.connect'|'network.local'|'storage' }
   | { type:'filesystem'; root:string; listing?:true; clientCreate?:true; clientModify?:true; contractOnly?:true; mode:'read'|'read-write' }
   | { type:'secrets.read'; name:string }

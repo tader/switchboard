@@ -7,7 +7,8 @@ import { approvedWatch,liveReceivers,receiveChanges,watchField } from './watch.t
 import { sharedOAuth } from './shared-oauth.ts'
 import { folderContract } from './folder-contract.ts'
 import { pluginBrowserProfiles } from '../../browser-profiles.ts'
-import { browserSecret, compatibleRefresh, renewSession, browserAttempts, browserBinding, sessionHeader } from './browser.ts'
+import { formSignIn, renewFormSession } from './form-login.ts'
+import { formBinding, browserSecret, compatibleRefresh, renewSession, browserAttempts, browserBinding, sessionHeader } from './browser.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { onAccessChange } from '../../access-events.ts'
 import { workerNetwork } from './worker-network.ts'
@@ -212,13 +213,13 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
   })
   const attempts = browserAttempts(lifetime.signal,identify)
   const logins = grants.filter(g=>g.type==='browser')
-  const browserOptions = options.filter(o=>o.grants.some(g=>g.type==='browser'))
+  const browserOptions = options.filter(o=>o.grants.some(g=>g.type==='browser' || (g.type==='network.http' && g.formLogin)))
   if (pkg.declaration.required.filter(g=>g.type==='browser').length>1 ||
       browserOptions.some(o=>o.grants.filter(g=>g.type==='browser').length>1)) {
     throw forbidden('Choose one browser procedure per sign-in method')
   }
   const methods:AuthMethod[] = []
-  const requiredLogin = pkg.declaration.required.some(g=>g.type==='browser')
+  const requiredLogin = pkg.declaration.required.some(g=>g.type==='browser') || rules.some(r=>r.handler==='request' && r.shareWith)
   const methodServers=new Map<string,string>()
   for (const server of servers ?? [undefined]) for (const template of [...(requiredLogin ? [] : [undefined]), ...logins]) {
     const login=template && server ? bindTenant([template],server)[0] as typeof template : template
@@ -327,6 +328,52 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
       },
     })
   }
+  for (const server of servers ?? [undefined]) for (const option of browserOptions) {
+    const grant=tenantGrants(option.grants,server)[0]
+    if (grant.type!=='network.http' || !grant.formLogin) continue
+    const spec=grant.formLogin
+    const binding=formBinding(spec)
+    const id='form-'+binding.slice(0,20)
+    if (server) methodServers.set(id,server)
+    const methodFields:Field[]=[
+      {key:'username',label:'Username',required:true},
+      {key:'password',label:'Password',type:'secret'},
+      {key:'setupKey',label:'Authenticator setup key',type:'secret',description:'Use a Base32 setup key. Switchboard generates a six-digit code on this device.'},
+      {key:'acceptForm',type:'boolean',label:'Send the username, password and one-time code to '+spec.issuer,
+        description:'Sign in to '+spec.origin+(spec.relay?' through '+spec.relay:'')+'. The plugin reads the account page at '+spec.origin+spec.sessionCheck.path+'.'},
+      {key:'renewForm',type:'boolean',default:false,label:'Store both factors for automatic sign-in',
+        description:'The password and authenticator setup key are encrypted together on this instance. Anyone with access to both can sign in as you.'},
+      ...fields.filter(f=>!browserOptions.some(o=>o.field===f.key)),
+    ]
+    for (const g of tenantGrants(grants,server)) if (g.type==='network.http') for (const rule of g.rules) {
+      if (!rule.shareWith) continue
+      methodFields.push({key:shareField(rule),type:'boolean',default:false,
+        label:'Let '+rule.shareWith+' use this session for '+rule.methods.join(', ')+' '+rule.origin+rule.path,
+        description:'The endpoint may echo credentials.'+(rule.navigation && rule.incoming?.includes('GET')?
+          ' A read can send one XML POST matching the approved navigation template.':'')})
+    }
+    methods.push({
+      id,name:'Password and authenticator code · '+spec.origin,fields:methodFields,
+      connectionPolicyTarget:()=>sourceBinding,
+      async connect({config,connection}) {
+        if (config.acceptForm!==true || (connection && (connection.methodId!==id ||
+            connection.config.sourceBinding!==sourceBinding || connection.config.origin!==spec.origin ||
+            connection.credentials.session?.binding!==binding || !connection.account?.id)))
+          throw forbidden('Approve this sign-in method and keep the original account and destination')
+        const {password,setupKey,...publicConfig}=config
+        const saved=connection?.credentials.login
+        if (saved && config.username!==saved.username && (!password || !setupKey))
+          throw forbidden('Enter both factors for the selected username')
+        const login={username:config.username,password:password??saved?.password,setupKey:setupKey??saved?.setupKey}
+        if (!login.password || !login.setupKey) throw forbidden('Enter a password and an authenticator setup key')
+        const {session,account}=await formSignIn(spec,login,identify,lifetime.signal,connection?.account?.id)
+        return {credentials:{session,...(config.renewForm===true?{login}:{})},account,
+          config:{...publicConfig,origin:spec.origin,sourceBinding,[option.field]:true}}
+      },
+      authorize(){ throw forbidden('Use a linked connection') },
+    })
+  }
+  if (requiredLogin && !methods.length) throw forbidden('Approve a sign-in method for this service')
   const oauth=await sharedOAuth(grants,sourceBinding,lifetime.signal,clientSecret)
   const reusable=pkg.declaration.optional.length ? undefined : oauth ?? sharedBearer(grants,sourceBinding,lifetime.signal)
   if (oauth) methods.splice(0,methods.length,oauth)
@@ -419,14 +466,23 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
   }
   registerSessionLinks(service,rules,sourceBinding,lifetime.signal,values=>tenantGrants(selectedGrants(pkg.declaration,enabled(values)),values.origin),
     async (conn,allowed,rule,signal)=>{
+      const form=allowed.flatMap(g=>g.type==='network.http' && g.formLogin?[g.formLogin]:[])
+        .find(spec=>formBinding(spec)===conn.credentials.session?.binding)
       const login=allowed.find(g=>g.type==='browser' && g.mode==='interactive' && g.sessionCheck &&
         browserBinding(g)===conn.credentials.session?.binding)
-      if (!login || login.type!=='browser' || !allowed.some(g=>compatibleRefresh(login,g) &&
-          browserBinding(g)===conn.config.renewalBinding)) return
+      if (!form && (!login || login.type!=='browser' || !allowed.some(g=>compatibleRefresh(login,g) &&
+          browserBinding(g)===conn.config.renewalBinding))) return
       const changed=new AbortController()
       const off=onConnectionChange(id=>{ if (!id || id===conn.id) changed.abort() })
       const offAccess=onAccessChange(()=>changed.abort())
       try {
+        if (form) {
+          if (conn.config.renewForm!==true || !conn.account?.id || !conn.credentials.login ||
+              conn.methodId!=='form-'+formBinding(form).slice(0,20)) return
+          return await renewFormSession(form,conn.credentials.session,conn.credentials.login,conn.account.id,identify,
+            AbortSignal.any([signal,changed.signal,lifetime.signal]))
+        }
+        if (!login || login.type!=='browser') return
         return await renewSession(login,allowed,conn.credentials.session,rule.origin+rule.path,rule.methods[0],
           ()=>pluginBrowserProfiles(p.id).forConnection(conn),
           AbortSignal.any([signal,changed.signal,lifetime.signal]),identify)
