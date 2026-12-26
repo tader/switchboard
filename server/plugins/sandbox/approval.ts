@@ -99,8 +99,9 @@ const operation=z.object({
   summary:z.string().max(512).optional(),description:z.string().max(4096).optional(),
   parameters:z.array(parameter).max(64).optional(),
 })
-function referenceWith<T extends z.ZodType>(body:T,dotted=false) {
-  const mutation=operation.extend({
+function referenceWith<T extends z.ZodType>(body:T,dotted=false,dottedOperation=false) {
+  const item=dottedOperation?operation.extend({operationId:z.string().regex(/^[A-Za-z][A-Za-z0-9._-]{0,95}$/)}):operation
+  const mutation=item.extend({
     requestBody:z.object({
       required:z.boolean().optional(),
       content:z.object({'application/json':z.object({schema:body,example:example.nullable().optional().catch(undefined)})}),
@@ -110,12 +111,19 @@ function referenceWith<T extends z.ZodType>(body:T,dotted=false) {
     openapi:z.string().regex(/^3[.]\d+[.]\d+$/),
     info:z.object({title:z.string().max(256),version:z.string().max(64)}),
     paths:z.record(z.string().max(512).regex(dotted?/^\/[A-Za-z0-9_{}.\/-]*$/:/^\/[A-Za-z0-9_{}\/-]*$/),z.strictObject({
-      get:operation.optional(),post:mutation.optional(),put:mutation.optional(),patch:mutation.optional(),delete:mutation.optional(),
+      get:item.optional(),post:mutation.optional(),put:mutation.optional(),patch:mutation.optional(),delete:mutation.optional(),
     }).refine(path=>Object.keys(path).length>0)),
   })
 }
 export const isolatedReference=referenceWith(simpleBody)
 const adapterReference=referenceWith(bodyShape)
+const gatewayVariant=z.union([bodyShape,z.object({
+  type:z.literal('array'),maxItems:z.number().int().min(1).max(64),items:z.object({oneOf:z.array(bodyShape).min(1).max(4)}),
+})])
+const gatewayReference=referenceWith(z.object({
+  type:z.literal('object'),properties:z.record(propertyName,z.union([bodyShape,z.object({oneOf:z.array(gatewayVariant).min(1).max(4)})])),
+  required:z.array(propertyName).max(64).optional(),additionalProperties:z.literal(false).optional(),
+}),true,true)
 // Only an operation description or query parameter additions can be supplied.
 export const profileOverlay=z.strictObject({
   add:referenceWith(bodyShape,true).optional(),
@@ -165,7 +173,7 @@ export function isolatedPackage(dir:string, manifest:PluginManifest, source?:Sou
     const data=read(file)
     hash.update(JSON.stringify([file,data.length])).update(data)
     const schema=manifest.permissions?.required?.some(g=>(g.type==='network.http' && g.rules.some(r=>r.adapter || r.profile)) || (g.type==='program' && g.bridge))
-      ? adapterReference:isolatedReference
+      ? manifest.permissions.required.some(g=>g.type==='program' && g.bridge?.gateway)?gatewayReference:adapterReference:isolatedReference
     const parsed=JSON.parse(data.toString())
     if (manifest.permissions?.required?.some(g=>g.type==='network.http' && g.rules.some(r=>r.profile))) {
       // Allow only bounded, single-hop local schema references in request bodies.

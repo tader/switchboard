@@ -183,6 +183,14 @@ With `tenant`, each optional feature can contain one `network.connect` or `netwo
 
 A `socket` declaration specifies the endpoint and the JSON greeting, token and reply fields for WebSocket authentication. The worker supplies operation metadata via `operations` and exports `createSession(channel, signal)`. It can read and write messages on the authenticated channel. The host handles the initial credential exchange and closes the socket on revocation. Set `proxy` to true only when clients may send arbitrary frames directly.
 
+### Device pairing and server discovery
+
+Use a single `network.http` rule with `pairing` for a service that signs in at one account origin and can discover a separate server. Review the browser and device endpoints, token header, account fields, directory, server check and API description before installation. The required grant permits client requests at the account origin. Leave the optional server list and permissions empty for account-only access.
+
+Set `tenant` to true. The same optional internet and local network grants as for connection profiles can be offered independently. The owner chooses one network or the list of approved HTTPS servers. The host checks a server from the directory with its registered token, or uses the owner's manually supplied server. Only enter trusted addresses. A manually supplied server may receive the account token when the directory lacks a separate token. An administrator may allow specific public HTTPS subdomains through internet access. Those destinations also require the owner's separate opt-in.
+
+The host constructs the browser redirect and handles sign-in codes and tokens. The worker receives `rank` with server metadata and returns a list of candidate indexes. For `account` it receives the declared public fields and optional server name. Return the account ID and label. The detailed configuration is defined by `ServerPairing` in the plugin API.
+
 ### Isolated authentication adapters
 
 Use an authentication adapter when a service needs a custom sign-in and header format. The plugin can read the connection’s sign-in fields, login responses and saved session. Only approve this for a trusted plugin. Switchboard runs each step in a new isolated process, checks each login request and sends authorized client requests itself. The plugin sees the client method and URL path. It receives no client body, query or API response.
@@ -494,7 +502,24 @@ Switchboard runs the local module with its Node runtime, passes the persistent p
 
 For compatible local connections, the offline migration file’s `bridge` section pins the new package `digest`, original `method` and bridge `sha256`. Include `localId` for a single local account. Named accounts require a matching stored account ID and email. Migration keeps a recovery copy and enables reads only. Reconnect to approve optional actions.
 
+#### Background device programs
+
+Device linking uses a distinct `program` approval with `background: true`, `bridge: {"pairing":["qr"]}` and `actions: ["read"]`. Include `"phone"` in the pairing array only when supported. A single optional matching grant can enable `["write"]`. The user chooses read or write access for each connection.
+
+**The approved external program can link devices, store private session data and communicate over the network with the server account’s full permissions.** Require a separate `bridges` entry per owner as above, including `device: true`. The program runs independently of the isolated plugin worker. In addition to the local module files, a device program may include a nested `runtime` directory. The hash includes the runtime. Protect these files and any volume containing session keys, caches or receipts. After restoring a backup, review the program and host policy again on that machine.
+
+The host starts one process per approved owner as needed. It passes JSON lines with a request ID and input on standard input. Each response has the same ID, an `ok` flag and result. For subscriptions, send one batch at a time and wait for acknowledgement after durable publication. Respond to cancellation and stop using the device when the host closes the pipe. A program or policy change interrupts active work. Verify the effect in the app before retrying.
+
+For upgrades, independently verify the new program and replace its local approval. Keep the existing session data. The offline transition file for a compatible independent connection uses `device` with the package `digest`, original `method`, approved program `sha256`, matching pairing `mode` and original `access`. The tool verifies the owner, account and previous access level. Existing write access also requires both write approvals. An interrupted or expired session may still need pairing again.
+
 #### External programs
+
+A profile gateway can run a separately approved background program. **The program receives the selected profile keys and has the server account’s full permissions**, including access to the local network and internet. Only install a program you trust to enforce the exact operation, destination and profile and to protect stored receipts and keys. Use a small, read-only bundle outside the installed plugin folder.
+
+Declare one required `program` grant with `background: true`, `actions: ["read"]` and `bridge.gateway` containing two disjoint arrays of exact POST paths named `read` and `write`. A service may append a fixed `suffix` to its plugin ID. An optional write grant must have the same declaration with `actions: ["write"]`. The plugin worker only describes the service. Each authorized operation goes directly to the pinned program. It must independently reject read requests that would change data.
+
+Under `bridges` in the host policy, supply the plugin, source, owner, program name, repository, directory, verified bundle SHA-256, actions and `allowUnrestrictedProcess: true`. Add `gateway: { "profiles": [{"id":"sample","baseUrl":"https://service.example.invalid"}], "allowProfileTokens": true }`. Only HTTPS or loopback HTTP endpoints without credentials, queries or fragments are accepted. Each connection owner chooses from this list, enters a JSON map of profile IDs to keys and confirms the transfer separately. Reconnection is required when the approved program or policy changes. Back up the data before upgrading. An imported connection remains inactive until its owner confirms transfer. Optional writes remain off unless selected.
+
 
 **External programs run with the server account’s permissions.** They can bypass the plugin’s network and file restrictions. A foreground `program` grant lists a name, repository and actions. Each matching host entry also needs `name`, `repository`, `action`, an absolute executable `path`, its independently verified lowercase `sha256`, fixed `args` and `allowUnrestrictedProcess` set to true. Provision the executable locally. Switchboard checks the bytes before launching a temporary copy. `ctx.program.run(name, action)` returns standard output. There is no shell argument field. Use only a trusted, standalone executable that can finish within four seconds.
 
@@ -688,9 +713,13 @@ For a service that uses a temporary browser for operations, the offline migratio
 
 To keep a local linked connection, migrate its sign-in connection first. Have the owner reconnect and explicitly approve each shared route. Stop the instance again. In the linked plugin’s transition file, the `linked` section pins its `digest`, original `method`, session `format`, `origin`, exact `pagePath` (omit it when both plugins use a fixed path), original configuration field for the source ID (`reference`), and the source plugin’s `provider` ID, `providerPath` and `providerDigest`. Both packages must be from the same repository and commit. Check the original `access` level against the reviewed `features` array. Use an empty array for `read`. Other levels require matching feature names in increasing order through the previous level. Use this only when each level grants exactly the same operations as before. Check every route in the preview. Switchboard retains the original connection ID and binds it to the same owner, account and specific source connection. Only the encrypted recovery snapshot retains the old cookie copy.
 
+For a fixed OAuth access choice, use `fixedAccess` with the reviewed package `digest`, original `access` value, matching new `scope`, and the exact list of previously granted scopes in `retained`. Review every retained scope, including identity permissions. A refresh may keep those scopes. A new sign-in requests only the current choice. Use `application: "personal"` for a connection’s own client. To reuse an administrator application from a helper in the same repository, pin its `id`, `path` and `commit` in `application` before updating that helper. This copies its client settings into the destination’s host-managed application settings. Verify the client, issuer and destination before applying. Existing conflicting settings and shared token records stop this conversion.
+
 For delegated connections use `"methods":["service-account"]` only after verifying that each previous access level corresponds to the same scope in the new declaration. The tool matches `readonly` or `full` to one unambiguous choice and verifies the stored subject and issuer. It cannot infer previous scopes from a private key. Compare the selected scope and token URL in the preview with the previous configuration.
 
 #### Transfer a session to an isolated authentication adapter
+
+For a device-pairing connection, replace `methods` with `pairing`. Supply the reviewed package SHA-256 `digest`, original `method`, existing device UUID as `clientId`, exact original server or account URL as `target`, and the corresponding `mode` (`account`, `approved`, `internet` or `local`). Verify the device identifier using the old installation's records. The migration leaves extra account subdomains off.
 
 For a host-managed connection profile, replace `methods` with `profile`. Include the reviewed package SHA-256 `digest`, original `service` and `method` IDs, exact existing base URL including any context path as `target`, and the approved `mode` (`fixed`, `approved`, `internet` or `local`). For an existing named static credential, also provide its original ID as `shared`. Only the same owner, format and destination can retain this link. Verify the account check paths and any OAuth application endpoints with the owner before applying. The procedure retains encrypted credentials and rebinds approved connections one at a time.
 

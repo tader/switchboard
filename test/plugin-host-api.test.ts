@@ -205,3 +205,36 @@ test('delegated sign-in pins issuer, subject, scope and endpoint and keeps signi
   scope='write'
   await assert.rejects(use(read,conn,true),/Invalid service token/)
 })
+
+test('personal clients stay separate from the installed application during refresh',async()=>{
+  const auth={authorizeUrl:issuer+'/start',tokenUrl:issuer+'/token',scopes:['identity'],confidential:true,
+    access:[{scope:'read',readOnly:true}]}
+  const r=rule({hostApi:{identityPath:'/v1/subject',signIn:auth}})
+  let granted='identity read previous'
+  let calls=0
+  const send:typeof approvedRequest=async(_,url,_signal,method,body)=>{
+    assert.equal(url,auth.tokenUrl)
+    assert.equal(method,'POST')
+    assert(body instanceof URLSearchParams)
+    assert.equal(body.get('client_id'),'individual')
+    assert.equal(body.get('client_secret'),'personal-secret')
+    calls++
+    return Response.json({access_token:'renewed',scope:granted})
+  }
+  const {service}=await hostService('demo','Demo',r,'source',signal,'admin','admin-secret',send)
+  const [admin,personal]=service.authMethods
+  const config={clientId:'individual',clientSecret:'personal-secret',retainedScopes:granted.split(' ')}
+  const start:any=await personal.connect({config,state:'state',callbackUrl:'https://example.org/callback'} as any)
+  assert.equal(new URL(start.redirect).searchParams.get('scope'),'identity read')
+  assert(!start.redirect.includes('secret'))
+  const conn:any={methodId:personal.id,config,credentials:{scope:granted,accessToken:'old',refreshToken:'refresh'}}
+  const req:any={url:new URL(origin+'/v1/items'),method:'GET',headers:new Headers()}
+  await assert.rejects(async()=>admin.authorize(req,conn,{force:true}),/Reconnect/)
+  await assert.rejects(async()=>personal.authorize({...req,method:'POST'},conn,{force:true}),/Read-only/)
+  assert.equal(calls,0)
+  await personal.authorize(req,conn,{force:true})
+  assert.equal(req.headers.get('authorization'),'Bearer renewed')
+  granted+=' extra'
+  await assert.rejects(async()=>personal.authorize(req,conn,{force:true}),/Unexpected OAuth permissions/)
+  await assert.rejects(async()=>personal.authorize(req,{...conn,config:{...config,retainedScopes:['identity','read']}},{force:true}),/Reconnect/)
+})

@@ -38,9 +38,15 @@ test('review renders distinct browser, program, API and unrestricted warnings', 
     assert.ok(program.includes(phrase));
   const fixed=render({type:'program',name:'sample',repository:'example/tool',fixedCommand:true,actions:['run']});
   assert.ok(fixed.includes('exact command') && fixed.includes('server account'));
+  const gateway=render({type:'program',name:'sample',repository:'example/tool',bridge:{gateway:{read:['/read'],write:['/edit']}},actions:['read']});
+  for (const phrase of ['Share profile keys','POST /read','administrator']) assert.ok(gateway.includes(phrase),phrase);
+  assert(!gateway.includes('/edit'));
   const bridge=render({type:'program',name:'sample',repository:'example/tool',bridge:{},actions:['write']});
   for (const phrase of ['write','external program sample','full permissions','approve its files','survive revocation'])
     assert.ok(bridge.includes(phrase),phrase);
+  const device=render({type:'program',name:'sample',repository:'example/tool',bridge:{pairing:['qr']},background:true,actions:['read']});
+  for (const phrase of ['background','links your device','over the network','full permissions'])
+    assert.ok(device.includes(phrase),phrase);
   const flow = render({type:'program',name:'sample',repository:'example/tool',workflow:{base:'/drafts'},background:true,actions:['preview','commit','cancel']});
   for (const phrase of ['Transfer approved browser lookup cookies','/drafts/{id}/preview','five-minute','exact preview'])
     assert.ok(flow.includes(phrase),phrase);
@@ -79,6 +85,12 @@ test('review renders distinct browser, program, API and unrestricted warnings', 
     profile:{name:'Example',label:'Token',auth:'bearer',checks:[{path:'/me'}],socket:{path:'/socket',proxy:true}}}]});
   for (const phrase of ['Server chosen per connection','Local HTTP sends credentials in plain text','GET https://tenant.invalid/me',
     'Plugin code can send and read messages','raw proxy access']) assert.ok(profile.includes(phrase));
+  const pairing=render({type:'network.http',rules:[{origin:'https://example.org',path:'/',methods:['GET'],query:[],
+    pairing:{tokenHeader:'x-auth',account:'/me',device:{start:{path:'/issue'},verification:'https://example.org/verify'},
+      browser:{start:{path:'/issue',query:{mode:'browser'}},authorize:'https://example.org/open'},publicFields:['name'],
+      registry:{path:'/services'},probe:'/check',poll:'/tickets',suffixes:['example.org'],reference:'https://example.org/description.yaml'}}]});
+  for (const phrase of ['POST https://example.org/issue','/issue?mode=browser','manually selected server may receive the account token',
+    'public HTTPS subdomains','GET https://example.org/services']) assert.ok(pairing.includes(phrase));
   const unrestricted = renderToStaticMarkup(createElement(UnrestrictedNotice));
   for (const phrase of ['all credentials', 'local networks', 'start other programs', 'dependency', 'independent processes'])
     assert.ok(unrestricted.includes(phrase));

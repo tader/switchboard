@@ -31,7 +31,7 @@ async function owner(ctx:ContractContext) {
 export function bindContracts(names:string[],invoke:(
   handler:string,args:object,ctx:ContractContext,user:string,readOnly:boolean,
 )=>Promise<unknown>,collect=false,watch?:{
-  receive:(ctx:ContractWatchContext, publish:(message:string,signal:AbortSignal)=>Promise<void>)=>Promise<void>
+  receive:(ctx:ContractWatchContext, publish:(message:string,signal:AbortSignal)=>Promise<void>,checkpoint?:string)=>Promise<void>
   transform:(message:string,checkpoint:string|undefined,signal:AbortSignal)=>Promise<unknown>
 }):ContractDefinition|undefined {
   if (!names.length && !collect && !watch) return
@@ -68,7 +68,7 @@ export function bindContracts(names:string[],invoke:(
         signal.throwIfAborted()
         await ctx.publish(result)
         checkpoint=result.checkpoint
-      })
+      },checkpoint)
     }
   }
   return definition
