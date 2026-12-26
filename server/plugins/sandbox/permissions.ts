@@ -145,8 +145,13 @@ const grant = z.discriminatedUnion('type', [
   z.strictObject({ type:z.literal('secrets.read'), name:key }),
   z.strictObject({ type:z.literal('program'), name:key, repository:z.string().regex(/^[\w.-]+\/[\w.-]+$/), actions:list(key), background:z.boolean().default(false) }),
 ])
+export const tenantTemplate='https://tenant.invalid'
+export const tenantOrigins=z.array(origin.refine(raw=>raw.startsWith('https://') &&
+  !raw.includes('*') && !new URL(raw).hostname.endsWith('.invalid'))).min(1).max(16).refine(items=>new Set(items).size===items.length)
+
 export const permissionSchema = z.strictObject({
   version:z.literal(1),
+  tenant:z.literal(true).optional(),
   required:z.array(grant).max(128),
   optional:z.array(z.strictObject({ feature:key, reason:z.string().trim().min(1).max(512), grants:list(grant) })).max(64).default([]),
 }).refine(value => new Set(value.optional.map(o => o.feature)).size === value.optional.length)
@@ -155,6 +160,9 @@ export const permissionSchema = z.strictObject({
     if (all.some(g=>g.type==='browser' && g.oidc &&
       !all.some(s=>s.type==='secrets.read' && s.name===g.oidc?.secret))) return false
     const rules=all.flatMap(g=>g.type==='network.http'?g.rules:[])
+    if (value.tenant && (!rules.length || !all.every(g=>g.type==='network.http' ||
+        (g.type==='browser' && !!g.sessionCheck && new URL(g.start).origin===tenantTemplate)) ||
+        !rules.every(r=>r.origin===tenantTemplate && r.handler==='request' && !!(r.sessionFrom || r.shareWith)))) return false
     if (all.some(g=>g.type==='browser' && g.sessionCheck && (!rules.length ||
       rules.some(r=>!r.shareWith || r.handler!=='request' || r.origin!==new URL(g.start).origin ||
         !r.path.startsWith(g.sessionCheck!.cookiePath))))) return false
@@ -184,6 +192,18 @@ export const permissionSchema = z.strictObject({
 export type Permissions = z.output<typeof permissionSchema>
 export type PermissionDeclaration = z.input<typeof permissionSchema>
 export type Grant = z.output<typeof grant>
+
+// Only the two origin-bearing fields of a validated linked declaration vary.
+export function bindTenant(grants:Grant[],server:string):Grant[] {
+  tenantOrigins.parse([server])
+  return grants.map(g=>{
+    if (g.type==='browser' && new URL(g.start).origin===tenantTemplate)
+      return {...g,start:server+g.start.slice(tenantTemplate.length)}
+    if (g.type==='network.http' && g.rules.every(r=>r.origin===tenantTemplate))
+      return {...g,rules:g.rules.map(r=>({...r,origin:server}))}
+    throw Error('Invalid tenant grant')
+  })
+}
 
 export function executable(grant:Grant) {
   switch (grant.type) {

@@ -292,6 +292,8 @@ Renew expired sessions through the signing-in service. If the source connection 
 
 ### Sharing routes with a request handler
 
+To let administrators choose the servers for a linked worker, set `tenant: true` in both permission declarations. Use `https://tenant.invalid` for every route origin and for the origin of the browser start URL. Include a browser account check on the provider. During installation or in **Review plugin access**, enter up to 16 exact HTTPS origins without a trailing slash. Users select the same server on both connections. Removing a server blocks access for its existing connections. A connection cannot transfer its browser session to another server.
+
 For a worker that processes several authenticated pages, declare `handler: "request"` and list the client methods in `incoming` on both sides. Use `shareWith` on the browser service and `sessionFrom` on the receiving service. All routes must use the same pair of services and the same public HTTPS origin. Give each route one exact path. Both plugins must agree on the path, methods, allowed query names and headers, encoding and request limits. Clients use the receiving connection.
 
 The browser connection owner approves each shared route separately. The receiving connection can select a subset through optional features. Switchboard checks all selected routes at connection time and checks the source again before sending requests. Changing the selection requires reconnecting. The worker receives the origin and any linked account ID and label in `args.linked`. It can read page content, including any credentials echoed by the server.

@@ -205,3 +205,19 @@ test('linked renewal checks incoming methods, consent and concurrent session cha
   await assert.rejects(run())
   assert.equal(saves,1)
 })
+
+test('tenant selection requires exact HTTPS origins and only applies to linked worker routes',async()=>{
+  const {tenantOrigins,tenantTemplate,bindTenant}=await import('../server/plugins/sandbox/permissions.ts')
+  for(const list of [[],[origin,origin],Array(17).fill(origin),[tenantTemplate],['http://example.org'],
+    ['https://*.example.org'],[origin+'/'],[origin+'?redirect'],['https://user@example.org']])
+    assert.equal(tenantOrigins.safeParse(list).success,false)
+  const rule={origin:tenantTemplate,path:'/data',handler:'request',methods:['GET'],incoming:['GET']}
+  const declaration=(fields:object)=>permissionSchema.parse({version:1,tenant:true,
+    required:[{type:'network.http',rules:[{...rule,...fields}]}]})
+  assert.throws(()=>declaration({}))
+  assert.throws(()=>declaration({sessionFrom:'source',origin}))
+  const template=declaration({sessionFrom:'source'})
+  const result=bindTenant(template.required,origin)
+  assert.equal((result[0] as any).rules[0].origin,origin)
+  assert.equal((template.required[0] as any).rules[0].origin,tenantTemplate)
+})

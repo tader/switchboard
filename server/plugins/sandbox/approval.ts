@@ -6,11 +6,11 @@ import { relative, join } from 'node:path'
 import { z } from 'zod'
 import { now, one, db } from '../../db.ts'
 import { badRequest } from '../../http.ts'
-import { executable, permissionSchema, reviewUpdate, selectedGrants, type Approval } from './permissions.ts'
+import { tenantOrigins, executable, permissionSchema, reviewUpdate, selectedGrants, type Approval } from './permissions.ts'
 import type { PluginManifest } from '../api.ts'
 
 type Source = { repo:string; path:string }
-export type Decision = Approval & { dependencies?:string[]; unrestricted?:true; digest:string; actor:string; at:number }
+export type Decision = Approval & { tenants?:string[]; dependencies?:string[]; unrestricted?:true; digest:string; actor:string; at:number }
 
 // The local marker is excluded from backups. A restored database alone must
 // never revive a revoked decision or grant privileges on another machine.
@@ -143,21 +143,27 @@ export function isolatedPackage(dir:string, manifest:PluginManifest, source?:Sou
   const declaration = permissionSchema.parse('permissions' in manifest ? manifest.permissions : undefined)
   const previous = prior(manifest.id)
   const review = reviewUpdate(previous?.unrestricted ? undefined : previous,identity,declaration)
+  const tenants=previous?.source===identity && declaration.tenant ? previous.tenants : undefined
+  if (!!declaration.tenant!==!!previous?.tenants || (declaration.tenant && !tenantOrigins.safeParse(tenants).success))
+    review.requiresReview=true
   const dependencies=dependencyIds(manifest)
   if (dependencies.some(id=>!previous?.dependencies?.includes(id))) review.requiresReview=true
-  return {digest, identity, dependencies, apiReference, bundle, code:code.toString(), declaration, previous, review}
+  return {digest, identity, tenants, dependencies, apiReference, bundle, code:code.toString(), declaration, previous, review}
 }
 
-export const approvals = z.array(z.strictObject({id:z.string(), unrestricted:z.literal(true).optional(), features:z.array(z.string()).max(64)})).max(256)
+export const approvals = z.array(z.strictObject({id:z.string(), tenants:tenantOrigins.optional(), unrestricted:z.literal(true).optional(), features:z.array(z.string()).max(64)})).max(256)
   .refine(rows => new Set(rows.map(row => row.id)).size === rows.length)
 
-export function approve(pkg:ReturnType<typeof isolatedPackage>, actor:string, features?:string[]):Decision {
+export function approve(pkg:ReturnType<typeof isolatedPackage>, actor:string, features?:string[], origins?:string[]):Decision {
   if (!features && pkg.review.requiresReview) throw badRequest('This plugin requires isolated execution and permission approval.')
+  const tenants=origins ?? pkg.tenants
+  if (pkg.declaration.tenant ? !tenantOrigins.safeParse(tenants).success : tenants!==undefined)
+    throw badRequest('Choose exact HTTPS server origins for this plugin')
   const enabled = features ?? pkg.review.candidate.features
   if (enabled.some(f => !pkg.declaration.optional.some(o => o.feature === f))) throw badRequest('Unknown optional feature')
   const grants = selectedGrants(pkg.declaration,enabled)
   if (!grants.every(executable)) throw badRequest('This runtime does not support a selected permission')
-  return {source:pkg.identity, dependencies:pkg.dependencies, digest:pkg.digest, grants, features:enabled, actor, at:now()}
+  return {source:pkg.identity, tenants, dependencies:pkg.dependencies, digest:pkg.digest, grants, features:enabled, actor, at:now()}
 }
 
 // Hash every file that will be copied into the unrestricted module directory.

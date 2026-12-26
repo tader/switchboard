@@ -522,7 +522,7 @@ export async function startConnect(
   const inputConfig = { ...(input.config ?? {}) };
   if (source) for (const key of JSON.parse(source.config_keys)) if (inputConfig[key] === '' || inputConfig[key] === undefined) delete inputConfig[key];
   const cfg = validateConfig(method, source ? { ...decrypt(source.config_enc), ...importCredential(method, decrypt(source.credentials_enc)), ...inputConfig } : inputConfig, previous);
-  bindSessionLink(user.id, service, cfg, loadConnection);
+  bindSessionLink(user.id, service, cfg, loadConnection, method.id);
   if (source) {
     const candidate = { ...existing, id: existing?.id ?? '', name: existing?.name ?? '', serviceId, methodId: method.id, config: cfg, credentials: importCredential(method, decrypt(source.credentials_enc)) } as Connection;
     assertCompatible(source, candidate, method);

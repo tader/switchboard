@@ -1593,7 +1593,8 @@ test('approved host API signs in through managed settings and keeps proxy calls 
   }finally{commit=old;}
 });
 
-test('linked worker uses the owner session through the proxy only for enabled operations',async t=>{
+for(const tenant of [false,true]) test('linked worker uses the owner session through the proxy only for enabled operations'+(tenant?' on an approved tenant':''),async t=>{
+  const suffix=tenant?'-tenant':'';
   const {createUser}=await import('../server/users.ts');
   const {plugins}=await import('../server/plugins/manager.ts');
   const {startConnect}=await import('../server/connections.ts');
@@ -1605,12 +1606,14 @@ test('linked worker uses the owner session through the proxy only for enabled op
   const {EventEmitter}=await import('node:events');
   const {Readable}=await import('node:stream');
   const gh=await import('../server/plugins/github.ts');
-  const user=createUser('worker-owner','admin');
-  const source='sample-provider',reader='sample-consumer',old=commit;
+  const user=createUser('worker-owner'+suffix,'admin');
+  const source='sample-provider'+suffix,reader='sample-consumer'+suffix,old=commit;
   const origin='https://93.184.216.34';
-  const login={type:'browser' as const,mode:'interactive' as const,start:origin+'/login',sessionCookie:'sample'};
-  const page={origin,handler:'request',path:'/page',methods:['GET'],incoming:['GET','PUT']};
-  const save={origin,handler:'request',path:'/save',methods:['POST'],incoming:['PUT'],form:true,maxPosts:100};
+  const tenants=tenant?[origin,'https://second.example.org']:undefined;
+  const server=tenant?'https://tenant.invalid':origin;
+  const login={type:'browser' as const,mode:'interactive' as const,start:server+'/login',sessionCookie:'sample',...(tenant?{complete:'/done',sessionCheck:{cookiePath:'/',path:'/account'}}:{})};
+  const page={origin:server,handler:'request',path:'/page',methods:['GET'],incoming:['GET','PUT']};
+  const save={origin:server,handler:'request',path:'/save',methods:['POST'],incoming:['PUT'],form:true,maxPosts:100};
   const seen:string[]=[];
   let markStarted!:()=>void, release!:()=>void;
   const started=new Promise<void>(resolve=>{markStarted=resolve;});
@@ -1630,12 +1633,12 @@ test('linked worker uses the owner session through the proxy only for enabled op
   });
   try {
     for(const id of [source,reader]) {
-      commit=id===source?'ee171':'ee172';
+      commit=tenant?(id===source?'ee173':'ee174'):(id===source?'ee171':'ee172');
       const grant=(...routes:object[])=>({type:'network.http',rules:routes.map(r=>id===source?{...r,shareWith:reader}:{...r,sessionFrom:source})});
       const permissions=id===source?{version:1,required:[login,grant(page,save)]}:
         {version:1,required:[grant(page)],optional:[{feature:'edit',reason:'Edit items',grants:[grant(save)]}]};
       versions[commit]=await tarball(id,{
-        'plugins/hello/plugin.json':JSON.stringify({name:id,id,version:'1.0.0',permissions}),
+        'plugins/hello/plugin.json':JSON.stringify({name:id,id,version:'1.0.0',permissions:{...permissions,tenant:tenant||undefined}}),
         'plugins/hello/index.ts':`export default async (ctx,args)=>{
           if(args.action==='describe') return {name:'Sample'}
           if(JSON.stringify(args).includes('fixture-cookie') || args.linked.account.id!=='subject') throw Error()
@@ -1650,7 +1653,7 @@ test('linked worker uses the owner session through the proxy only for enabled op
         }`,
       });
       const plan=await gh.previewInstall({repo:'owner/repo',path:'plugins/hello'});
-      await gh.applyPlan(plan.planId,{},[{id,features:id===reader?['edit']:[]}]);
+      await gh.applyPlan(plan.planId,{},[{id,tenants,features:id===reader?['edit']:[]}]);
     }
     const method=plugins.service(source)!.authMethods[0];
     const shares=method.fields!.filter(f=>f.key.startsWith('share_'));
@@ -1660,11 +1663,17 @@ test('linked worker uses the owner session through the proxy only for enabled op
     const pkg=plugins.get(source);
     const identity=isolatedPackage(pkg.dir,pkg.manifest,pkg.source).identity;
     const config={origin,sourceBinding:createHash('sha256').update(identity).digest('hex'),[shares[0].key]:true};
-    const credentials={session:{binding:browserBinding(login),value:'fixture-cookie'}};
+    const credentials={session:{binding:browserBinding({...login,start:origin+'/login'}),value:'fixture-cookie'}};
     run(`INSERT INTO connections(id,user_id,service_id,method_id,name,account_id,account_label,config_enc,credentials_enc,status,created_at,updated_at)
-      VALUES(?,?,?,?,?,'subject','Subject',?,?,'ok',1,1)`,'worker-login',user.id,source,method.id,'worker-browser',encrypt(config),encrypt(credentials));
+      VALUES(?,?,?,?,?,'subject','Subject',?,?,'ok',1,1)`,'worker-login'+suffix,user.id,source,method.id,'worker-browser',encrypt(config),encrypt(credentials));
     const edit=plugins.service(reader)!.authMethods[0].fields!.find(f=>f.key.startsWith('feature_'))!.key;
-    const link=(enabled:boolean)=>startConnect(user,{service:reader,name:enabled?'writer':'reader',config:{browserConnection:'worker-browser',[edit]:enabled}});
+    if(tenant) {
+      assert.equal(plugins.service(source)!.authMethods.length,2);
+      assert.equal(plugins.service(reader)!.authMethods.length,2);
+      await assert.rejects(startConnect(user,{service:reader,method:plugins.service(reader)!.authMethods[1].id,
+        name:'wrong',config:{browserConnection:'worker-browser'}}));
+    }
+    const link=(enabled:boolean)=>startConnect(user,{service:reader,method:plugins.service(reader)!.authMethods[0].id,name:enabled?'writer':'reader',config:{browserConnection:'worker-browser',[edit]:enabled}});
     const read=await link(false);
     if(read.status!=='connected')assert.fail();
     await assert.rejects(link(true));
@@ -1677,13 +1686,20 @@ test('linked worker uses the owner session through the proxy only for enabled op
     assert.equal(await (await pending).response.json(),'allowed');
     const write=(id:string)=>execute(user,id,{method:'PUT',url:'/items',body:'{}'});
     await assert.rejects(write(read.connection.id));
-    run('UPDATE connections SET config_enc=? WHERE id=?',encrypt({...config,[shares[1].key]:true}),'worker-login');
+    run('UPDATE connections SET config_enc=? WHERE id=?',encrypt({...config,[shares[1].key]:true}),'worker-login'+suffix);
     const writer=await link(true);
     if(writer.status!=='connected')assert.fail();
     assert.equal(await (await write(writer.connection.id)).response.json(),'allowed');
-    run('UPDATE connections SET config_enc=? WHERE id=?',encrypt(config),'worker-login');
+    run('UPDATE connections SET config_enc=? WHERE id=?',encrypt(config),'worker-login'+suffix);
     await assert.rejects(write(writer.connection.id));
     assert.deepEqual(seen,['/page','/page',...Array(100).fill('/save')]);
+    if(tenant) {
+      const review=plugins.reviewAccess(plugins.get(source))!;
+      assert.deepEqual(review.tenants,tenants);
+      await plugins.changeAccess(source,user.id,{revision:review.revision,action:'isolated',features:[],tenants:[tenants![1]]});
+      await assert.rejects(fetchItems());
+      assert.equal(seen.length,102);
+    }
     await gh.uninstall(reader);
     await gh.uninstall(source);
   } finally {commit=old;}

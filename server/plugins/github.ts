@@ -22,6 +22,7 @@ export interface UpdateOptions { channel?: 'latest' | 'release' | 'branch'; ref?
 export interface UpdateRequest extends UpdateOptions { id: string }
 export interface PlanChange {
   dependencies?:string[];
+  tenants?: string[];
   permissions?: import('./sandbox/permissions.ts').Permissions;
   accessChanges?: {sourceChanged:boolean; added:import('./sandbox/permissions.ts').Grant[]; removed:import('./sandbox/permissions.ts').Grant[]};
   approvalRequired?: boolean;
@@ -386,7 +387,7 @@ async function buildPlanNow(installations: { input: RepoRef; expectedId?: string
           added:pkg?.review.added ?? [], removed:pkg?.review.removed ?? [],
         }} : {}),
         ...(legacy ? {dependencies:legacy.dependencies,approvalRequired:!legacy.approved} : {}),
-        ...(pkg ? { dependencies:pkg.dependencies, permissions:pkg.declaration, approvalRequired:pkg.review.requiresReview, features:pkg.review.candidate.features } : {}),
+        ...(pkg ? { dependencies:pkg.dependencies, permissions:pkg.declaration, tenants:pkg.tenants, approvalRequired:pkg.review.requiresReview, features:pkg.review.candidate.features } : {}),
         upgradeNotice: upgradeNotice(previous, c),
         source: c.source, connectionPolicyAdvisory: connectionPolicyAdvisory(previous?.manifest.version ?? null, c.manifest),
         ...(c.manifest.kind === 'contract' && selector ? { contract: {
@@ -464,7 +465,7 @@ async function applyPlanNow(planId: string, ctx: GithubContext, reload: (ids: st
       if (choice?.unrestricted) throw badRequest('Invalid isolated approval');
       const pkg = isolatedPackage(path.join(c.archive.dir,c.rel),c.manifest,c.source);
       if (pkg.digest !== plan.digests.get(c.manifest.id)) throw stale();
-      accepted.set(c.manifest.id,approve(pkg,owner(ctx),choice?.features));
+      accepted.set(c.manifest.id,approve(pkg,owner(ctx),choice?.features,choice?.tenants));
     }
     // Recheck explicit/successful saved connections before code can be installed.
     for (const c of plan.candidates) {

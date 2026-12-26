@@ -511,21 +511,21 @@ class PluginManager {
     if (p.origin !== 'installed' || p.manifest.kind === 'contract' || p.manifestError) return;
     if ('permissions' in p.manifest) {
       const pkg = isolatedPackage(p.dir,p.manifest,p.source);
-      return { revision:reviewRevision(p.id,pkg.identity,pkg.digest), digest:pkg.digest, permissions:pkg.declaration, features:pkg.review.candidate.features,
+      return { revision:reviewRevision(p.id,pkg.identity,pkg.digest), digest:pkg.digest, permissions:pkg.declaration, tenants:pkg.tenants, features:pkg.review.candidate.features,
         approved:pkg.previous?.digest === pkg.digest && !pkg.review.requiresReview };
     }
     const pkg = legacyPackage(p.dir,p.manifest,p.source);
     return { revision:reviewRevision(p.id,pkg.identity,pkg.digest), digest:pkg.digest, approved:pkg.current };
   }
 
-  changeAccess(id:string, actor:string, input:{revision:string; action:'revoke'|'isolated'|'unrestricted'; features:string[]}) {
+  changeAccess(id:string, actor:string, input:{revision:string; action:'revoke'|'isolated'|'unrestricted'; tenants?:string[]; features:string[]}) {
     return this.mutate(async reload => {
       const p = this.get(id);
       const review = this.reviewAccess(p);
       if (!review || review.revision !== input.revision) throw badRequest('Plugin changed. Review access again.');
       let decision: ReturnType<typeof readDecision>;
       if (input.action === 'isolated' && review.permissions) {
-        decision = approve(isolatedPackage(p.dir,p.manifest,p.source),actor,input.features);
+        decision = approve(isolatedPackage(p.dir,p.manifest,p.source),actor,input.features,input.tenants);
       } else if (input.action === 'unrestricted' && !review.permissions) {
         decision = unrestrictedDecision(legacyPackage(p.dir,p.manifest,p.source),actor);
       } else if (input.action !== 'revoke') throw badRequest('Invalid approval mode');

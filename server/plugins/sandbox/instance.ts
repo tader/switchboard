@@ -10,7 +10,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { onAccessChange } from '../../access-events.ts'
 import { workerNetwork } from './worker-network.ts'
 import { handlerNetwork } from './handler-network.ts'
-import { executable, featureField, workerBoundary, forHandler, selectedGrants, type Grant } from './permissions.ts'
+import { bindTenant, executable, featureField, workerBoundary, forHandler, selectedGrants, type Grant } from './permissions.ts'
 import { backgroundPrograms } from './background.ts'
 import { resources } from './resources.ts'
 import { config } from '../../config.ts'
@@ -61,6 +61,11 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     ...o, field:featureField(pkg.identity,o),
   }))
   const enabled = (values?:Record<string,unknown>)=>options.filter(o=>values?.[o.field]===true).map(o=>o.feature)
+  const tenantGrants=(allowed:Grant[],server:unknown)=>{
+    if (!pkg.declaration.tenant) return allowed
+    if (typeof server!=='string' || !pkg.tenants?.includes(server)) throw forbidden('Choose an approved server')
+    return bindTenant(allowed,server)
+  }
   const needsBoundary=(allowed:Grant[])=>allowed.some(g=>g.type==='secrets.read') &&
     allowed.some(g=>g.type==='network.http' && g.rules.some(r=>r.incoming))
   const workerBound=(values:Record<string,unknown>)=>{
@@ -146,7 +151,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
       description:'Sent to '+rule.methods.join(', ')+' '+rule.origin+rule.path+' for '+(rule.handler ?? 'proxy requests')+'. The endpoint may echo the token.'})
   }
   const receive=rules.find(rule=>rule.sessionFrom)
-  if (receive) fields.push({key:'browserConnection',required:true,
+  if (receive && !pkg.declaration.tenant) fields.push({key:'browserConnection',required:true,
     label:'Browser connection from '+receive.sessionFrom,description:'Enter your connection name or ID. Its session will be used for approved routes on '+receive.origin+'.'})
   const watch=info.watch && rules.find(rule=>rule.handler==='watch')
   if (watch) fields.push({key:watchField(watch),type:'boolean',default:false,
@@ -186,19 +191,25 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
   }
   const methods:AuthMethod[] = []
   const requiredLogin = pkg.declaration.required.some(g=>g.type==='browser')
-  for (const login of [...(requiredLogin ? [] : [undefined]), ...logins]) {
+  const methodServers=new Map<string,string>()
+  for (const server of pkg.tenants ?? [undefined]) for (const template of [...(requiredLogin ? [] : [undefined]), ...logins]) {
+    const login=template && server ? bindTenant([template],server)[0] as typeof template : template
+    const routes=server ? bindTenant(grants,server).flatMap(g=>g.type==='network.http'?g.rules:[]) : rules
     if (login?.sessionCheck && login.mode==='background') continue
     if (login?.oidc && !secretNames.includes(login.oidc.secret)) continue
-    const option = browserOptions.find(o=>login && o.grants.includes(login))
+    const option = browserOptions.find(o=>template && o.grants.includes(template))
     const methodFields = fields.filter(f=>!browserOptions.some(o=>o.field===f.key) &&
       (!login?.oidc || f.key!=='secret_'+login.oidc.secret))
-    const refresh = login && browserOptions.find(o=>o.grants.length===1 && compatibleRefresh(login,o.grants[0]))
-    if (refresh) {
-      const grant=refresh.grants[0]
+    if (server && receive) methodFields.push({key:'browserConnection',required:true,
+      label:'Browser connection from '+receive.sessionFrom,description:'Choose your connection for '+server+'.'})
+    const refresh = template && browserOptions.find(o=>o.grants.length===1 && compatibleRefresh(template,o.grants[0]))
+    const background=refresh && (server ? bindTenant(refresh.grants,server)[0] : refresh.grants[0])
+    if (refresh && background) {
+      const grant=background
       if (grant.type==='browser') methodFields.push({key:refresh.field,type:'boolean',default:false,
         label:'Renew expiring sessions in the background',description:grant.start+' can access the internet and local network through this browser profile.'})
     }
-    if (login?.sessionCookie) for (const rule of rules) {
+    if (login?.sessionCookie) for (const rule of routes) {
       if (rule.shareWith && rule.origin===new URL(login.start).origin) methodFields.push({
         key:shareField(rule),type:'boolean',default:false,label:'Let '+rule.shareWith+' use this session for '+rule.methods.join(', ')+' '+rule.origin+rule.path,
         description:'Only your own linked connections can use this session. The endpoint may echo credentials.'})
@@ -206,9 +217,12 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     if (login) methodFields.push({key:'acceptBrowserNetwork',type:'boolean',label:'Allow the browser to reach internet and local network sites',description:'The browser starts at '+login.start+'. Redirects and page resources can contact other sites, including localhost.'+
       (login.sessionCheck ? ' The plugin reads the account check response from '+new URL(login.sessionCheck.path,login.start).href+'.' : '')+
       (login.oidc ? ' Enable '+login.oidc.secret+' to share ID and refresh tokens from '+login.oidc.issuer+' with the plugin.' : '')})
+    const id=login ? 'login-'+browserBinding(login).slice(0,20) :
+      server ? 'linked-'+createHash('sha256').update(server).digest('hex').slice(0,20) : 'isolated'
+    if (server) methodServers.set(id,server)
     methods.push({
-      id:login ? 'login-'+browserBinding(login).slice(0,20) : 'isolated',
-      name:login ? (option?.reason ?? 'Browser sign-in')+' ('+login.mode+')' : 'Local connection',
+      id,
+      name:(login ? (option?.reason ?? 'Browser sign-in')+' ('+login.mode+')' : 'Local connection')+(server?' · '+server:''),
       fields:methodFields,
       ...(login ? {
         browserProfile:{freshLocal:true},
@@ -219,7 +233,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
       connect:({config:input,browserProfile,state,connection}) => {
         const config:Record<string,any> = {...input}
         if (option) config[option.field]=true
-        const allowed = selectedGrants(pkg.declaration,enabled(config))
+        const allowed = tenantGrants(selectedGrants(pkg.declaration,enabled(config)),server)
         if (login?.oidc) {
           if (!allowed.some(g=>g.type==='secrets.read' && g.name===login.oidc?.secret)) throw forbidden('Enable the session feature for this browser')
           delete config['secret_'+login.oidc.secret]
@@ -236,11 +250,10 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
               !allowed.some(g=>g.type==='filesystem' && g.root===root && g.clientCreate)))
             throw forbidden('Enable folder listing and the approved creation feature first')
         }
-        const bound:Record<string,any> = {...config,sourceBinding,origin:selected(config.origin,allowed)}
+        const bound:Record<string,any> = {...config,sourceBinding,origin:server ?? selected(config.origin,allowed)}
         if (login && rules.some(r=>r.handler==='request' && r.shareWith)) bound.origin=new URL(login.start).origin
         if (login?.sessionCheck && refresh && config[refresh.field]===true) {
-          const background=refresh.grants[0]
-          if(background.type==='browser') bound.renewalBinding=browserBinding(background)
+          if(background?.type==='browser') bound.renewalBinding=browserBinding(background)
         }
         if (needsBoundary(allowed))
           bound.workerBoundary=workerBoundary(pkg.identity,allowed)
@@ -269,7 +282,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
         lifetime.signal.throwIfAborted()
         if (connection.config.sourceBinding !== sourceBinding) throw forbidden('Reconnect after a plugin source change')
         if (!login || !refresh || connection.config[refresh.field]!==true || !connection.config.origin) return
-        const allowed=selectedGrants(pkg.declaration,enabled(connection.config))
+        const allowed=tenantGrants(selectedGrants(pkg.declaration,enabled(connection.config)),server)
         const target=selected(connection.config.origin,allowed)+request.url.pathname+request.url.search
         const changed=new AbortController()
         const off=onConnectionChange(id=>{ if (!id || id===connection.id) changed.abort() })
@@ -336,6 +349,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     id:p.id, name:info.name, baseUrl:origin, allowedHosts:['isolated.invalid'],authMethods:methods,
   }
   connectionBindings.set(service, conn => methods.some(method => method.id === conn.methodId) &&
+    (!pkg.declaration.tenant || methodServers.get(conn.methodId)===conn.config.origin) &&
     (conn.methodId === reusable?.id || (conn.config.sourceBinding === sourceBinding && workerBound(conn.config))))
   bindLocal(service,info.localOperations,(args,ctx,readOnly)=>
     localHandler('local',args,readOnly,ctx.user,ctx.conn.id,ctx.conn.methodId,ctx.conn.config,undefined,ctx.signal,ctx.checkAccess))
@@ -370,7 +384,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     service.contracts=other ? {...other,operations:{...other.operations,...folders.operations},
       available:async conn=>[...await other.available(conn),...await folders.available(conn)]} : folders
   }
-  registerSessionLinks(service,rules,sourceBinding,lifetime.signal,values=>selectedGrants(pkg.declaration,enabled(values)),
+  registerSessionLinks(service,rules,sourceBinding,lifetime.signal,values=>tenantGrants(selectedGrants(pkg.declaration,enabled(values)),values.origin),
     async (conn,allowed,rule,signal)=>{
       const login=allowed.find(g=>g.type==='browser' && g.mode==='interactive' && g.sessionCheck &&
         browserBinding(g)===conn.credentials.session?.binding)
@@ -384,7 +398,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
           ()=>pluginBrowserProfiles(p.id).forConnection(conn),
           AbortSignal.any([signal,changed.signal,lifetime.signal]),identify)
       } finally {off();offAccess()}
-    })
+    },methodServers)
   if (duplex.length) bindRelay(service,lifetime.signal,sourceBinding,values=>selectedGrants(pkg.declaration,enabled(values)))
   if (grants.some(g=>g.type==='program' && g.background)) manager=backgroundPrograms()
   localDispatch.set(service,async (url,method,signal,scope) => {
@@ -398,7 +412,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     }
     if (scope?.values && !workerBound(scope.values)) throw forbidden('Review changed permissions before using this connection')
     const activeFeatures = enabled(scope?.values)
-    const effective = selectedGrants(pkg.declaration,activeFeatures)
+    const effective = tenantGrants(selectedGrants(pkg.declaration,activeFeatures),scope?.origin)
     const server = selected(scope?.origin,effective)
     const worker=rules.some(r=>r.handler==='request')
     if (worker && rules.some(r=>r.shareWith)) throw forbidden('Use a linked connection')

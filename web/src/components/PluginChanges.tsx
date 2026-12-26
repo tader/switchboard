@@ -172,6 +172,28 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
   </ul>;
 }
 
+function servers(text:string) {
+  return text.trim().split(/[\s,]+/).filter(Boolean);
+}
+function validServers(text:string) {
+  const values=servers(text);
+  return values.length>0 && values.length<=16 && new Set(values).size===values.length && values.every(value=>{
+    try {
+      const url=new URL(value);
+      return value.length<=512 && url.protocol==='https:' && url.origin===value && !value.includes('*') && !url.hostname.endsWith('.invalid');
+    } catch { return false; }
+  });
+}
+function ServerList({value,onChange,disabled}:{value:string;onChange:(text:string)=>void;disabled:boolean}) {
+  return <label className="block space-y-1">
+    <strong>Approved HTTPS servers</strong>
+    <span className="block">Each address replaces https://tenant.invalid in the permissions below. Users choose one server per connection. Enter up to 16 addresses separated by commas.</span>
+    <Input value={value} onChange={event=>onChange(event.target.value)} disabled={disabled}
+      placeholder="https://one.example.org, https://two.example.org" autoComplete="off" spellCheck={false}/>
+    {value && !validServers(value) && <span className="block">Use unique HTTPS origins without a path, trailing slash or query.</span>}
+  </label>;
+}
+
 export function PluginChangeDialog({ request, onClose, onApplied }: { request: PluginChangeRequest | null; onClose: () => void; onApplied: (plugins: PluginInfo[]) => void }) {
   const [repo, setRepo] = useState('');
   const [ref, setRef] = useState('');
@@ -187,9 +209,11 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
   const [busy, setBusy] = useState(false);
   const [plan, setPlan] = useState<PluginPlan | null>(null);
   const [choices, setChoices] = useState(new Map<string, string[]>());
-  useEffect(() => { setChoices(new Map()); }, [plan]);
+  const [addresses,setAddresses]=useState(new Map<string,string>());
+  useEffect(() => { setChoices(new Map()); setAddresses(new Map()); }, [plan]);
+  const addressText=(c:PluginPlan['changes'][number])=>addresses.get(c.id) ?? c.tenants?.join(', ') ?? '';
   const blocked = plan?.changes.some(c => (
-    (c.permissions && !c.permissions.required.every(supported)) || (c.approvalRequired && !choices.has(c.id))
+    (c.permissions?.tenant && !validServers(addressText(c))) || (c.permissions && !c.permissions.required.every(supported)) || (c.approvalRequired && !choices.has(c.id))
   ));
   useEffect(() => {
     if (!request) return;
@@ -228,7 +252,7 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
     try {
       if (plan) {
         const result = await api<{ plugins: PluginInfo[] }>('/admin/plugins/apply', { body: { planId: plan.planId, approvals: plan.changes.flatMap(c =>
-          choices.has(c.id) ? [{id:c.id, features:choices.get(c.id), unrestricted:c.permissions ? undefined : true}] : []) } });
+          choices.has(c.id) ? [{id:c.id, features:choices.get(c.id), tenants:c.permissions?.tenant?servers(addressText(c)):undefined, unrestricted:c.permissions ? undefined : true}] : []) } });
         onApplied(result.plugins);
       } else {
         const githubConnectionId = connection === 'remembered' ? undefined : connection === 'automatic' ? null : connection;
@@ -268,6 +292,8 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
             <GrantList grants={c.accessChanges.removed}/>
           </details>}
           {c.permissions && <div className="mt-3 space-y-3 border-t border-zinc-200 pt-3 text-[13px] dark:border-zinc-800">
+            {c.permissions.tenant && <ServerList value={addressText(c)} disabled={busy || !c.approvalRequired}
+              onChange={text=>setAddresses(new Map(addresses).set(c.id,text))}/>}
             <div><strong>Isolated plugin</strong>
               {c.permissions.required.length ? <GrantList grants={c.permissions.required}/> : <p>No required permissions</p>}
             </div>
@@ -361,6 +387,7 @@ export function AccessDialog({plugin,access,close,saved}:{
   plugin:PluginInfo; access:NonNullable<PluginInfo['access']>; close:()=>void; saved:()=>void;
 }) {
   const permissions = access.permissions;
+  const [addresses,setAddresses]=useState(access.tenants?.join(', ') ?? '');
   const [features,setFeatures] = useState(() => {
     const options = permissions?.optional ?? [];
     return options.filter(o => o.grants.every(supported) && (!access.approved || access.features?.includes(o.feature)))
@@ -374,7 +401,7 @@ export function AccessDialog({plugin,access,close,saved}:{
   async function submit(action:'isolated'|'unrestricted'|'revoke') {
     setBusy(true);
     try {
-      await api('/admin/plugins/'+encodeURIComponent(plugin.id)+'/access',{body:{action,revision:access.revision,features}});
+      await api('/admin/plugins/'+encodeURIComponent(plugin.id)+'/access',{body:{action,revision:access.revision,features,tenants:permissions?.tenant && action==='isolated'?servers(addresses):undefined}});
       saved();
     } catch (e:any) { setError(e.message); setBusy(false); }
   }
@@ -386,6 +413,7 @@ export function AccessDialog({plugin,access,close,saved}:{
         <p className="text-xs text-zinc-500">SHA-256 {access.digest}</p>
       </div>
       {permissions ? <>
+        {permissions.tenant && <ServerList value={addresses} disabled={busy} onChange={setAddresses}/>}
         <strong>Required permissions</strong>
         {permissions.required.length ? <GrantList grants={permissions.required}/> : <p>None</p>}
         {permissions.optional.map(o => <label key={o.feature} className="flex items-start gap-2">
@@ -398,7 +426,7 @@ export function AccessDialog({plugin,access,close,saved}:{
       <div className="flex flex-wrap justify-end gap-2">
         <Button disabled={busy} onClick={close}>Cancel</Button>
         {access.approved && <Button disabled={busy} onClick={()=>submit('revoke')}>Revoke access</Button>}
-        {(permissions || !access.approved) && <Button variant="primary" disabled={busy || (permissions && !permissions.required.every(supported))}
+        {(permissions || !access.approved) && <Button variant="primary" disabled={busy || (permissions?.tenant && !validServers(addresses)) || (permissions && !permissions.required.every(supported))}
           onClick={()=>submit(permissions?'isolated':'unrestricted')}>{permissions?approveLabel:'Allow unrestricted access'}</Button>}
       </div>
     </div>

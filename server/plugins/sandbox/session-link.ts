@@ -10,6 +10,7 @@ type Renew=(conn:Connection,allowed:Grant[],rule:Rule,signal:AbortSignal)=>Promi
 type Load=(owner:string,ref:string)=>Source
 
 // Store an immutable reference in connection config, never a copy of the cookie.
+const servers=new WeakMap<ServiceDefinition,Map<string,string>>()
 const consumers=new WeakMap<ServiceDefinition,(config:Record<string,unknown>)=>Rule[]>()
 const providers=new WeakMap<ServiceDefinition,{
   lifetime:AbortSignal
@@ -23,7 +24,8 @@ export function shareField(rule:Rule) {
 }
 
 export function registerSessionLinks(service:ServiceDefinition,rules:Rule[],source:string,lifetime:AbortSignal,
-  grants:(config:Record<string,unknown>)=>Grant[],renew?:Renew) {
+  grants:(config:Record<string,unknown>)=>Grant[],renew?:Renew,methodServers?:Map<string,string>) {
+  if (methodServers?.size) servers.set(service,methodServers)
   const receive=rules.find(rule=>rule.sessionFrom)
   if (receive) consumers.set(service,config=>grants(config).flatMap(g=>
     g.type==='network.http'?g.rules.filter(r=>r.sessionFrom):[]))
@@ -91,7 +93,8 @@ function resolve(owner:string,ref:string,consumer:string,rules:Rule[],load:Load)
   return {id:conn.id,revision:conn.bindingRevision,cookie,lifetime:provider.lifetime,worker}
 }
 
-export function bindSessionLink(owner:string,service:ServiceDefinition,config:Record<string,any>,load:Load) {
+export function bindSessionLink(owner:string,service:ServiceDefinition,config:Record<string,any>,load:Load,methodId?:string) {
+  if (servers.has(service)) config.origin=servers.get(service)!.get(methodId??'')
   const rules=consumers.get(service)?.(config)
   if (!rules) return
   const source=resolve(owner,config.browserConnection,service.id,rules,load)

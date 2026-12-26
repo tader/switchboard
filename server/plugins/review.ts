@@ -91,6 +91,7 @@ async function review(database:DatabaseSync) {
       console.log('\n',id,display(manifest.name),display(manifest.version),display(JSON.parse(pkg.identity)),pkg.digest)
       if (pkg.dependencies.length) console.log('Dependencies',display(pkg.dependencies))
       if ('declaration' in pkg) {
+        if (pkg.declaration.tenant) { console.log('Choose approved HTTPS servers in Plugins before enabling this plugin.'); continue }
         console.log('Required permissions')
         if (!show(pkg.declaration.required) || !await confirm('Approve isolated execution?','yes')) continue
         const features:string[]=[]
