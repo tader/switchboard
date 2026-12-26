@@ -1,6 +1,8 @@
 import { passwordLogin } from './sandbox/browser-password.ts';
 import { binding as routeBinding, sameRoute, shareField } from './sandbox/session-link.ts';
-import { bridgeService } from './sandbox/program-bridge.ts';
+import { deviceBinding,deviceCredentials } from './sandbox/device-service.ts';
+import { devicePrograms } from './sandbox/device-program.ts';
+import { bridgeDigest,bridgeService } from './sandbox/program-bridge.ts';
 import { fixedService } from './sandbox/fixed-command.ts';
 import { pairingPolicy } from './sandbox/pairing.ts';
 import { profiles } from './sandbox/host-profile.ts';
@@ -66,6 +68,10 @@ const policy = z.union([
     provider:z.string().regex(/^[a-z][a-z0-9-]{0,63}$/), providerPath:z.string().min(1),
     providerDigest:sessionPin.shape.digest, reference:name, pagePath:z.string().min(2).max(512).optional(),
     access:name, features:z.array(name).max(32),
+  })}),
+  transition.extend({device:z.strictObject({
+    digest:sessionPin.shape.digest, method:name, sha256:sessionPin.shape.digest,
+    mode:z.enum(['qr','phone']),access:z.enum(['read','write']),
   })}),
   transition.extend({bridge:z.strictObject({
     digest:sessionPin.shape.digest, method:name, sha256:sessionPin.shape.digest,
@@ -378,10 +384,35 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
     return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,origin,pagePath,
       provider,providerConnection:parent.id,access,features,rules,review};
   }
+  if ('device' in pin) {
+    const {digest,method,sha256:hash,mode,access}=pin.device;
+    const [grant]=pkg.declaration.required;
+    check(grant.type==='program' && grant.bridge?.pairing && !pkg.dependencies.length &&
+      digest===pkg.digest && row.method_id===method && row.account_id);
+    const credentials=deviceCredentials.parse(decrypt(row.credentials_enc));
+    const original=decrypt(row.config_enc);
+    check(credentials.account===row.account_id && original?.access===access && Object.keys(original).length===1);
+    const next=deviceBinding(pkg,mode);
+    const program=devicePrograms(config.dataDir,pin.id,pin.repo+'/'+pin.path,grant,new AbortController().signal);
+    const local=program.decision(row.user_id);
+    check(local.sha256===hash && bridgeDigest(local.directory)===hash);
+    if(access==='write') check(local.actions.includes('write') &&
+      pkg.review.candidate.grants.some(g=>g.type==='program' && g.actions[0]==='write'));
+    const review=sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc,next.method,local]));
+    if (apply!==undefined) {
+      check(db.isTransaction && apply===review);
+      const recovery={config:row.config_enc,credentials:row.credentials_enc};
+      const session={owner:row.user_id,mode,binding:next.binding,credentials};
+      check(run(`UPDATE connections SET method_id=?,credentials_enc=?,policy_identity_enc=NULL,updated_at=?
+        WHERE id=? AND binding_revision=? AND method_id=?`,
+        next.method,encrypt({session,recovery}),Date.now(),id,row.binding_revision,method).changes===1);
+    }
+    return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,hash,review,mode,access};
+  }
   if ('bridge' in pin) {
     const {digest,method,sha256:hash,localId}=pin.bridge;
     const [grant]=pkg.declaration.required;
-    check(grant.type==='program' && grant.bridge && !pkg.dependencies.length &&
+    check(grant.type==='program' && grant.bridge && !grant.bridge.pairing && !pkg.dependencies.length &&
       digest===pkg.digest && row.method_id===method && row.account_id);
     const previous=decrypt(row.credentials_enc);
     const original=decrypt(row.config_enc)??{};

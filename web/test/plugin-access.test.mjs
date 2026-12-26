@@ -41,6 +41,9 @@ test('review renders distinct browser, program, API and unrestricted warnings', 
   const bridge=render({type:'program',name:'sample',repository:'example/tool',bridge:{},actions:['write']});
   for (const phrase of ['write','external program sample','full permissions','approve its files','survive revocation'])
     assert.ok(bridge.includes(phrase),phrase);
+  const device=render({type:'program',name:'sample',repository:'example/tool',bridge:{pairing:['qr']},background:true,actions:['read']});
+  for (const phrase of ['background','links your device','over the network','full permissions'])
+    assert.ok(device.includes(phrase),phrase);
   const flow = render({type:'program',name:'sample',repository:'example/tool',workflow:{base:'/drafts'},background:true,actions:['preview','commit','cancel']});
   for (const phrase of ['Transfer approved browser lookup cookies','/drafts/{id}/preview','five-minute','exact preview'])
     assert.ok(flow.includes(phrase),phrase);

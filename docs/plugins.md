@@ -502,6 +502,16 @@ Switchboard runs the local module with its Node runtime, passes the persistent p
 
 For compatible local connections, the offline migration file’s `bridge` section pins the new package `digest`, original `method` and bridge `sha256`. Include `localId` for a single local account. Named accounts require a matching stored account ID and email. Migration keeps a recovery copy and enables reads only. Reconnect to approve optional actions.
 
+#### Background device programs
+
+Device linking uses a distinct `program` approval with `background: true`, `bridge: {"pairing":["qr"]}` and `actions: ["read"]`. Include `"phone"` in the pairing array only when supported. A single optional matching grant can enable `["write"]`. The user chooses read or write access for each connection.
+
+**The approved external program can link devices, store private session data and communicate over the network with the server account’s full permissions.** Require a separate `bridges` entry per owner as above, including `device: true`. The program runs independently of the isolated plugin worker. In addition to the local module files, a device program may include a nested `runtime` directory. The hash includes the runtime. Protect these files and any volume containing session keys, caches or receipts. After restoring a backup, review the program and host policy again on that machine.
+
+The host starts one process per approved owner as needed. It passes JSON lines with a request ID and input on standard input. Each response has the same ID, an `ok` flag and result. For subscriptions, send one batch at a time and wait for acknowledgement after durable publication. Respond to cancellation and stop using the device when the host closes the pipe. A program or policy change interrupts active work. Verify the effect in the app before retrying.
+
+For upgrades, independently verify the new program and replace its local approval. Keep the existing session data. The offline transition file for a compatible independent connection uses `device` with the package `digest`, original `method`, approved program `sha256`, matching pairing `mode` and original `access`. The tool verifies the owner, account and previous access level. Existing write access also requires both write approvals. An interrupted or expired session may still need pairing again.
+
 #### External programs
 
 **External programs run with the server account’s permissions.** They can bypass the plugin’s network and file restrictions. A foreground `program` grant lists a name, repository and actions. Each matching host entry also needs `name`, `repository`, `action`, an absolute executable `path`, its independently verified lowercase `sha256`, fixed `args` and `allowUnrestrictedProcess` set to true. Provision the executable locally. Switchboard checks the bytes before launching a temporary copy. `ctx.program.run(name, action)` returns standard output. There is no shell argument field. Use only a trusted, standalone executable that can finish within four seconds.

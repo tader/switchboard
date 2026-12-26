@@ -1,3 +1,4 @@
+import {watch} from 'node:fs'
 import {randomUUID} from 'node:crypto'
 import {dirname,join,delimiter} from 'node:path'
 import {homedir,tmpdir} from 'node:os'
@@ -25,8 +26,17 @@ export function devicePrograms(data:string,plugin:string,source:string,grant:{na
     lifetime.throwIfAborted()
     const signature=JSON.stringify(entry)
     const guard=monitorPolicy(data,()=>JSON.stringify(decision(owner))===signature)
-    const child=startProgram(process.execPath,[join(entry.directory,'entry.mjs'),join(data,'plugin-data',plugin)],entry.directory,'pipe',
-      {HOME:homedir(),TMPDIR:tmpdir(),PATH:[dirname(process.execPath),'/usr/bin','/bin'].join(delimiter),LANG:'en_US.UTF-8'})
+    let files,child
+    try {
+      files=watch(entry.directory,{recursive:true,persistent:false},stop)
+      child=startProgram(process.execPath,[join(entry.directory,'entry.mjs'),join(data,'plugin-data',plugin)],entry.directory,'pipe',
+        {HOME:homedir(),TMPDIR:tmpdir(),PATH:[dirname(process.execPath),'/usr/bin','/bin'].join(delimiter),LANG:'en_US.UTF-8'})
+    } catch (error) {
+      files?.close()
+      guard.close()
+      throw error
+    }
+    const processHandle=child,watcher=files
     const waiting=new Map<string,Waiting>()
     const decode=new StringDecoder()
     let buffer='',closed=false
@@ -36,23 +46,25 @@ export function devicePrograms(data:string,plugin:string,source:string,grant:{na
       active.delete(owner)
       lifetime.removeEventListener('abort',stop)
       guard.close()
-      stopProgram(child)
-      child.stdin?.destroy()
-      child.stdout?.destroy()
+      watcher.close()
+      stopProgram(processHandle)
+      processHandle.stdin?.destroy()
+      processHandle.stdout?.destroy()
       for (const job of waiting.values()) job.reject()
       waiting.clear()
     }
     function send(message:object) {
-      if (closed || child.stdin!.writableLength>4*1024*1024) return stop()
-      child.stdin!.write(JSON.stringify(message)+'\n')
+      if (closed || processHandle.stdin!.writableLength>4*1024*1024) return stop()
+      processHandle.stdin!.write(JSON.stringify(message)+'\n')
     }
+    watcher.on('error',stop)
     guard.signal.addEventListener('abort',stop,{once:true})
     lifetime.addEventListener('abort',stop,{once:true})
-    child.once('error',stop)
-    child.once('exit',stop)
-    child.stdin!.on('error',stop)
-    child.stdout!.on('error',stop)
-    child.stdout!.on('data',(chunk:Buffer)=>{
+    processHandle.once('error',stop)
+    processHandle.once('exit',stop)
+    processHandle.stdin!.on('error',stop)
+    processHandle.stdout!.on('error',stop)
+    processHandle.stdout!.on('data',(chunk:Buffer)=>{
       buffer+=decode.write(chunk)
       if (buffer.length>16*1024*1024) return stop()
       for(let pos=buffer.indexOf('\n');pos>=0;pos=buffer.indexOf('\n')){
