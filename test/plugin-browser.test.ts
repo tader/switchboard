@@ -90,6 +90,8 @@ test('managed Chromium completes a synthetic HTTPS sign-in without contacting a 
       }},options.signal!)
     } finally {off()}
   }}
+  // Browser startup has its own CDP deadline. Start the sign-in timer after it is ready.
+  await browser.ready()
   const session=await signIn(profile,{...login,mode:'background'},AbortSignal.timeout(12000))
   assert.equal(session.value,'synthetic')
   const result=await signIn(profile,{...login,sessionCookie:undefined,
