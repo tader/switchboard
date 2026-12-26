@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.26.1](https://github.com/tader/switchboard/compare/v0.26.0...v0.26.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* reduce GitHub request bursts during plugin updates and installs ([#141](https://github.com/tader/switchboard/issues/141)) ([fa4ee65](https://github.com/tader/switchboard/commit/fa4ee65456ce70f606560ed675c241095cda7e82))
+
 ## [0.26.0](https://github.com/tader/switchboard/compare/v0.25.0...v0.26.0) (2026-12-26)
 
 
