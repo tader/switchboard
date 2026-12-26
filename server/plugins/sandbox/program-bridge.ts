@@ -23,14 +23,14 @@ export function bridgeDigest(directory:string) {
   if (realpathSync(directory)!==directory) throw denied()
   const records:string[][]=[]
   let total=0
-  function visit(prefix:string) {
+  function visit(prefix:string,depth=0) {
     for(const name of readdirSync(join(directory,prefix)).sort()) {
-      if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(name) || name==='node_modules') throw denied()
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,191}$/.test(name) || name==='node_modules') throw denied()
       const key=prefix+name,file=join(directory,key)
       const stat=lstatSync(file)
-      if (stat.isDirectory() && !prefix && name==='lib') {visit('lib/');continue}
+      if (stat.isDirectory() && depth<16 && (name==='lib' || key==='runtime' || key.startsWith('runtime/'))) {visit(key+'/',depth+1);continue}
       total+=stat.size
-      if (!stat.isFile() || stat.nlink!==1 || records.length===64 || total>64*1024*1024) throw denied()
+      if (!stat.isFile() || stat.nlink!==1 || records.length===4096 || total>512*1024*1024 || stat.size>192*1024*1024) throw denied()
       records.push([key,createHash('sha256').update(readFileSync(file)).digest('hex')])
     }
   }
@@ -93,7 +93,7 @@ export function bridgeService(data:string,id:string,name:string,source:string,pk
   const fields:Field[]=options.map(o=>({key:o.field,type:'boolean',label:'Allow '+o.action+' operations',default:false}))
   if (base.bridge.account) fields.unshift({key:'account',type:'text',required:true,label:'Local account'})
   const decision=(owner:string,requested:string[])=>{
-    const matches=readPolicy(data).bridges.filter(b=>b.user===owner && b.source===source && b.plugin===id &&
+    const matches=readPolicy(data).bridges.filter(b=>!b.device && b.user===owner && b.source===source && b.plugin===id &&
       b.name===base.name && b.repository===base.repository && requested.every(action=>b.actions.some(a=>a===action)))
     if (matches.length!==1) throw denied()
     return matches[0]

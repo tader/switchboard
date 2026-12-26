@@ -1,0 +1,105 @@
+import {randomUUID} from 'node:crypto'
+import {dirname,join,delimiter} from 'node:path'
+import {homedir,tmpdir} from 'node:os'
+import {StringDecoder} from 'node:string_decoder'
+import {bridgeDigest} from './program-bridge.ts'
+import {monitorPolicy} from './program-policy.ts'
+import {startProgram,stopProgram} from './program-process.ts'
+import {readPolicy} from './resources.ts'
+import {forbidden} from '../../http.ts'
+
+type Publish=(batch:unknown)=>Promise<void>
+type Waiting={resolve:(value:any)=>void;reject:()=>void;publish?:Publish}
+const denied=()=>forbidden('Device program approval required')
+
+export function devicePrograms(data:string,plugin:string,source:string,grant:{name:string;repository:string},lifetime:AbortSignal){
+  const active=new Map<string,ReturnType<typeof launch>>()
+  function decision(owner:string) {
+    const matches=readPolicy(data).bridges.filter(b=>b.device && b.user===owner && b.source===source &&
+      b.plugin===plugin && b.name===grant.name && b.repository===grant.repository && b.actions.includes('read'))
+    if (matches.length!==1) throw denied()
+    return matches[0]
+  }
+  function launch(owner:string,entry:ReturnType<typeof decision>) {
+    if (bridgeDigest(entry.directory)!==entry.sha256) throw denied()
+    lifetime.throwIfAborted()
+    const signature=JSON.stringify(entry)
+    const guard=monitorPolicy(data,()=>JSON.stringify(decision(owner))===signature)
+    const child=startProgram(process.execPath,[join(entry.directory,'entry.mjs'),join(data,'plugin-data',plugin)],entry.directory,'pipe',
+      {HOME:homedir(),TMPDIR:tmpdir(),PATH:[dirname(process.execPath),'/usr/bin','/bin'].join(delimiter),LANG:'en_US.UTF-8'})
+    const waiting=new Map<string,Waiting>()
+    const decode=new StringDecoder()
+    let buffer='',closed=false
+    function stop(){
+      if (closed) return
+      closed=true
+      active.delete(owner)
+      lifetime.removeEventListener('abort',stop)
+      guard.close()
+      stopProgram(child)
+      child.stdin?.destroy()
+      child.stdout?.destroy()
+      for (const job of waiting.values()) job.reject()
+      waiting.clear()
+    }
+    function send(message:object) {
+      if (closed || child.stdin!.writableLength>4*1024*1024) return stop()
+      child.stdin!.write(JSON.stringify(message)+'\n')
+    }
+    guard.signal.addEventListener('abort',stop,{once:true})
+    lifetime.addEventListener('abort',stop,{once:true})
+    child.once('error',stop)
+    child.once('exit',stop)
+    child.stdin!.on('error',stop)
+    child.stdout!.on('error',stop)
+    child.stdout!.on('data',(chunk:Buffer)=>{
+      buffer+=decode.write(chunk)
+      if (buffer.length>16*1024*1024) return stop()
+      for(let pos=buffer.indexOf('\n');pos>=0;pos=buffer.indexOf('\n')){
+        const line=buffer.slice(0,pos)
+        buffer=buffer.slice(pos+1)
+        try {
+          const message=JSON.parse(line)
+          const {id}=message,job=waiting.get(id)
+          if (!job) continue
+          guard.check()
+          if (closed) return
+          if (message.batch && job.publish) {
+            const publish=job.publish
+            job.publish=undefined
+            void publish(message.batch).then(()=>{
+              if(waiting.has(id)){job.publish=publish;send({id,ack:true})}
+            },()=>{send({id,cancel:true});job.reject()})
+          } else if (message.ok===true) job.resolve(message.result)
+          else job.reject()
+        } catch {stop()}
+      }
+    })
+    async function call(input:object,signal:AbortSignal,publish?:Publish){
+      guard.check()
+      if (closed || waiting.size>=64 || JSON.stringify(input).length>1024*1024) throw denied()
+      const id=randomUUID()
+      const cancel=()=>{
+        if (waiting.has(id)) {send({id,cancel:true});waiting.get(id)?.reject()}
+      }
+      signal.throwIfAborted()
+      signal.addEventListener('abort',cancel,{once:true})
+      try {
+        return await new Promise<any>((resolve,reject)=>{
+          waiting.set(id,{resolve,reject:()=>reject(Error('Device operation interrupted or unavailable')),publish})
+          send({id,input})
+        })
+      } finally {waiting.delete(id);signal.removeEventListener('abort',cancel)}
+    }
+    return {signature,call,stop}
+  }
+  async function call(owner:string,input:object,write=false,signal?:AbortSignal,publish?:Publish){
+    const entry=decision(owner)
+    if(write && !entry.actions.includes('write')) throw denied()
+    let process=active.get(owner)
+    if (process && process.signature!==JSON.stringify(entry)) {process.stop();process=undefined}
+    if (!process) {process=launch(owner,entry);active.set(owner,process)}
+    return process.call(input,AbortSignal.any([lifetime,signal??lifetime,...(publish?[]:[AbortSignal.timeout(90_000)])]),publish)
+  }
+  return {call,decision}
+}
