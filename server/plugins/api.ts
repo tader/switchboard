@@ -341,7 +341,7 @@ export interface AuthMethod {
    * The named boolean Connect field must be explicitly acknowledged on this request. */
   ownerBootstrap?: { acknowledgementField: string };
   /** Opt in for a browser on the host. freshLocal requires local Connect with a new profile. */
-  browserProfile?: { freshLocal?: boolean; legacyPath?(connection: Connection): string | undefined; browserPath?: string; browserFamily?: 'chrome' | 'edge' };
+  browserProfile?: { freshLocal?: boolean; verifyReconnectAccount?: boolean; legacyPath?(connection: Connection): string | undefined; browserPath?: string; browserFamily?: 'chrome' | 'edge' };
   /** Release pending plugin resources when a connect flow is cancelled or expires. */
   cancel?(pending: any): void | Promise<void>;
   /** Sharing API access never implies sharing credentials. Providers require an explicit peer credential grant. */

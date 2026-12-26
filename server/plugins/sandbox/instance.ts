@@ -225,11 +225,11 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
       name:(login ? (option?.reason ?? 'Browser sign-in')+' ('+login.mode+')' : 'Local connection')+(server?' · '+server:''),
       fields:methodFields,
       ...(login ? {
-        browserProfile:{freshLocal:true},
+        browserProfile:{freshLocal:true,...(login.sessionCheck?{verifyReconnectAccount:true}:{})},
         poll:async ({state})=>attempts.poll(state),
         cancel:(pending)=>attempts.cancel(pending?.id),
       } : {}),
-      ...(info.localOperations.length ? { connectionPolicyTarget:()=>sourceBinding } : {}),
+      ...(info.localOperations.length || login?.sessionCheck ? { connectionPolicyTarget:()=>sourceBinding } : {}),
       connect:({config:input,browserProfile,state,connection}) => {
         const config:Record<string,any> = {...input}
         if (option) config[option.field]=true

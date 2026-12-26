@@ -1666,6 +1666,35 @@ for(const tenant of [false,true]) test('linked worker uses the owner session thr
     const credentials={session:{binding:browserBinding({...login,start:origin+'/login'}),value:'fixture-cookie'}};
     run(`INSERT INTO connections(id,user_id,service_id,method_id,name,account_id,account_label,config_enc,credentials_enc,status,created_at,updated_at)
       VALUES(?,?,?,?,?,'subject','Subject',?,?,'ok',1,1)`,'worker-login'+suffix,user.id,source,method.id,'worker-browser',encrypt(config),encrypt(credentials));
+    if (tenant) {
+      const {one}=await import('../server/db.ts');
+      const {randomUUID}=await import('node:crypto');
+      const profile=randomUUID(),id='worker-login'+suffix;
+      run('INSERT INTO browser_profiles(id,user_id,created_at) VALUES(?,?,1)',profile,user.id);
+      run('UPDATE connections SET browser_profile_id=?,policy_identity_enc=? WHERE id=?',profile,
+        encrypt(JSON.stringify([source,method.id,'subject',config.sourceBinding])),id);
+      const before=one('SELECT * FROM connections WHERE id=?',id);
+      const reconnect=(change:object={})=>startConnect(user,{service:source,connection:id,method:method.id,
+        config:{acceptBrowserNetwork:true},...change},{localBrowserRequest:true});
+      await assert.rejects(reconnect({method:plugins.service(source)!.authMethods[1].id}),/original browser/);
+      await assert.rejects(reconnect({browserProfileId:profile}),/fresh browser/);
+      let subject='other';
+      const original=method.connect;
+      method.connect=({browserProfile})=>{
+        assert.equal(browserProfile?.id,profile);
+        return {credentials,config,account:{id:subject,label:'Subject'}};
+      };
+      try {
+        await assert.rejects(reconnect(),/Choose Subject/);
+        assert.equal(one('SELECT credentials_enc FROM connections WHERE id=?',id).credentials_enc,before.credentials_enc);
+        subject='subject';
+        const result=await reconnect();
+        assert.equal(result.status,'connected');
+        const after=one('SELECT * FROM connections WHERE id=?',id);
+        assert.equal(after.browser_profile_id,profile);
+        assert.equal(after.binding_revision,before.binding_revision);
+      } finally { method.connect=original; }
+    }
     const edit=plugins.service(reader)!.authMethods[0].fields!.find(f=>f.key.startsWith('feature_'))!.key;
     if(tenant) {
       assert.equal(plugins.service(source)!.authMethods.length,2);
