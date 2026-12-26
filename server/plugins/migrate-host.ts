@@ -1,3 +1,4 @@
+import { binding as routeBinding, sameRoute, shareField } from './sandbox/session-link.ts';
 import { adapterPolicy } from './sandbox/auth-adapter.ts';
 // Offline only. The operator supplies an independently reviewed transition file.
 // Never read migration policy from a plugin, a catalog, or a request.
@@ -44,6 +45,11 @@ const policy = z.union([
       application:z.literal(true).optional(),
     }),
   }),
+  transition.extend({linked:sessionPin.omit({bundle:true}).extend({
+    provider:z.string().regex(/^[a-z][a-z0-9-]{0,63}$/), providerPath:z.string().min(1),
+    providerDigest:sessionPin.shape.digest, reference:name, pagePath:z.string().min(2).max(512),
+    access:name, features:z.array(name).max(32),
+  })}),
   transition.extend({browser:sessionPin.extend({feature:name.optional()})}),
   transition.extend({form:sessionPin.extend({
     feature:name, issuer:z.string().max(512), relay:z.string().max(512).optional(),
@@ -181,6 +187,75 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
     }
     return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,target,credentials,config,
       application:!!application,grants:selectedGrants(pkg.declaration,features),review};
+  }
+  if ('linked' in pin) {
+    const {digest,method,origin,format,provider,providerPath,providerDigest,reference,pagePath,access,features}=pin.linked;
+    check(digest===pkg.digest && row.method_id===method && pkg.dependencies.length===1 && pkg.dependencies[0]===provider);
+    check(pkg.declaration.tenantPage && pkg.tenants?.includes(origin+pagePath) && new URL(origin).origin===origin);
+    const previous=decrypt(row.credentials_enc);
+    const cfg=decrypt(row.config_enc);
+    const subject=previous?.user?.id;
+    check(previous?.format===format && previous.origin===origin && typeof subject==='string' && subject &&
+      row.account_id===new URL(origin).host+':'+subject && cfg?.access===access && cfg.pagePath===pagePath);
+    check(Object.keys(cfg).every(key=>[reference,'pagePath','access'].includes(key)) &&
+      Object.hasOwn(cfg,reference) && typeof cfg[reference]==='string');
+    // Keep a local owner-bound reference. Never resolve a name, peer or alternative account.
+    const parent=one(`SELECT * FROM connections WHERE id=? AND service_id=? AND user_id=? AND status='ok'
+      AND peer_id IS NULL AND credential_id IS NULL AND kind='http'`,cfg[reference],provider,row.user_id);
+    check(parent?.binding_revision && parent.account_id===row.account_id &&
+      !one('SELECT 1 FROM connect_flows WHERE connection_id=?',parent.id));
+    const sibling=join(config.dataDir,'plugins',provider);
+    check(lstatSync(sibling).isDirectory());
+    const siblingSource=JSON.parse(one('SELECT source FROM plugins WHERE id=? AND enabled=1',provider).source);
+    check(siblingSource.type==='github' && siblingSource.repo.toLowerCase()===pin.repo &&
+      siblingSource.path===providerPath && siblingSource.commit===pin.to);
+    const siblingManifest=JSON.parse(readFileSync(join(sibling,'plugin.json'),'utf8'));
+    validateManifest(siblingManifest);
+    check(siblingManifest.id===provider);
+    const auth=isolatedPackage(sibling,siblingManifest,siblingSource);
+    check(!auth.review.requiresReview && auth.previous?.digest===providerDigest && providerDigest===auth.digest &&
+      !auth.previous.unrestricted && auth.declaration.tenantPage && auth.tenants?.includes(origin+pagePath));
+    const values=decrypt(parent.config_enc);
+    const session=decrypt(parent.credentials_enc)?.session;
+    check(values?.origin===origin && values.sourceBinding===sha256(auth.identity) && session?.subject===subject);
+    const enabled=auth.declaration.optional.filter(o=>auth.previous!.features.includes(o.feature) &&
+      values[featureField(auth.identity,o)]===true).map(o=>o.feature);
+    const grants=bindTenant(selectedGrants(auth.declaration,enabled),origin,pagePath);
+    check(grants.some(g=>{
+      const key=g.type==='browser' && g.mode==='interactive'?browserBinding(g):
+        g.type==='network.http' && g.formLogin?formBinding(g.formLogin):undefined;
+      return key && key===session.binding && parent.method_id===(g.type==='browser'?'login-':'form-')+key.slice(0,20);
+    }));
+    const offers=grants.flatMap(g=>g.type==='network.http'?g.rules:[]);
+    // Only migrate a documented ordered access ladder. Its feature names must
+    // coincide with the old access values. Read access never enables options.
+    const level=access==='read'?-1:pkg.declaration.optional.findIndex(option=>option.feature===access);
+    check((access==='read' || level>=0) && features.length===level+1 &&
+      features.every((feature,i)=>pkg.declaration.optional[i].feature===feature));
+    const flags:Record<string,boolean>={};
+    for (const feature of features) {
+      const option=pkg.declaration.optional.find(o=>o.feature===feature);
+      check(option && pkg.previous.features.includes(feature));
+      flags[featureField(pkg.identity,option)]=true;
+    }
+    const selected=bindTenant(selectedGrants(pkg.declaration,features),origin,pagePath);
+    check(selected.every(g=>g.type==='network.http' && !g.formLogin));
+    const rules=selected.flatMap(g=>g.type==='network.http'?g.rules:[]);
+    check(rules.every(rule=>rule.origin===origin && rule.sessionFrom===provider && rule.handler==='request' &&
+      offers.some(offer=>offer.shareWith===pin.id && sameRoute(offer,rule) && values[shareField(offer)]===true)));
+    const next='linked-'+sha256(origin).slice(0,20);
+    const bound={sourceBinding:sha256(pkg.identity),origin,browserConnection:parent.id,
+      browserRevision:parent.binding_revision,browserRule:routeBinding(rules),...flags};
+    const review=sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc,auth.previous,connectionStamp(parent),bound]));
+    if (apply!==undefined) {
+      check(db.isTransaction && apply===review);
+      const recovery={config:row.config_enc,credentials:row.credentials_enc};
+      check(run(`UPDATE connections SET method_id=?,config_enc=?,credentials_enc=?,policy_identity_enc=NULL,updated_at=?
+        WHERE id=? AND binding_revision=? AND method_id=?`,
+        next,encrypt(bound),encrypt({recovery}),Date.now(),id,row.binding_revision,method).changes===1);
+    }
+    return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,origin,pagePath,
+      provider,providerConnection:parent.id,access,features,rules,review};
   }
   if ('browser' in pin || 'form' in pin) {
     const {digest,method,origin,bundle,format,feature}='browser' in pin?pin.browser:pin.form;

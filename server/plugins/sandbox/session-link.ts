@@ -32,13 +32,13 @@ export function registerSessionLinks(service:ServiceDefinition,rules:Rule[],sour
   if (rules.some(rule=>rule.shareWith)) providers.set(service,{source,lifetime,grants,renew})
 }
 
-function binding(rules:Rule[]) {
+export function binding(rules:Rule[]) {
   if (!rules.length) throw forbidden('No linked routes approved')
   if (rules.length===1 && !rules[0].handler) return shareField(rules[0])
   return 'share_'+createHash('sha256').update(JSON.stringify(rules)).digest('hex')
 }
 
-function sameRoute(a:Rule,b:Rule) {
+export function sameRoute(a:Rule,b:Rule) {
   const shape=({sessionFrom,shareWith,...rule}:Rule)=>JSON.stringify(rule)
   return shape(a)===shape(b)
 }
