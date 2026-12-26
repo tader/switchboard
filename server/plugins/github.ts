@@ -179,7 +179,7 @@ export async function previewUpdates(requests: UpdateRequest[], ctx: GithubConte
 }
 
 async function buildPlanNow(installations: { input: RepoRef; expectedId?: string }[] | undefined, updates: UpdateRequest[], ctx: GithubContext): Promise<PluginPlan> {
-  ctx = { ...ctx, installation: !!installations?.length && updates.length === 0 };
+  ctx = { ...ctx, batch: { limits: new Map(), releases: new Map() }, installation: !!installations?.length && updates.length === 0 };
   const before = snapshot();
   const archives: RepositoryArchive[] = [];
   const fetched = new Map<string, Promise<RepositoryArchive>>();
@@ -541,10 +541,12 @@ export async function update(id: string, options: UpdateOptions = {}, ctx: Githu
 }
 
 export async function checkUpdates(ctx: GithubContext = {}) {
-  ctx = { ...ctx, installation: false };
+  ctx = { ...ctx, batch: { limits: new Map(), releases: new Map() }, installation: false };
   const installed = plugins.list().filter((p) => p.source?.type === 'github');
   const latest = new Map<string, Promise<string>>();
-  return Promise.all(installed.map(async (p) => {
+  // Finish each lookup before starting the next so a rate limit stops further requests on that credential.
+  const results = [];
+  for (const p of installed) {
     const s = p.source!;
     const key = JSON.stringify([s.repo, s.ref, s.path, s.channel, s.githubConnectionId, ctx.githubConnectionId]);
     try {
@@ -554,9 +556,10 @@ export async function checkUpdates(ctx: GithubContext = {}) {
           : releaseRef(s, access).then((input) => resolveCommit(s.repo, input.ref, access)));
       }
       const commit = await latest.get(key)!;
-      return { id: p.id, ref: s.ref ?? null, current: s.commit, latest: commit, updateAvailable: commit !== s.commit };
-    } catch (e: any) { return { id: p.id, ref: s.ref ?? null, current: s.commit, error: e.message, updateAvailable: false }; }
-  }));
+      results.push({ id: p.id, ref: s.ref ?? null, current: s.commit, latest: commit, updateAvailable: commit !== s.commit });
+    } catch (e: any) { results.push({ id: p.id, ref: s.ref ?? null, current: s.commit, error: e.message, updateAvailable: false }); }
+  }
+  return results;
 }
 
 export async function uninstall(id: string) {
