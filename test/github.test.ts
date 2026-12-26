@@ -1780,3 +1780,82 @@ test('request workers can protect pending records with a read-only disconnect ch
     await gh.uninstall(id);
   } finally {commit=old;}
 });
+
+test('operation browser is bound to the approved account and routes throughout a real worker call',async t=>{
+  const {findBrowser}=await import('../server/authentication-browser.ts');
+  if (process.getuid?.()===0 || !await findBrowser().catch(()=>undefined)) return t.skip('No usable browser');
+  const {plugins}=await import('../server/plugins/manager.ts');
+  const {createUser}=await import('../server/users.ts');
+  const {execute}=await import('../server/proxy.ts');
+  const {run}=await import('../server/db.ts');
+  const {encrypt}=await import('../server/crypto.ts');
+  const {default:https}=await import('node:https');
+  const {EventEmitter}=await import('node:events');
+  const {Readable}=await import('node:stream');
+  const gh=await import('../server/plugins/github.ts');
+  const user=createUser('operation-user','admin');
+  const id='browser-operations',old=commit,origin='https://93.184.216.34';
+  const operation={page:'/dashboard',cookies:['sid'],subject:['member'],
+    identity:{path:'/members/{subject}',id:'id',label:['name']},headers:[{name:'x-check',fields:['check']}]};
+  const login={type:'browser',mode:'interactive',start:origin+'/login',complete:'/done',operation};
+  const rule={origin,path:'/records',handler:'request',methods:['GET'],incoming:['GET'],viaBrowser:{}};
+  const permissions={version:1,required:[login,{type:'network.http',rules:[rule]}]};
+  const seen:string[]=[];
+  t.mock.method(https,'request',(options:any,done:any)=>{
+    assert.equal(options.hostname,'93.184.216.34');
+    assert.equal(options.headers.cookie,'sid=synthetic-cookie');
+    seen.push(options.path);
+    if (options.path!=='/dashboard') assert.equal(options.headers['x-check'],'synthetic-header');
+    return Object.assign(new EventEmitter(),{end:()=>{
+      const content=options.path==='/dashboard'?'<script>window.member="one";window.check="synthetic-header"</script>':
+        options.path==='/members/one'?JSON.stringify({id:'one',name:'Member'}):'ok';
+      done(Object.assign(Readable.from([Buffer.from(content)]),{statusCode:200,headers:{}}));
+    }});
+  });
+  commit='dd944';
+  versions[commit]=await tarball('browser-operations',{
+    'plugins/hello/plugin.json':JSON.stringify({name:'Records',id,version:'1.0.0',permissions}),
+    'plugins/hello/index.ts':`export default async (ctx,args)=>{
+      if(args.action==='describe') return {name:'Records'}
+      if(JSON.stringify(args).includes('synthetic-') || args.linked.account.id!=='one') throw Error()
+      try { await ctx.http.fetch('/private'); return 'unsafe' } catch {}
+      return (await ctx.http.fetch('/records')).text()
+    }`,
+  });
+  try {
+    const plan=await gh.previewInstall({repo:'owner/repo',path:'plugins/hello'});
+    await gh.applyPlan(plan.planId,{},[{id,features:[]}]);
+    const method=plugins.service(id)!.authMethods[0];
+    const args={config:{acceptBrowserNetwork:true},callbackUrl:'',state:'test-flow',browserProfile:{
+      id:'test-profile',async run(_options:unknown,operation:any){
+        return operation({page:async()=>({call:async (command:string)=>{
+          if(command==='Page.getFrameTree')return {frameTree:{frame:{url:origin+'/done',id:'frame'}}};
+          if(command==='Network.getCookies')return {cookies:[{name:'sid',domain:'93.184.216.34',secure:true,path:'/',value:'synthetic-cookie',session:true}]};
+          if(command==='Page.createIsolatedWorld')return {executionContextId:1};
+          if(command==='Runtime.evaluate')return {result:{value:{local:[]}}};
+          assert.fail();
+        }})},new AbortController().signal);
+      },
+    }};
+    const started=await method.connect(args);
+    assert.ok('device' in started);
+    const deadline=Date.now()+60_000;
+    while(true){
+      await new Promise(resolve=>setTimeout(resolve,100));
+      assert.ok(Date.now()<deadline);
+      const done=await method.poll!({...args,pending:started.pending});
+      if('wait' in done)continue;
+      assert.equal(done.account?.id,'93.184.216.34:one');
+      run(`INSERT INTO connections(id,user_id,service_id,method_id,name,account_id,account_label,config_enc,credentials_enc,status,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,'ok',1,1)`,'operation-test',user.id,id,method.id,'browser',done.account!.id,'Member',encrypt(done.config),encrypt(done.credentials));
+      const read=()=>execute(user,'operation-test',{method:'GET',url:'/list'});
+      assert.equal(await (await read()).response.json(),'ok');
+      assert.deepEqual(seen,['/dashboard','/members/one','/dashboard','/members/one','/records']);
+      run('UPDATE connections SET config_enc=? WHERE id=?',encrypt({...done.config,workerBoundary:'changed'}),'operation-test');
+      await assert.rejects(read());
+      assert.equal(seen.length,5);
+      break;
+    }
+    await gh.uninstall(id);
+  } finally {commit=old;}
+});

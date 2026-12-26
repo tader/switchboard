@@ -325,6 +325,32 @@ For interactive OpenID Connect sites using session storage, a browser permission
 
 The server stores the selected cookie session in encrypted connection credentials. Only explicit `network.http` rules on the same HTTPS origin can receive that cookie. A browser grant alone provides no direct request access. The isolated code receives neither browser controls nor the cookie through its API. Review the allowed endpoints carefully because a server can echo credentials in a response.
 
+### Using a separate browser for operations
+
+For services with a session-bound request header, set `complete` and an `operation` on a required interactive browser permission. For example, the following configuration checks the signed-in account on a dashboard.
+
+```json
+{
+  "page": "/dashboard",
+  "cookies": ["sid"],
+  "subject": ["viewer.id"],
+  "identity": {
+    "path": "/members/{subject}",
+    "id": "member.id",
+    "label": ["member.name"]
+  },
+  "headers": [{"name": "x-check", "fields": ["request.check"]}]
+}
+```
+
+Switchboard copies only the listed secure, host-only root cookies. If the page needs specific local storage values, list their keys in `localStorage`. The host stores the selected state with the encrypted connection credentials. A temporary browser loads the exact HTTPS page at sign-in and before the first approved network request in each invocation. It runs inline scripts only. External scripts, frames, form submissions and page-initiated network requests are blocked.
+
+The dotted names in `subject` and `headers[].fields` are ordered alternatives for reading string properties on the page. A header can specify a `path` prefix. The host checks the subject against the JSON field named by `identity.id` and selects a display name from `identity.label`. To exclude anonymous sessions, add `identity.reject` with a `field` and `value`. A missing field or a matching value fails that check.
+
+Use only same-origin `network.http` request rules with `incoming` and `viaBrowser`, plus optional connection storage. A read rule can use `"viaBrowser": {}`. For POST or PATCH, add an exact client path such as `"viaBrowser": {"incomingPath":"/changes/{uuid}"}`. The placeholder matches a lowercase UUID. A client GET can initiate a POST only for a named read operation with a `singleItem` check such as `{"key":"operation","value":"search"}`. This requires a one-element JSON array with the specified discriminator. Verify that every permitted payload is safe for that endpoint.
+
+The worker receives `linked.origin`, `linked.account.id` and `linked.operation.page` and uses relative paths in `ctx.http.fetch`. It cannot set headers, follow redirects or control the browser. Review endpoints carefully because the plugin can read successful responses. A change to the operation settings or effective routes invalidates the old connection boundary.
+
 ### Sharing one browser session endpoint
 
 On the browser service, add `"shareWith": "reader"` to a GET rule on the sign-in origin. On the receiving service, use `"sessionFrom": "login"` on the same rule. Replace `reader` and `login` with the receiving and signing-in plugin IDs. Both rules must use the same HTTPS origin, exact path and network zone. Omit query parameters, bearer tokens and handler scopes. The receiving plugin can declare only this single required rule and no optional features.

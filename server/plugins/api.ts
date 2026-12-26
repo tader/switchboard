@@ -41,12 +41,17 @@ export interface HostApi {
 export type XmlPart = string | {type:'identifier'|'integer'|'date-dmy'}
 export type XmlNavigation = (XmlPart | {type:'repeat';min:number;max:number;parts:XmlPart[]})[]
 
+export interface BrowserOperation {
+  page:string; cookies:string[]; localStorage?:string[]; subject:string[];
+  identity:{path:string; id:string; label:string[]; reject?:{field:string; value:string}};
+  headers:{name:string; fields:string[]; path?:string}[];
+}
 export type IsolatedPermission =
-  | { type:'network.http'; rules:{ origin:string; adapter?:AuthAdapter; adapterRoute?:"exact"|"prefix"; hostApi?:HostApi; headers?:string[]; incoming?:string[]; maxPosts?:number; form?:true; xml?:true; navigation?:XmlNavigation; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; sessionFrom?:string; shareWith?:string; duplex?:true; handler?:string; bearer?:string; local?:boolean; path:string; methods:('GET'|'HEAD'|'POST'|'PUT'|'PATCH'|'DELETE')[]; query?:string[] }[] }
+  | { type:'network.http'; rules:{ origin:string; adapter?:AuthAdapter; adapterRoute?:"exact"|"prefix"; hostApi?:HostApi; headers?:string[]; incoming?:string[]; maxPosts?:number; viaBrowser?:{incomingPath?:string;singleItem?:{key:string;value:string}}; form?:true; xml?:true; navigation?:XmlNavigation; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; sessionFrom?:string; shareWith?:string; duplex?:true; handler?:string; bearer?:string; local?:boolean; path:string; methods:('GET'|'HEAD'|'POST'|'PUT'|'PATCH'|'DELETE')[]; query?:string[] }[] }
   | { type:'network.connect'|'network.local'|'storage' }
   | { type:'filesystem'; root:string; listing?:true; clientCreate?:true; clientModify?:true; contractOnly?:true; mode:'read'|'read-write' }
   | { type:'secrets.read'; name:string }
-  | { type:'browser'; mode:'interactive'|'background'; start:string; complete?:string; oidc?:{issuer:string;clientIds:string[];secret:string}; sessionCheck?:{path:string;cookiePath:string;extraCookies?:string[]}; sessionCookie?:string }
+  | { type:'browser'; mode:'interactive'|'background'; start:string; complete?:string; oidc?:{issuer:string;clientIds:string[];secret:string}; operation?:BrowserOperation; sessionCheck?:{path:string;cookiePath:string;extraCookies?:string[]}; sessionCookie?:string }
   | { type:'program'; name:string; repository:string; actions:string[]; background?:boolean };
 
 export interface IsolatedStore {

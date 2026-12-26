@@ -105,6 +105,12 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
         <p>Redirects and page resources can reach the internet and local network, including localhost, even without network permissions.</p>
         {grant.complete && <p>Return path {grant.complete}</p>}
         {grant.oidc && <p>Share the ID and refresh tokens with this plugin as {grant.oidc.secret} for issuer {grant.oidc.issuer} and client IDs {grant.oidc.clientIds.join(', ')}. The plugin can retain copies.</p>}
+        {grant.operation && <>
+          <p>Use a separate temporary browser at {grant.operation.page}. Switchboard checks the account at GET {grant.operation.identity.path}. The plugin receives the account ID and approved responses.</p>
+          <p>Copy cookies {grant.operation.cookies.join(', ')}{grant.operation.localStorage?.length ? ' and local storage entries '+grant.operation.localStorage.join(', ') : ''} from this site.</p>
+          <p>Read the account from {grant.operation.subject.join(' or ')}. Compare it with {grant.operation.identity.id} and display {grant.operation.identity.label.join(' or ')}.</p>
+          {grant.operation.headers.map(h=><p key={h.name}>Send {h.fields.join(' or ')} as {h.name}{h.path?' on paths beginning with '+h.path:''}.</p>)}
+        </>}
         {grant.sessionCheck && <p>Switchboard sends a session check to GET {grant.start && new URL(grant.start).origin}{grant.sessionCheck.path}. The plugin reads the response to identify the account. Cookie scope starts at {grant.sessionCheck.cookiePath}.{grant.sessionCheck.extraCookies?.length ? ' Additional cookies include '+grant.sessionCheck.extraCookies.join(', ')+'.' : ''}</p>}
         {grant.sessionCookie && <p>Switchboard can send the {grant.sessionCookie} cookie to approved HTTPS paths on the same origin.</p>}
       </div>}
@@ -137,6 +143,7 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
             {r.cookies?' · Read cookies':''}{r.location?' · Read redirects':''}</p>)}
           {rule.adapter.oauth && <p>Open <code>{rule.adapter.oauth.authorizeUrl}</code> in your browser. Switchboard can add the client secret to requests to <code>{rule.adapter.oauth.tokenUrl}</code>.</p>}
         </div>}
+        {rule.viaBrowser && <p>Use the temporary browser session{rule.viaBrowser.incomingPath?' only for '+rule.viaBrowser.incomingPath:''}.{rule.viaBrowser.singleItem?' Require one JSON item with '+rule.viaBrowser.singleItem.key+' set to '+rule.viaBrowser.singleItem.value+'.':''}</p>}
         {rule.hostApi && <div className="mt-2 space-y-3">
           <div className="space-y-1">Switchboard sends credentials to this path and all paths below it, with any query. The plugin cannot read credentials or responses.</div>
           <div className="space-y-1">

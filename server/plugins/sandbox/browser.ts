@@ -1,3 +1,4 @@
+import { captureOperation, checkOperation, type OperationState } from './operation-browser.ts'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createHash } from 'node:crypto'
 import type { AuthenticationProfile, Connected, ConnectStep, PollResult } from '../api.ts'
@@ -8,11 +9,11 @@ import { z } from 'zod'
 import { forbidden } from '../../http.ts'
 
 type Login = Extract<Grant,{type:'browser'}>
-type Session = { binding:string; record?:string; value?:string; extra?:string[]; expires?:number; subject?:string }
+type Session = { binding:string; operation?:OperationState; record?:string; value?:string; extra?:string[]; expires?:number; subject?:string }
 type Attempt = { controller:AbortController; timer:NodeJS.Timeout; result?:Connected; failed?:boolean }
 
 export function browserBinding(login:Login) {
-  return createHash('sha256').update(JSON.stringify([login.mode,login.start,login.complete,login.sessionCookie,...(login.oidc?[login.oidc]:[]),...(login.sessionCheck?[login.sessionCheck.path,login.sessionCheck.cookiePath,login.sessionCheck.extraCookies]:[])])).digest('hex')
+  return createHash('sha256').update(JSON.stringify([login.mode,login.start,login.complete,login.sessionCookie,...(login.operation?[login.operation]:[]),...(login.oidc?[login.oidc]:[]),...(login.sessionCheck?[login.sessionCheck.path,login.sessionCheck.cookiePath,login.sessionCheck.extraCookies]:[])])).digest('hex')
 }
 
 export function browserSecret(grants:Grant[],session:Session|undefined,name:string) {
@@ -59,6 +60,12 @@ export async function signIn(profile:AuthenticationProfile, login:Login, signal:
           active.throwIfAborted()
           const record=reply?.result?.value
           if (typeof record==='string' && record.length<=32768) return {binding,record}
+          await delay(400,undefined,{signal:active})
+          continue
+        }
+        if (login.operation) {
+          const operation=await captureOperation(page,frame.id,login)
+          if (operation) return {binding,operation}
           await delay(400,undefined,{signal:active})
           continue
         }
@@ -156,7 +163,8 @@ export function browserAttempts(lifetime:AbortSignal,identify?:Identify) {
       const signal=attempt.controller.signal
       void signIn(profile,login,signal).then(async session=>{
         if (login.sessionCheck && !identify) throw forbidden('No account check available')
-        const checked=login.sessionCheck ? await identifySession(login,session,identify!,signal) : undefined
+        const checked=login.operation ? await checkOperation(login,session.operation!,signal)
+          : login.sessionCheck ? await identifySession(login,session,identify!,signal) : undefined
         if (checked) session.subject=checked.subject
         if (!signal.aborted) attempt.result={credentials:{session},config,...(checked?{account:checked.account}:{})}
       }).catch(()=>{attempt.failed=true})

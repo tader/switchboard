@@ -17,6 +17,15 @@ test('review renders distinct browser, program, API and unrestricted warnings', 
   const browser = render({ type: 'browser', mode: 'interactive', start: 'https://login.example.org/' });
   assert.match(browser, /Redirects and page resources.*local network.*localhost/);
   assert.doesNotMatch(browser, /server account/);
+  const operation = render({ type:'browser', mode:'interactive', start:'https://example.invalid/login',
+    operation:{ page:'/dashboard', cookies:['sid'], localStorage:['selection'], subject:['viewer.id'],
+      identity:{path:'/members/{subject}',id:'member.id',label:['member.name']},
+      headers:[{name:'x-check',fields:['request.check']}] } });
+  for (const phrase of ['temporary browser','/dashboard','sid','selection','viewer.id','/members/{subject}','x-check','request.check'])
+    assert.ok(operation.includes(phrase),phrase);
+  const route=render({type:'network.http',rules:[{origin:'https://example.invalid',path:'/change',
+    incoming:['POST'],handler:'request',methods:['PATCH'],query:[],viaBrowser:{incomingPath:'/commit/{uuid}'}}]});
+  assert.match(route,/temporary browser session only for .commit.\{uuid\}/);
   const program = render({ type: 'program', name: 'sample', repository: 'example/tool', actions: ['inspect'] });
   for (const phrase of ['example/tool', 'inspect', 'server account', 'Separate host approval', 'after revocation'])
     assert.ok(program.includes(phrase));
