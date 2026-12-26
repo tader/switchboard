@@ -11,6 +11,11 @@ import {apiContractsSchema,type ApiContracts} from './api-contract-policy.ts'
 
 type Account={origin:string,access:string,backend:string,scopes:string[]}
 type Operation=ApiContracts['operations'][number]
+const failure=z.strictObject({
+  contractError:z.enum(['invalid_cursor','not_found','conflict','invalid_request','permission_denied',
+    'authentication_required','rate_limited','source_unavailable']),
+  retryAfterMs:z.number().int().min(0).max(86400000).optional(),
+})
 const message=z.strictObject({
   type:z.literal('request'),url:z.string().max(16384),method:z.string(),
   headers:z.record(z.string(),z.string().max(4096).regex(/^[\x20-\x7e]*$/)).optional(),
@@ -84,6 +89,11 @@ export function apiContracts(policy:ApiContracts,describe:{contracts:string[],co
       },
     })
     await check(signal)
+    const error=failure.safeParse(result)
+    if(error.success) {
+      const {contractError:code,retryAfterMs}=error.data
+      throw Object.assign(Error(code),{code,retryAfterMs})
+    }
     return result
   },describe.collect)
   if(!definition) throw forbidden('Missing contract definition')

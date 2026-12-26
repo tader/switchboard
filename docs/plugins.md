@@ -144,6 +144,24 @@ Use a single required `network.http` rule with `hostApi` when clients need many 
 
 Approval covers the listed methods on that exact path and all descendants, with any query. A path of `/` covers the entire API. Switchboard rejects local destinations and returns redirects to the caller. An optional `uploadOrigin` enables authenticated POST requests on the same path range at a second HTTPS origin. A `reference` with a fixed HTTPS `url` and `format` of `json`, `yaml` or `redoc` loads public API documentation without credentials. If client paths and operation paths already include the approved prefix, set `absolutePaths` to true.
 
+For shared contracts, give each sign-in access option a unique `level` and declare
+`hostApi.contracts.operations`. Each entry specifies its registered operation
+`name`, eligible `access` levels and allowed `routes`. Use the same HTTPS
+`origin` as the API rule, a `path` with optional single-segment `{id}`
+placeholders, explicit `methods` and lists of allowed `headers` and `query`
+keys. Use `fixed` for query parameters that must appear exactly once with the
+declared value. Read operations and `collect` cannot write. Declare the entry
+point's supporting modules and return the operation names as `contracts` from
+`describe`, plus `collect: true` for an event collector. The host checks these
+against its own registry and the reviewed permission.
+
+The worker receives an opaque connection binding, access level and selected
+scopes in `args.account`. Use `ctx.http.fetch` for the declared routes. The host
+adds credentials and withholds response cookies and upstream error bodies.
+Return a standard contract result or a bounded failure such as
+`{contractError: "rate_limited", retryAfterMs: 30000}`. Do not include
+provider messages or account data in failures.
+
 For delegated service accounts, set `hostApi.serviceAccount` to an object containing an exact HTTPS `tokenUrl` on a separate origin and an `access` list such as `[{"scope":"notes.read","readOnly":true},{"scope":"notes.edit"}]`. Omit the identity endpoint and other authentication options. Switchboard signs an RS256 assertion for the selected subject and scope. The JSON key must contain `type` set to `service_account`, `client_email` and an RSA `private_key` of at least 2048 bits. If supplied, `token_uri` must match the reviewed endpoint. Verify the destination before pasting a key. The server stores the key encrypted and sends only the signed assertion to the token endpoint.
 
 For interactive access, use `personalToken`, `signIn` or both. The account GET must return a stable `id` or `sub`. For OAuth, configure the client ID in plugin settings and register the displayed callback URL. Confidential clients also require a client secret. Authorization code sign-in uses PKCE unless the reviewed manifest explicitly disables it. Browser navigation is outside the network filter. A device endpoint enables code entry and `clientCredentials` enables application access with a client secret. Only choose scopes shown during review.
