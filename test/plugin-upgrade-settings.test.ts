@@ -104,3 +104,104 @@ test('reviewed host migration retains the same connection, tokens and grants wit
   assert.equal(saved[fields[1].key],'private-value');
   await assert.rejects(inspectHost(pin,'c_one'));
 });
+
+test('worker migration binds a single approved secret, preserves guests and leaves optional writes off', async () => {
+  const { mkdirSync, writeFileSync } = await import('node:fs');
+  const { db } = await import('../server/db.ts');
+  const { inspectHost } = await import('../server/plugins/migrate-host.ts');
+  const { connectionStamp } = await import('../server/plugins/upgrade-settings.ts');
+  const { approve, isolatedPackage, saveDecision } = await import('../server/plugins/sandbox/approval.ts');
+  const { isolatedInstance, localDispatch } = await import('../server/plugins/sandbox/instance.ts');
+  const { connectionBindings } = await import('../server/plugins/sandbox/local.ts');
+  const { featureField } = await import('../server/plugins/sandbox/permissions.ts');
+  const id = 'worker-test';
+  const dir = join(root, 'plugins', id);
+  mkdirSync(dir, {recursive:true});
+  const read = {handler:'request', origin:'https://example.org',path:'/items',methods:['GET'],incoming:['GET']};
+  const permissions = {version:1, required:[{type:'network.http',rules:[read]}], optional:[
+    {feature:'personal',reason:'Read my items',grants:[{type:'secrets.read',name:'key'}]},
+    {feature:'write',reason:'Save changes',grants:[{type:'network.http',rules:[{...read,methods:['POST'],incoming:['PUT']}]}]},
+  ]};
+  const next = { id, name:'Example', version:'2.0.0', permissions } as PluginManifest;
+  const target = {...source,commit:'b'.repeat(40)};
+  const packageAt = (manifest:PluginManifest) => {
+    writeFileSync(join(dir,'plugin.json'), JSON.stringify(manifest));
+    return isolatedPackage(dir,manifest,target);
+  };
+  writeFileSync(join(dir,'index.ts'), `export default async (ctx,args) => {
+    if(args.action==='describe') return {name:'Example'}
+    if(!args.features.length) return 'guest'
+    const {accountId,value}=JSON.parse(await ctx.secrets.read('key'))
+    return {matched:accountId==='subject' && value==='sample', features:args.features}
+  }`);
+  const pkg = packageAt(next);
+  const connection = (id:string) => one('SELECT * FROM connections WHERE id=?',id);
+  run("INSERT INTO users(id,username,created_at) VALUES('u2','second',1)");
+  for(const method of ['guest','member']){
+    run(`INSERT INTO connections(id,user_id,service_id,method_id,name,account_id,config_enc,credentials_enc,created_at,updated_at)
+      VALUES(?,'u2',?,?,?,?,?,?,1,1)`,method,id,method,method,method==='member'?'subject':null,
+      encrypt({}),encrypt(method==='member'?{key:'sample',extra:'unrelated'}:{}));
+  }
+  const stamps=['member','guest'].map(k=>connectionStamp(connection(k)));
+  const settings=protectSettings({...before,manifest:{...manifest,id}}, {manifest:next,source:target},null,stamps);
+  run('INSERT INTO plugins(id,source,settings_enc) VALUES(?,?,?)',id,JSON.stringify(target),settings);
+  const transfer={feature:'personal',secret:'key',field:'key'};
+  const pin={id, repo:source.repo,path:source.path,from:source.commit,to:target.commit,permissions};
+  const member={...pin,worker:{digest:pkg.digest,method:'member',transfer}};
+  const guest={...pin,worker:{digest:pkg.digest,method:'guest'}};
+  saveDecision(id,approve(pkg,'admin',[]));
+  await assert.rejects(inspectHost(member,'member'));
+  saveDecision(id,approve(pkg,'admin',['personal','write']));
+  for(const change of [{digest:'0'.repeat(64)},{transfer:undefined},{transfer:{...transfer,feature:'write'}},{transfer:{...transfer,secret:'other'}}])
+    await assert.rejects(inspectHost({...pin,worker:{...member.worker,...change}},'member'));
+  for(const spec of [guest,member]){
+    const key=spec.worker.method;
+    const original=connection(key);
+    const preview=await inspectHost(spec,key);
+    assert.equal(preview.digest,pkg.digest);
+    assert.equal(preview.connection,key);
+    assert.doesNotMatch(JSON.stringify(preview),/sample|unrelated/);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      await assert.rejects(inspectHost(spec,key,'0'.repeat(64)));
+      assert.equal(connection(key).method_id,key);
+      await inspectHost(spec,key,preview.review);
+      db.exec('COMMIT');
+    } finally { if(db.isTransaction)db.exec('ROLLBACK'); }
+    const updated=connection(key);
+    assert.equal(updated.method_id,'isolated');
+    assert.equal(updated.binding_revision,original.binding_revision);
+    assert.equal(updated.credentials_enc,original.credentials_enc);
+    const values=decrypt(updated.config_enc);
+    assert.equal(values[featureField(pkg.identity,pkg.declaration.optional[1])],undefined);
+    assert.doesNotMatch(JSON.stringify(values),/unrelated/);
+    await assert.rejects(inspectHost(spec,key));
+  }
+  const load=(manifest:PluginManifest)=>isolatedInstance({id,manifest,source:target,dir,enabled:true,
+    origin:'installed',overridesBuiltin:false,services:[],logs:[],status:'active'});
+  const instance=await load(next);
+  try {
+    const dispatch=localDispatch.get(instance.services![0])!;
+    for(const key of ['guest','member']){
+      const scope={user:'u2',connection:key,values:decrypt(connection(key).config_enc)};
+      const url=new URL('https://isolated.invalid/items');
+      const result=await dispatch(url,'GET',undefined,scope);
+      assert.deepEqual(await result.json(),key==='guest'?'guest':{matched:true,features:['personal']});
+      await assert.rejects(dispatch(url,'PUT',undefined,scope),/Incoming method denied/);
+    }
+  } finally {await instance.dispose?.();}
+  const changed=structuredClone(next);
+  const grant=changed.permissions!.required[0];
+  if(grant.type!=='network.http')throw Error();
+  grant.rules[0].path='/new';
+  saveDecision(id,approve(packageAt(changed),'admin',['personal']));
+  const replacement=await load(changed);
+  try {
+    const bound=connectionBindings.get(replacement.services![0])!;
+    const values=decrypt(connection('member').config_enc);
+    assert.equal(bound({methodId:'isolated',config:values} as any),false);
+    const dispatch=localDispatch.get(replacement.services![0])!;
+    await assert.rejects(dispatch(new URL('https://isolated.invalid/new'),'GET',undefined,
+      {user:'u2',connection:'member',values}),/Review changed permissions/);
+  } finally {await replacement.dispose?.();}
+});

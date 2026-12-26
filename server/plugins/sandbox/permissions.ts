@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { createHash } from 'node:crypto'
 
 const key = z.string().regex(/^[a-z][a-z0-9._-]{0,95}$/)
 const list = <T extends z.ZodType>(item: T) => z.array(item).min(1).max(128)
@@ -151,6 +152,15 @@ export function executable(grant:Grant) {
     case 'filesystem': return process.platform !== 'win32'
     default: return false
   }
+}
+
+export function featureField(identity:string, option:Permissions['optional'][number]) {
+  return 'feature_'+createHash('sha256').update(JSON.stringify([identity,option.feature,option.grants])).digest('hex')
+}
+
+// Existing worker secrets must never follow an expansion of their connection's grants.
+export function workerBoundary(identity:string, grants:Grant[]) {
+  return createHash('sha256').update(JSON.stringify([identity,grants])).digest('hex')
 }
 
 export function selectedGrants(declaration: Permissions, features: string[]): Grant[] {

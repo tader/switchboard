@@ -491,6 +491,14 @@ For an independent HTTP connection moving to host-managed authentication, use an
 
 The command keeps the connection ID and stored tokens. Shared credentials, browser profiles, active sign-in flows and connections with separate policy grants need individual review. If the check fails, keep the backup and old connection. Do not edit the database to force a match.
 
+#### Transfer a sign-in to an isolated worker
+
+An isolated worker can read a transferred secret. Only use this option if the connection owner agrees and you have reviewed the worker code, including its storage and every permitted destination. The offline command above uses a separate transition file for each old method. Keep the same `id`, `repo`, `path`, `from`, `to` and `permissions` fields. Replace `methods` with a `worker` object containing the approved package SHA-256 `digest` and the old `method`.
+
+For an anonymous connection, omit `worker.transfer`. For an account, specify the old credential field in `transfer.field`, the approved optional feature in `transfer.feature` and its single secret name in `transfer.secret`. The worker receives a JSON string containing `accountId` and `value` through the secret API. Verify that it checks the account before using renewed credentials. The command keeps other credentials out of the worker and leaves other optional features off.
+
+Compare the connection ID, package digest, field mapping and effective permissions in the preview with your records before applying. A change to the active permissions of a worker with a transferred secret requires a new connection review. Keep the old connection until you have verified access.
+
 ### Installation API
 
 `POST /api/admin/plugins/install/plan` accepts `{repo, channel?, ref?, path?, githubConnectionId?, expectedId?}`. `expectedId` checks that a single-plugin listing still points to the expected manifest. `POST /api/admin/plugins/update/plan` accepts `{updates: [{id, channel?, ref?, githubConnectionId?}]}` for one or multiple plugins. Both return `{planId, expiresAt, changes, affectedDependents, requiresReview}` without executing downloaded plugin code.
