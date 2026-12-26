@@ -1,3 +1,6 @@
+import { passwordLogin } from './browser-password.ts'
+import {profileServices} from './host-profile.ts'
+import { workflowPrograms } from './workflow.ts'
 import {adapterService} from './auth-adapter.ts'
 import { queryWorker } from './session-query.ts'
 import { operationWorker } from './operation-browser.ts'
@@ -33,11 +36,13 @@ import { bindViews } from './views.ts'
 import { isolatedViews } from '../../view-schema.ts'
 import { sharedBearer } from './shared-bearer.ts'
 import type { Upload } from './upload.ts'
+import { bridgeService } from './program-bridge.ts'
+import { fixedService } from './fixed-command.ts'
 import { forwardStream } from './stream.ts'
 import { runIsolated, streamResult } from './run.ts'
 
 // Only the host can register a dispatch function. Never deserialize executable hooks.
-type Scope = {query?:ReturnType<typeof queryWorker>;operation?:ReturnType<typeof operationWorker>;headers?:Headers;linked?:ReturnType<typeof import('./session-link.ts').linkedSession>;upload?:Upload; sharedToken?:string; streaming?:boolean; user:string; connection:string; origin?:string; session?:Parameters<typeof sessionHeader>[1]; values?:Record<string,unknown>; body?:Uint8Array|string|null}
+type Scope = {workflow?:ReturnType<ReturnType<typeof workflowPrograms>['bind']>;query?:ReturnType<typeof queryWorker>;operation?:ReturnType<typeof operationWorker>;headers?:Headers;linked?:ReturnType<typeof import('./session-link.ts').linkedSession>;upload?:Upload; sharedToken?:string; streaming?:boolean; user:string; connection:string; origin?:string; session?:Parameters<typeof sessionHeader>[1]; values?:Record<string,unknown>; body?:Uint8Array|string|null}
 type Dispatch = (url:URL, method:string, signal?:AbortSignal, scope?:Scope) => Promise<Response>
 export const localDispatch = new WeakMap<ServiceDefinition,Dispatch>()
 
@@ -96,6 +101,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
         (!any && !active.some(r=>r.origin===parsed.origin))) throw forbidden('Choose an approved server origin')
     return parsed.origin
   }
+  let workflows:ReturnType<typeof workflowPrograms>|undefined
   let manager:ReturnType<typeof backgroundPrograms>|undefined
   const guardedStore = (scope:Scope,signal?:AbortSignal)=>{
     const store=storageFor(config.dataDir,pkg.identity,scope.user,scope.connection)
@@ -118,7 +124,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
       if (!call) throw forbidden('Unavailable helper')
       return call(operation,input,signal)
     },
-    resources:scope && grants.some(g=>g.type==='program'||g.type==='filesystem') ? resources(config.dataDir,p.id,resourceSource,grants,scope.user,scope.values ?? {},manager ? {connection:scope.connection,manager} : undefined) : undefined,
+    resources:scope && grants.some(g=>g.type==='program'||g.type==='filesystem') ? resources(config.dataDir,p.id,resourceSource,grants,scope.user,scope.values ?? {},manager ? {connection:scope.connection,manager,workflow:scope.workflow} : undefined) : undefined,
     storage:scope && grants.some(g => g.type === 'storage') ? guardedStore(scope,signal) : undefined,
     source:pkg.code, bundle:pkg.bundle, args:{...args, features, target,
       ...(scope?.operation?{linked:scope.operation.linked}:scope?.linked?.worker?{linked:{origin:scope.linked.worker.origin,account:scope.linked.worker.account,pagePath:pages.get(scope.linked.worker.origin)}}:{})},
@@ -147,6 +153,37 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     contracts:z.array(z.string().max(128)).max(128).default([]),
     helperOnly:z.boolean().default(false),
   }).parse(await invoke(describe))
+  if (grants[0]?.type==='program' && grants[0].bridge) {
+    if (pkg.dependencies.length) throw forbidden('A local bridge must be independent')
+    const {service,bound,dispatch}=bridgeService(config.dataDir,p.id,info.name,resourceSource,pkg,lifetime.signal)
+    connectionBindings.set(service,bound)
+    localDispatch.set(service,dispatch)
+    const cancel=()=>lifetime.abort()
+    const instance={services:[service],dispose:async()=>cancel()}
+    cancellation.set(instance,cancel)
+    return instance
+  }
+  if (grants[0]?.type==='program' && grants[0].fixedCommand) {
+    if (pkg.dependencies.length) throw forbidden('A fixed command must be independent')
+    const {service,bound,dispatch}=fixedService(config.dataDir,p.id,info.name,resourceSource,sourceBinding,grants[0],lifetime.signal)
+    connectionBindings.set(service,bound)
+    localDispatch.set(service,dispatch)
+    const cancel=()=>lifetime.abort()
+    const instance={services:[service],dispose:async()=>cancel()}
+    cancellation.set(instance,cancel)
+    return instance
+  }
+  if (rules[0]?.profile) {
+    const entries=await profileServices(pkg,lifetime.signal,clientId,clientSecret)
+    for(const {service,bound,dispatch} of entries) {
+      connectionBindings.set(service,bound)
+      localDispatch.set(service,dispatch)
+    }
+    const cancel=()=>lifetime.abort()
+    const instance={services:entries.map(e=>e.service),dispose:async()=>cancel()}
+    cancellation.set(instance,cancel)
+    return instance
+  }
   if (rules[0]?.adapter) {
     const {service,bound,dispatch}=adapterService(p.id,info.name,pkg,lifetime.signal,clientId,clientSecret,offlineAccess)
     connectionBindings.set(service,bound)
@@ -191,7 +228,8 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
   for (const rule of duplex) fields.push({key:relayField(rule),type:'boolean',default:false,
     label:'Allow two-way WebSocket messages at '+rule.origin+rule.path,
     description:'Clients with this connection can send arbitrary commands, including changes to data. Select at most one relay.'})
-  for (const option of options) fields.push({key:option.field,type:'boolean',label:option.reason,default:false})
+  for (const option of options) fields.push({key:option.field,type:'boolean',label:option.reason,default:false,
+    ...(option.grants.some(g=>g.type==='program' && g.workflow)?{description:'Share approved browser cookies with a native program running with full server permissions. This program can submit changes.'}:{})})
   for (const root of new Set(grants.flatMap(g=>g.type==='filesystem' ? [g.root] : []))) {
     fields.push({key:'folder_'+root,label:'Folder alias for '+root,required:pkg.declaration.required.some(g=>g.type==='filesystem' && g.root===root),description:'Use the alias assigned by your administrator.'})
   }
@@ -239,6 +277,10 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
       if (grant.type==='browser') methodFields.push({key:refresh.field,type:'boolean',default:false,
         label:'Renew expiring sessions in the background',description:grant.start+' can access the internet and local network through this browser profile.'})
     }
+    if (login?.passwordForm) methodFields.push(
+      {key:'username',label:'Username',required:true},
+      {key:'password',label:'Password',type:'secret',required:true,
+        description:'Switchboard stores this password and fills it into '+login.start+'. The site can read it.'})
     if (login?.sessionCookie) for (const rule of routes) {
       if (rule.shareWith && rule.origin===new URL(login.start).origin) methodFields.push({
         key:shareField(rule),type:'boolean',default:false,label:'Let '+rule.shareWith+' use this session for '+rule.methods.join(', ')+' '+rule.origin+rule.path,
@@ -284,6 +326,8 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
               !allowed.some(g=>g.type==='filesystem' && g.root===root && g.clientCreate)))
             throw forbidden('Enable folder listing and the approved creation feature first')
         }
+        const password=login?.passwordForm?passwordLogin(config.username,config.password):undefined
+        if (password) delete config.password
         const bound:Record<string,any> = {...config,sourceBinding,origin:server ?? selected(config.origin,allowed)}
         if (login && rules.some(r=>r.handler==='request' && r.shareWith)) bound.origin=new URL(login.start).origin
         if (login?.sessionCheck && refresh && config[refresh.field]===true) {
@@ -303,7 +347,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
             !allowed.some(g=>g.type==='network.http' && g.rules.includes(rule)))) throw forbidden('Choose one enabled relay on the selected server')
         if (login) {
           if (!browserProfile || input.acceptBrowserNetwork!==true || allowed.filter(g=>g.type==='browser' && !compatibleRefresh(login,g)).length!==1) throw forbidden('Approve one browser sign-in on this device')
-          return attempts.begin(state,browserProfile,login,bound)
+          return attempts.begin(state,browserProfile,login,bound,password)
         }
         if (info.localOperations.length) {
           if (connection && (connection.config.sourceBinding!==sourceBinding || !connection.account?.id))
@@ -487,10 +531,11 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
         if (!login || login.type!=='browser') return
         return await renewSession(login,allowed,conn.credentials.session,rule.origin+rule.path,rule.methods[0],
           ()=>pluginBrowserProfiles(p.id).forConnection(conn),
-          AbortSignal.any([signal,changed.signal,lifetime.signal]),identify)
+          AbortSignal.any([signal,changed.signal,lifetime.signal]),identify,undefined,conn.credentials.passwordLogin)
       } finally {off();offAccess()}
     },methodServers)
   if (duplex.length) bindRelay(service,lifetime.signal,sourceBinding,values=>selectedGrants(pkg.declaration,enabled(values)))
+  if (grants.some(g=>g.type==='program' && g.workflow)) workflows=workflowPrograms(config.dataDir,p.id,resourceSource)
   if (grants.some(g=>g.type==='program' && g.background)) manager=backgroundPrograms()
   localDispatch.set(service,async (url,method,signal,scope) => {
     if (info.localOperations.length) throw forbidden('Use local operations')
@@ -535,6 +580,10 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
         try { body=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.from(scope.body))) }
         catch { throw forbidden('Expected JSON') }
       }
+    }
+    if (scope?.query && scope.session?.queryValues && workflows) {
+      scope.workflow=workflows.bind(effective,{user:scope.user,connection:scope.connection,method,url,body,
+        values:scope.session.queryValues,expires:scope.session.expires})
     }
     const allowed = forHandler(effective,worker?'request':undefined)
     const allPaths = allowed.some(g=>g.type==='network.connect'||g.type==='network.local')
@@ -582,7 +631,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
   let stopped:Promise<void>|undefined
   const cancel=()=>{
     lifetime.abort()
-    stopped ??= manager?.dispose()
+    stopped ??= Promise.all([manager?.dispose(),workflows?.dispose()]).then(()=>undefined)
   }
   const instance:PluginInstance={services:info.helperOnly ? [] : [service],dispose:async()=>{ cancel(); await stopped }}
   if (info.helpers.length) helpers.set(instance,async (operation,input,signal)=>{

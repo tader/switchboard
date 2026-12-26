@@ -12,8 +12,16 @@ const key = z.string().regex(/^[a-z][a-z0-9._-]{0,95}$/)
 const hostPath = z.string().refine(isAbsolute)
 const owner = { plugin:key, source:z.string().min(1), user:z.string().min(1) }
 export const policy = z.strictObject({
+  bridges:z.array(z.strictObject({...owner,name:key,repository:z.string(),directory:hostPath,
+    sha256:z.string().regex(/^[a-f0-9]{64}$/),actions:z.array(z.enum(['read','write','send'])).min(1).max(3),
+    allowUnrestrictedProcess:z.literal(true)})).default([]),
+  commands:z.array(z.strictObject({...owner,name:key,repository:z.string(),sha256:z.string().regex(/^[a-f0-9]{64}$/),
+    allowUnrestrictedProcess:z.literal(true)})).default([]),
   folders:z.array(z.strictObject({...owner,root:key,alias:key,listing:z.literal(true).optional(),clientCreate:z.literal(true).optional(),
     clientModify:z.literal(true).optional(),directoryId:z.string().regex(/^[0-9]+:[0-9]+$/).optional(),path:hostPath,writable:z.boolean()})).default([]),
+  workflows:z.array(z.strictObject({...owner,name:key,repository:z.string(),base:z.string(),origin:z.string(),
+    cookies:z.array(z.string()).min(1),path:hostPath,sha256:z.string().regex(/^[a-f0-9]{64}$/),
+    allowUnrestrictedProcess:z.literal(true),allowSessionTransfer:z.literal(true)})).optional(),
   programs:z.array(z.strictObject({...owner,name:key,repository:z.string(),action:key,
     path:hostPath.optional(),release:z.strictObject({tag:z.string(),asset:z.string()}).optional(),sha256:z.string().regex(/^[a-f0-9]{64}$/),args:z.array(z.string()).max(32),
     background:z.boolean().default(false),allowUnrestrictedProcess:z.literal(true)}).refine(p=>!!p.path!==!!p.release)).default([]),
@@ -31,15 +39,16 @@ function overlaps(a:string,b:string) {
 }
 
 // Host configuration is independent of the manifest. No user-supplied path or argv.
-export function resources(dataDir:string, plugin:string, source:string, grants:Grant[], user:string, values:Record<string,unknown>, binding?:{connection:string, manager:ReturnType<typeof backgroundPrograms>}) {
+export function resources(dataDir:string, plugin:string, source:string, grants:Grant[], user:string, values:Record<string,unknown>, binding?:{connection:string, manager:ReturnType<typeof backgroundPrograms>,workflow?:(input:unknown,signal:AbortSignal)=>Promise<unknown>}) {
   return async (input:unknown,signal:AbortSignal,work:string) => {
     signal.throwIfAborted()
+    if (binding?.workflow) return binding.workflow(input,signal)
     const config=readPolicy(dataDir)
     const task = programRequest.safeParse(input)
     if (task.success) {
       const {name,action,op} = task.data
       const select=(policy:typeof config)=>policy.programs.filter(p=>p.user===user && p.plugin===plugin && p.source===source && p.name===name && p.action===action &&
-        grants.some(g=>g.type==='program' && g.background===!!op && p.background===!!op && g.name===name && g.repository===p.repository && g.actions.includes(action)))
+        grants.some(g=>g.type==='program' && !g.bridge && !g.workflow && !g.fixedCommand && g.background===!!op && p.background===!!op && g.name===name && g.repository===p.repository && g.actions.includes(action)))
       const matches=select(config)
       if (matches.length!==1) throw Error('Program denied')
       const entry = matches[0]

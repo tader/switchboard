@@ -81,7 +81,7 @@ const simpleBody=objectShape.extend({
 function bodySchema(depth:number):z.ZodType {
   if (!depth) return scalar
   const child=bodySchema(depth-1)
-  return z.union([scalar,z.object({oneOf:z.array(scalar).min(1).max(4)}),z.object({
+  return z.union([scalar,z.object({oneOf:z.array(z.union([scalar,z.object({type:z.literal('array'),items:scalar})])).min(1).max(4)}),z.object({
     type:z.literal('object'),properties:z.record(propertyName,child).optional(),
     required:z.array(propertyName).max(64).optional(),additionalProperties:z.boolean().optional(),
     nullable:z.boolean().optional(),
@@ -99,7 +99,7 @@ const operation=z.object({
   summary:z.string().max(512).optional(),description:z.string().max(4096).optional(),
   parameters:z.array(parameter).max(64).optional(),
 })
-function referenceWith<T extends z.ZodType>(body:T) {
+function referenceWith<T extends z.ZodType>(body:T,dotted=false) {
   const mutation=operation.extend({
     requestBody:z.object({
       required:z.boolean().optional(),
@@ -109,13 +109,18 @@ function referenceWith<T extends z.ZodType>(body:T) {
   return z.object({
     openapi:z.string().regex(/^3[.]\d+[.]\d+$/),
     info:z.object({title:z.string().max(256),version:z.string().max(64)}),
-    paths:z.record(z.string().max(512).regex(/^\/[A-Za-z0-9_{}\/-]*$/),z.strictObject({
+    paths:z.record(z.string().max(512).regex(dotted?/^\/[A-Za-z0-9_{}.\/-]*$/:/^\/[A-Za-z0-9_{}\/-]*$/),z.strictObject({
       get:operation.optional(),post:mutation.optional(),put:mutation.optional(),patch:mutation.optional(),delete:mutation.optional(),
     }).refine(path=>Object.keys(path).length>0)),
   })
 }
 export const isolatedReference=referenceWith(simpleBody)
 const adapterReference=referenceWith(bodyShape)
+// Only an operation description or query parameter additions can be supplied.
+export const profileOverlay=z.strictObject({
+  add:referenceWith(bodyShape,true).optional(),
+  append:z.array(z.strictObject({path:z.string().startsWith('/').max(512),parameters:z.array(parameter).max(16)})).max(2048).optional(),
+})
 
 // Keep reviewed bytes in memory so execution never reopens installed code.
 function dependencyIds(manifest:PluginManifest) {
@@ -159,9 +164,30 @@ export function isolatedPackage(dir:string, manifest:PluginManifest, source?:Sou
     const file=z.literal('openapi.json').parse(manifest.apiReference)
     const data=read(file)
     hash.update(JSON.stringify([file,data.length])).update(data)
-    const schema=manifest.permissions?.required?.some(g=>g.type==='network.http' && g.rules.some(r=>r.adapter))
+    const schema=manifest.permissions?.required?.some(g=>(g.type==='network.http' && g.rules.some(r=>r.adapter || r.profile)) || (g.type==='program' && g.bridge))
       ? adapterReference:isolatedReference
-    apiReference=schema.parse(JSON.parse(data.toString()))
+    const parsed=JSON.parse(data.toString())
+    if (manifest.permissions?.required?.some(g=>g.type==='network.http' && g.rules.some(r=>r.profile))) {
+      // Allow only bounded, single-hop local schema references in request bodies.
+      let budget=700_000
+      for (const item of Object.values<any>(parsed.paths??{})) for (const op of Object.values<any>(item??{})) {
+        const media=op?.requestBody?.content?.['application/json']
+        const ref=media?.schema?.$ref
+        if(typeof ref==='string' && /^#\/components\/schemas\/[a-zA-Z0-9_-]+$/.test(ref)) {
+          const candidate=parsed.components?.schemas?.[ref.split('/')[3]]
+          if (!candidate || (budget-=Buffer.byteLength(JSON.stringify(candidate)))<0) throw badRequest('Invalid request schema')
+          const schema=structuredClone(candidate)
+          for (const property of Object.values<any>(schema.properties??{})) {
+            if(Array.isArray(property?.type) && property.type.length===2 && property.type.includes('null')) {
+              property.type=property.type.find((t:string)=>t!=='null')
+              property.nullable=true
+            }
+          }
+          media.schema=schema
+        }
+      }
+    }
+    apiReference=schema.parse(parsed)
   }
   const digest=hash.digest('hex')
   const bundle=extras.length ? {entry:name,files} : undefined
@@ -177,7 +203,7 @@ export function isolatedPackage(dir:string, manifest:PluginManifest, source?:Sou
   return {digest, identity, tenants, dependencies, apiReference, bundle, code:code.toString(), declaration, previous, review}
 }
 
-export const approvals = z.array(z.strictObject({id:z.string(), tenants:z.union([tenantOrigins,tenantPages]).optional(), unrestricted:z.literal(true).optional(), features:z.array(z.string()).max(64)})).max(256)
+export const approvals = z.array(z.strictObject({id:z.string(), tenants:z.union([tenantOrigins,tenantPages,z.tuple([])]).optional(), unrestricted:z.literal(true).optional(), features:z.array(z.string()).max(64)})).max(256)
   .refine(rows => new Set(rows.map(row => row.id)).size === rows.length)
 
 export function approve(pkg:ReturnType<typeof isolatedPackage>, actor:string, features?:string[], origins?:string[]):Decision {

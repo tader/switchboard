@@ -33,6 +33,13 @@ export function hostFields(p:Pick<PluginRecord,'id'|'source'|'manifest'>):Field[
   const grant=parsed.success && parsed.data.required[0]
   if (!grant || grant.type!=='network.http') return []
   const rule=grant.rules[0]
+  const login=grant.rules.find(r=>r.profile?.login && !r.profile.login.publicClient)?.profile?.login
+  if (login) {
+    const key='sbOAuth_'+digest([p.id,p.source?.repo.toLowerCase(),p.source?.path,grant.rules])
+    return [{key:key+'_id',label:'OAuth client ID for '+login.authorizeUrl},
+      {key:key+'_secret',label:'OAuth client secret for '+login.tokenUrl,type:'secret',
+        description:'Used only by the host. Leave blank to keep the current value.'}]
+  }
   if (rule.adapter?.oauth) {
     const key='sbOAuth_'+digest([p.id,p.source?.repo.toLowerCase(),p.source?.path,parsed.data])
     return [{key:key+'_id',label:'OAuth client ID for '+rule.adapter.oauth.authorizeUrl},
@@ -61,7 +68,7 @@ export function checkApiTarget(rule:Rule,url:URL,method:string) {
     throw forbidden('Outside the approved API')
 }
 
-function parseReference(text:string,format:string) {
+export function parseReference(text:string,format:string) {
   if (format==='yaml') return YAML.parse(text,{maxAliasCount:50})
   if (format==='json') return JSON.parse(text)
   const marker=/__redoc_state\s*=\s*/.exec(text)

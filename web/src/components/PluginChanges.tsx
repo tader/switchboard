@@ -113,12 +113,20 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
           <p>Use a separate temporary browser at {grant.operation.page}. Switchboard checks the account at GET {grant.operation.identity.path}. The plugin receives the account ID and approved responses.</p>
           <p>Copy cookies {grant.operation.cookies.join(', ')}{grant.operation.localStorage?.length ? ' and local storage entries '+grant.operation.localStorage.join(', ') : ''} from this site.</p>
           <p>Read the account from {grant.operation.subject.join(' or ')}. Compare it with {grant.operation.identity.id} and display {grant.operation.identity.label.join(' or ')}.</p>
+          {grant.operation.projection && <div>
+            <p>Read form {grant.operation.projection.name} at {grant.operation.page} with query {JSON.stringify(grant.operation.projection.query)}. The administrator must install a separate page script with SHA-256 <code className="break-all">{grant.operation.projection.sha256}</code>.</p>
+            {grant.operation.projection.assets.map(asset=><p key={asset.path}>Load local script {asset.path} with SHA-256 <code className="break-all">{asset.sha256}</code>.</p>)}
+          </div>}
           {grant.operation.headers.map(h=><p key={h.name}>Send {h.fields.join(' or ')} as {h.name}{h.path?' on paths beginning with '+h.path:''}.</p>)}
         </>}
+        {grant.passwordForm && <p>Store your username and password and enter them on {grant.start}. This site can read them.</p>}
         {grant.sessionCheck && <p>Switchboard sends a session check to GET {grant.start && new URL(grant.start).origin}{grant.sessionCheck.path}. The plugin reads the response to identify the account. Cookie scope starts at {grant.sessionCheck.cookiePath}.{grant.sessionCheck.extraCookies?.length ? ' Additional cookies include '+grant.sessionCheck.extraCookies.join(', ')+'.' : ''}</p>}
         {grant.sessionCookie && <p>Switchboard can send the {grant.sessionCookie} cookie to approved HTTPS paths on the same origin.</p>}
       </div>}
-      {grant.type === 'program' && <div className="space-y-1">Run {grant.name} {grant.background ? 'in the background until stopped or revoked' : 'in the foreground'} from {grant.repository} with the server account’s full permissions. Actions include {grant.actions?.join(', ')}. This program can access files, credentials and networks outside the plugin’s permissions. Separate host approval is required. Independent child processes may keep running after revocation.</div>}
+      {grant.type === 'program' && grant.fixedCommand && <p>Run a fixed shell command with the server account’s full permissions. It can access files, credentials and networks. A host administrator must approve the exact command for each owner. Independent processes may survive revocation.</p>}
+      {grant.type === 'program' && grant.bridge && <p>Allow {grant.actions?.join(', ')} access through the external program {grant.name}. It runs with the server account’s full permissions and can access files, credentials and networks. A host administrator must approve its files and actions for each owner. Independent processes may survive revocation.</p>}
+      {grant.type === 'program' && !grant.bridge && !grant.fixedCommand && <div className="space-y-1">Run {grant.name} {grant.background ? 'in the background until stopped or revoked' : 'in the foreground'} from {grant.repository} with the server account’s full permissions. Actions include {grant.actions?.join(', ')}. This program can access files, credentials and networks outside the plugin’s permissions. Separate host approval is required. Independent child processes may keep running after revocation.
+        {grant.workflow && <p>Transfer approved browser lookup cookies to this program. POST {grant.workflow.base}/{'{id}'}/preview starts a five-minute session. Commit requires the exact preview. Cancel closes the session.</p>}</div>}
       {grant.type === 'network.connect' && <strong>Internet access to a server chosen per connection, including all paths and methods.</strong>}
       {grant.type === 'network.local' && <strong>Local network access including localhost, all paths and methods on the chosen server.</strong>}
       {grant.type === 'storage' && <p>Own storage per connection. Persistent data is backed up. Private data stays on this device. Cache may be cleared.</p>}
@@ -132,7 +140,7 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
         </details>
       </div>}
       {grant.rules?.map((rule, j) => <div key={j} className="mt-1">
-        <span className="font-medium">{rule.local ? 'Local network' : 'Internet'}</span>
+        <span className="font-medium">{rule.profile && rule.origin==='https://tenant.invalid'?'Server chosen per connection':rule.local ? 'Local network' : 'Internet'}</span>
         <code className="block">{rule.methods.join(', ')} {rule.origin}{rule.path}</code>
         {rule.handler === 'request' && <p>During a client {(rule.incoming ?? ['GET']).join(' or ')} request, {rule.shareWith ?? 'the plugin'} can call this route{rule.form ? ' with form data' : rule.xml ? ' with XML' : ''}. {rule.maxPosts && 'Up to '+rule.maxPosts+' POST requests per operation. '}{rule.path.includes('{id}') && '{id} accepts digits only. '}{rule.path.includes('{slug}') && '{slug} accepts letters, digits, underscores and hyphens. '}{rule.headers?.length ? 'Allowed headers: '+rule.headers.join(', ') : ''}</p>}
         {rule.navigation && <div className="mt-1">
@@ -141,6 +149,25 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
             <summary className="cursor-pointer">Review XML request template</summary>
             <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all">{JSON.stringify(rule.navigation,null,2)}</pre>
           </details>
+        </div>}
+        {rule.profile && <div className="space-y-1">
+          <strong>{rule.profile.name} · {rule.profile.label} ({rule.profile.auth})</strong>
+          <p>Switchboard sends credentials to this path and all paths below it with any query. The plugin reads the account check responses.</p>
+          {rule.profile.auth!=='oauth' && <p>Owners may link a named static credential to this server.</p>}
+          {rule.profile.subdomain && <p>Each connection selects one subdomain of {new URL(rule.origin).hostname}.</p>}
+          {rule.origin==='https://tenant.invalid' && <p>Choose exact HTTPS servers above or grant wider access below. Each connection uses one server and may include a context path. Local HTTP sends credentials in plain text.</p>}
+          {rule.profile.chooseSite && <p>The authorized site determines the final path segment.</p>}
+          {rule.profile.checks.map((check,i)=><code className="block" key={i}>GET {rule.origin}{check.path}{check.query?'?'+new URLSearchParams(check.query):''}</code>)}
+          {rule.profile.login && <>
+            <p>Browser sign-in <code>{rule.profile.login.authorizeUrl}</code></p>
+            <p>Token exchange and renewal <code>{rule.profile.login.tokenUrl}</code>{rule.profile.login.publicClient?' (public client)':' (includes application secret)'}</p>
+            {rule.profile.login.revokeUrl && <p>Revoke tokens at {rule.profile.login.revokeUrl}</p>}
+            <p>Scopes · {rule.profile.login.scopes.join(', ') || 'Set by the server'}</p>
+            {rule.profile.login.pkce===false && <p>Authorization codes do not use PKCE.</p>}
+          </>}
+          {rule.profile.preview && <p>Allow output previews of {rule.profile.preview.field} from GET {rule.profile.preview.path}.</p>}
+          {rule.profile.socket && <p>Authenticate WebSocket access at {rule.profile.socket.path}. Plugin code can send and read messages after authentication. {rule.profile.socket.proxy && 'Includes raw proxy access.'}</p>}
+          {rule.profile.reference && <p>Read the public API reference without credentials at {rule.profile.reference.url}</p>}
         </div>}
         {rule.adapterRoute && <p>Authenticated client requests {rule.adapterRoute==='prefix'?'to this path and all paths below it, with any query.':'to this path only, without query parameters.'}</p>}
         {rule.adapterRoute && rule.path.includes('{slugs}') && <p>Each list can contain up to 32 comma-separated identifiers.</p>}
@@ -157,7 +184,7 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
           {rule.adapter.oauth && <p>Open <code>{rule.adapter.oauth.authorizeUrl}</code> in your browser. Switchboard can add the client secret to requests to <code>{rule.adapter.oauth.tokenUrl}</code>.</p>}
         </div>}
         {rule.queryBody && <p>Only these lookup fields are allowed. <code>{JSON.stringify(rule.queryBody)}</code> Text limits are in characters. Numeric fields accept 1 to 32 digits between any specified prefix and suffix.</p>}
-        {rule.viaBrowser && <p>Use the temporary browser session{rule.viaBrowser.incomingPath?' only for '+rule.viaBrowser.incomingPath:''}.{rule.viaBrowser.singleItem?' Require one JSON item with '+rule.viaBrowser.singleItem.key+' set to '+rule.viaBrowser.singleItem.value+'.':''}</p>}
+        {rule.viaBrowser && <p>Use the temporary browser session{rule.viaBrowser.projectForm?' to prepare and submit form changes':''}{rule.viaBrowser.incomingPath?' only for '+rule.viaBrowser.incomingPath:''}.{rule.viaBrowser.singleItem?' Require one JSON item with '+rule.viaBrowser.singleItem.key+' set to '+rule.viaBrowser.singleItem.value+'.':''}</p>}
         {rule.hostApi && <div className="mt-2 space-y-3">
           <div className="space-y-1">Switchboard sends credentials to this path and all paths below it, with any query. The plugin cannot read credentials or responses.</div>
           <div className="space-y-1">
@@ -217,10 +244,10 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
 function servers(text:string) {
   return text.trim().split(/[\s,]+/).filter(Boolean);
 }
-function validServers(text:string,page=false) {
+function validServers(text:string,page=false,optional=false) {
   const values=servers(text);
   const origins=new Set<string>();
-  return values.length>0 && values.length<=16 && new Set(values).size===values.length && values.every(value=>{
+  return (optional || values.length>0) && values.length<=16 && new Set(values).size===values.length && values.every(value=>{
     try {
       const url=new URL(value);
       if (origins.has(url.origin)) return false;
@@ -259,7 +286,7 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
   useEffect(() => { setChoices(new Map()); setAddresses(new Map()); }, [plan]);
   const addressText=(c:PluginPlan['changes'][number])=>addresses.get(c.id) ?? c.tenants?.join(', ') ?? '';
   const blocked = plan?.changes.some(c => (
-    (c.permissions?.tenant && !validServers(addressText(c),c.permissions.tenantPage)) || (c.permissions && !c.permissions.required.every(supported)) || (c.approvalRequired && !choices.has(c.id))
+    (c.permissions?.tenant && !validServers(addressText(c),c.permissions.tenantPage,!!c.permissions.required[0]?.rules?.[0]?.profile)) || (c.permissions && !c.permissions.required.every(supported)) || (c.approvalRequired && !choices.has(c.id))
   ));
   useEffect(() => {
     if (!request) return;
@@ -472,7 +499,7 @@ export function AccessDialog({plugin,access,close,saved}:{
       <div className="flex flex-wrap justify-end gap-2">
         <Button disabled={busy} onClick={close}>Cancel</Button>
         {access.approved && <Button disabled={busy} onClick={()=>submit('revoke')}>Revoke access</Button>}
-        {(permissions || !access.approved) && <Button variant="primary" disabled={busy || (permissions?.tenant && !validServers(addresses,permissions.tenantPage)) || (permissions && !permissions.required.every(supported))}
+        {(permissions || !access.approved) && <Button variant="primary" disabled={busy || (permissions?.tenant && !validServers(addresses,permissions.tenantPage,!!permissions.required[0]?.rules?.[0]?.profile)) || (permissions && !permissions.required.every(supported))}
           onClick={()=>submit(permissions?'isolated':'unrestricted')}>{permissions?approveLabel:'Allow unrestricted access'}</Button>}
       </div>
     </div>

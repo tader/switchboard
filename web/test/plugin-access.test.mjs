@@ -18,10 +18,10 @@ test('review renders distinct browser, program, API and unrestricted warnings', 
   assert.match(browser, /Redirects and page resources.*local network.*localhost/);
   assert.doesNotMatch(browser, /server account/);
   const operation = render({ type:'browser', mode:'interactive', start:'https://example.invalid/login',
-    operation:{ page:'/dashboard', cookies:['sid'], localStorage:['selection'], subject:['viewer.id'],
+    operation:{ projection:{name:'example',query:{record:'{id}'},sha256:'b'.repeat(64),assets:[{path:'/asset.js',sha256:'c'.repeat(64)}]},page:'/dashboard', cookies:['sid'], localStorage:['selection'], subject:['viewer.id'],
       identity:{path:'/members/{subject}',id:'member.id',label:['member.name']},
       headers:[{name:'x-check',fields:['request.check']}] } });
-  for (const phrase of ['temporary browser','/dashboard','sid','selection','viewer.id','/members/{subject}','x-check','request.check'])
+  for (const phrase of ['Read form example','separate page script','/asset.js','temporary browser','/dashboard','sid','selection','viewer.id','/members/{subject}','x-check','request.check'])
     assert.ok(operation.includes(phrase),phrase);
   const route=render({type:'network.http',rules:[{origin:'https://example.invalid',path:'/change',
     incoming:['POST'],handler:'request',methods:['PATCH'],query:[],viaBrowser:{incomingPath:'/commit/{uuid}'}}]});
@@ -36,6 +36,14 @@ test('review renders distinct browser, program, API and unrestricted warnings', 
   const program = render({ type: 'program', name: 'sample', repository: 'example/tool', actions: ['inspect'] });
   for (const phrase of ['example/tool', 'inspect', 'server account', 'Separate host approval', 'after revocation'])
     assert.ok(program.includes(phrase));
+  const fixed=render({type:'program',name:'sample',repository:'example/tool',fixedCommand:true,actions:['run']});
+  assert.ok(fixed.includes('exact command') && fixed.includes('server account'));
+  const bridge=render({type:'program',name:'sample',repository:'example/tool',bridge:{},actions:['write']});
+  for (const phrase of ['write','external program sample','full permissions','approve its files','survive revocation'])
+    assert.ok(bridge.includes(phrase),phrase);
+  const flow = render({type:'program',name:'sample',repository:'example/tool',workflow:{base:'/drafts'},background:true,actions:['preview','commit','cancel']});
+  for (const phrase of ['Transfer approved browser lookup cookies','/drafts/{id}/preview','five-minute','exact preview'])
+    assert.ok(flow.includes(phrase),phrase);
   const scoped = render({type:'network.http',rules:[{
     origin:'https://example.org',path:'/items/',methods:['GET'],query:[],adapterRoute:'prefix',
     adapter:{tenant:'site',methods:[{id:'sample',name:'Login',fields:[{key:'code'}]}],
@@ -67,6 +75,10 @@ test('review renders distinct browser, program, API and unrestricted warnings', 
   }});
   for (const phrase of ['both factors','identity.example.org','relay.example.org','example.org/profile','setup key','sample'])
     assert.ok(form.includes(phrase),phrase);
+  const profile=render({type:'network.http',rules:[{origin:'https://tenant.invalid',path:'/',methods:['GET'],query:[],
+    profile:{name:'Example',label:'Token',auth:'bearer',checks:[{path:'/me'}],socket:{path:'/socket',proxy:true}}}]});
+  for (const phrase of ['Server chosen per connection','Local HTTP sends credentials in plain text','GET https://tenant.invalid/me',
+    'Plugin code can send and read messages','raw proxy access']) assert.ok(profile.includes(phrase));
   const unrestricted = renderToStaticMarkup(createElement(UnrestrictedNotice));
   for (const phrase of ['all credentials', 'local networks', 'start other programs', 'dependency', 'independent processes'])
     assert.ok(unrestricted.includes(phrase));

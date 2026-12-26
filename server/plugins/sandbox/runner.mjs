@@ -14,7 +14,7 @@ async function receive() {
   return message
 }
 const send = message => console.log(JSON.stringify(message))
-const { protocol, entry, source, args } = await receive()
+const { protocol, entry, source, args, socket } = await receive()
 if (protocol !== 1) throw new Error('Unsupported host protocol')
 const plugin = await import(entry ?? 'data:application/typescript;base64,' + source)
 let queue = Promise.resolve()
@@ -82,6 +82,7 @@ const ctx = {
     create:(root,name,value)=>resource({type:'file',op:'create',root,name,value}),
   },
   program:{
+    workflow:(name,stage,data)=>resource({type:'program',op:'workflow',name,stage,data}),
     start:(name,action)=>resource({type:'program',op:'start',name,action}),
     stop:(name,action)=>resource({type:'program',op:'stop',name,action}),
     run:(name,action)=>resource({type:'program',name,action})},
@@ -110,5 +111,58 @@ const ctx = {
     },
   },
 }
+if(socket) await socketSession()
 const result = await plugin.default(ctx, args)
 send(result===uploadResult ? {type:'upload'} : result===streamResult ? {type:'stream'} : { type: 'result', value: result ?? null })
+
+// This channel carries only text frames after host-managed authentication.
+async function socketSession() {
+  const pending = new Map()
+  const frames = []
+  let reader
+  const channel = {
+    closed:new Promise(()=>{}),
+    async send(value){send({type:'frame',value})},
+    receive(signal){
+      signal.throwIfAborted()
+      if(frames.length) return Promise.resolve(frames.shift())
+      return new Promise((resolve,reject)=>{
+        const cancel=()=>reject(Error('Cancelled'))
+        signal.addEventListener('abort',cancel,{once:true})
+        reader=value=>{signal.removeEventListener('abort',cancel);resolve(value)}
+      })
+    },
+  }
+  const session=plugin.createSession(channel,new AbortController().signal)
+  send({type:'ready'})
+  async function start({type,id,operationId,args}) {
+    const controller=new AbortController()
+    pending.set(id,controller)
+    try {
+      if(type==='subscribe') {
+        const subscription=await session.subscribe(operationId,args,value=>send({type:'event',id,value}),controller.signal)
+        if(controller.signal.aborted) await subscription.stop?.()
+        else controller.signal.addEventListener('abort',()=>{void Promise.resolve(subscription.stop?.()).catch(()=>{})},{once:true})
+        send({type:'complete',id})
+      } else {
+        const value=await session.call(operationId,args,controller.signal)
+        pending.delete(id)
+        send({type:'complete',id,value})
+      }
+    } catch {
+      pending.delete(id)
+      send({type:'error',id})
+    }
+  }
+  while(true) {
+    const message=await receive()
+    if(message.type==='frame') {
+      if(reader) {const consume=reader;reader=undefined;consume(message.value)}
+      else if(frames.length<128) frames.push(message.value)
+      else throw Error('Too many frames')
+    } else if(message.type==='cancel') {
+      pending.get(message.id)?.abort()
+      pending.delete(message.id)
+    } else void start(message)
+  }
+}

@@ -70,12 +70,19 @@ test('managed Chromium completes a synthetic HTTPS sign-in without contacting a 
   const dir=await mkdtemp(join(tmpdir(),'isolated-browser-'))
   const browser=new CDP(executable,dir,{headless:true})
   t.after(async()=>{await browser.close();await rm(dir,{recursive:true,force:true})})
+  const posts:string[]=[]
   const profile:AuthenticationProfile={id:'fixture',async run(options,operation){
     const page=await browser.page('about:blank')
     await page.call('Fetch.enable')
     const off=browser.subscribe(event=>{
       if(event.method!=='Fetch.requestPaused'||event.sessionId!==page.sessionId) return
       const {requestId,request}=event.params
+      if(request.method==='POST') posts.push(request.url+' '+request.postData)
+      if(request.url===origin+'/form') {
+        void page.call('Fetch.fulfillRequest',{requestId,responseCode:200,responseHeaders:[{name:'Content-Type',value:'text/html'}],
+          body:Buffer.from('<form method="post" action="/done"><input name="user"><input type="password" name="pass"></form>').toString('base64')}).catch(()=>{})
+        return
+      }
       const start=request.url===login.start
       void page.call('Fetch.fulfillRequest',{requestId,responseCode:start?302:200,responseHeaders:start?
         [{name:'Location',value:origin+'/done'}]:
@@ -97,6 +104,16 @@ test('managed Chromium completes a synthetic HTTPS sign-in without contacting a 
   const result=await signIn(profile,{...login,sessionCookie:undefined,
     oidc:{issuer:origin,clientIds:['sample'],secret:'account'}},AbortSignal.timeout(12000))
   assert.deepEqual(JSON.parse(result.record!),{clientId:'sample',idToken:'id',refreshToken:'refresh'})
+  const password={...login,start:origin+'/form',passwordForm:true as const,sessionCheck:{cookiePath:'/',path:'/me'}}
+  const credentials={username:'reader',password:'example+value'}
+  assert.equal(covers([password],{...password,passwordForm:undefined}),false)
+  assert.equal(covers([{...password,passwordForm:undefined}],password),false)
+  await assert.rejects(signIn(profile,login,AbortSignal.timeout(1000),credentials))
+  await assert.rejects(signIn(profile,password,AbortSignal.timeout(1000)))
+  const signed=await signIn(profile,password,AbortSignal.timeout(12000),credentials)
+  assert.equal(signed.value,'synthetic')
+  assert(!JSON.stringify(signed).includes(credentials.password))
+  assert.deepEqual(posts,[origin+'/done user=reader&pass=example%2Bvalue'])
 })
 
 test('renewal requires an approved background procedure and a matching authorized request',async()=>{

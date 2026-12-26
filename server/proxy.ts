@@ -206,7 +206,12 @@ export async function execute(user: User, connectionRef: string, input: CallInpu
     if (ex.auditId && !caller?.peerId && caller?.source !== 'plugin' && !one('SELECT peer_shadow FROM users WHERE id = ?', user.id)?.peer_shadow) {
       try {
         const secrets = captureSecrets.get(ex.response);
-        if (secrets) ex.response = observeOutput(ex.response, ex.auditId, user.id, secrets);
+        const rules=localDispatch.has(loaded.service) ? loaded.service.outputPreviews : undefined;
+        if (secrets && rules?.length) {
+          const projection=rules.find(rule=>rule.method===method && rule.origin+rule.path===ex.url.href &&
+            rule.authMethods.includes(conn.methodId));
+          if (projection) ex.response=observeOutput(ex.response,ex.auditId,user.id,secrets,projection);
+        } else if (secrets) ex.response = observeOutput(ex.response, ex.auditId, user.id, secrets);
       } catch { console.warn('Activity output capture omitted: could not initialize capture'); }
     }
     return ex;

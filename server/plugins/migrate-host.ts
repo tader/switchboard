@@ -1,4 +1,8 @@
+import { passwordLogin } from './sandbox/browser-password.ts';
 import { binding as routeBinding, sameRoute, shareField } from './sandbox/session-link.ts';
+import { bridgeService } from './sandbox/program-bridge.ts';
+import { fixedService } from './sandbox/fixed-command.ts';
+import { profiles } from './sandbox/host-profile.ts';
 import { adapterPolicy } from './sandbox/auth-adapter.ts';
 // Offline only. The operator supplies an independently reviewed transition file.
 // Never read migration policy from a plugin, a catalog, or a request.
@@ -37,6 +41,12 @@ const policy = z.union([
     pageField:name,scopeField:name,subjectField:name,snapshot:z.string().regex(/^[a-f0-9]{64}$/),
   })}),
   transition.extend({
+    profile: z.strictObject({
+      digest:z.string().regex(/^[a-f0-9]{64}$/), service:name, method:name,
+      mode:z.enum(['fixed','approved','internet','local']),target:z.string().url(),shared:name.optional(),
+    }),
+  }),
+  transition.extend({
     adapter: z.strictObject({
       digest:z.string().regex(/^[a-f0-9]{64}$/), method:name,
       credentials:z.array(name).min(1), config:z.array(name),
@@ -50,7 +60,14 @@ const policy = z.union([
     providerDigest:sessionPin.shape.digest, reference:name, pagePath:z.string().min(2).max(512).optional(),
     access:name, features:z.array(name).max(32),
   })}),
-  transition.extend({browser:sessionPin.extend({feature:name.optional()})}),
+  transition.extend({bridge:z.strictObject({
+    digest:sessionPin.shape.digest, method:name, sha256:sessionPin.shape.digest,
+    localId:z.string().min(1).max(128).optional(),
+  })}),
+  transition.extend({fixedCommand:z.strictObject({
+    digest:sessionPin.shape.digest, method:name, enabledBy:name, field:name, sha256:sessionPin.shape.digest,
+  })}),
+  transition.extend({browser:sessionPin.extend({feature:name.optional(),passwordPage:z.string().url().optional()})}),
   transition.extend({form:sessionPin.extend({
     feature:name, issuer:z.string().max(512), relay:z.string().max(512).optional(),
     login:name, setupKey:name,
@@ -82,7 +99,8 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
   const pkg = isolatedPackage(dir, manifest, source);
   check(!pkg.review.requiresReview && pkg.previous?.digest === pkg.digest && !pkg.previous.unrestricted);
   const row = one(`SELECT * FROM connections WHERE id=? AND service_id=? AND status='ok'
-    AND peer_id IS NULL AND credential_id IS NULL AND kind='http'`, id, pin.id);
+    AND peer_id IS NULL AND kind='http'`, id, 'profile' in pin?pin.profile.service:pin.id);
+  check((row?.credential_id??undefined)===('profile' in pin?pin.profile.shared:undefined));
   check(row?.binding_revision && (!!row.browser_profile_id === ('browser' in pin || 'operation' in pin)));
   check(!one('SELECT 1 FROM connection_policies WHERE connection_id=?', id));
   check(!one('SELECT 1 FROM connect_flows WHERE connection_id=?', id));
@@ -149,6 +167,65 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
     }
     return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,origin,review,
       page:login.operation.page,records:commands.length,cookies:login.operation.cookies,localStorage:login.operation.localStorage};
+  }
+  if ('profile' in pin) {
+    const {digest,method,service,mode,target}=pin.profile;
+    check(digest===pkg.digest && row.method_id===method && !pkg.dependencies.length);
+    const grant=pkg.declaration.required[0];
+    check(grant.type==='network.http' && grant.rules.every(r=>!!r.profile));
+    const rule=grant.rules.find(r=>r.profile?.service===service && r.profile.id===method);
+    check(rule?.profile);
+    const profile=rule.profile;
+    const application=!!profile.login && !profile.login.publicClient;
+    const fields=hostFields({id:pin.id,manifest,source});
+    if (application) {
+      check(fields.length===2);
+      for (const [index,key] of ['clientId','clientSecret'].entries()) {
+        const value=entry.values[key];
+        const dest=fields[index].key;
+        check((settings[dest]===undefined || settings[dest]===value) && typeof value==='string' && value.length>0 &&
+          value.length<=4096 && (index!==0 || /^[A-Za-z0-9._~-]{1,256}$/.test(value)));
+        settings[dest]=value;
+      }
+    }
+    const selected=profiles(pkg,application?settings[fields[0].key]:undefined).find(p=>p.rule===rule && p.mode===mode);
+    check(selected);
+    const values=decrypt(row.config_enc)??{};
+    let session=decrypt(row.credentials_enc);
+    let linked;
+    if (row.credential_id) {
+      check(!session && !profile.login);
+      linked=one('SELECT * FROM credentials WHERE id=? AND user_id=?',row.credential_id,row.user_id);
+      check(linked?.kind==='static' && linked.status==='ok' && linked.config_keys==='[]' &&
+        linked.format===(profile.auth==='basic'?'api-key/basic/v1':'api-key/opaque/v1') &&
+        decrypt(linked.context_enc)==='static-secret');
+      const binding={context:'static-secret',baseUrl:target,hosts:[new URL(target).host],scopes:[]};
+      check(JSON.stringify(decrypt(row.credential_binding_enc))===JSON.stringify(binding));
+      const bundle=decrypt(linked.credentials_enc);
+      session=profile.auth==='basic'?bundle:{token:bundle.secret};
+    }
+    const config=[profile.site,...(profile.chooseSite?['site','cloudId']:[]),profile.accountLabel?'label':undefined,
+      profile.login?.scopes.length?'scopes':undefined];
+    check(Object.keys(values).every(key=>config.includes(key) && typeof values[key]==='string'));
+    const credentials=profile.auth==='basic'?['username','password']:profile.auth==='bearer'?['token']:
+      ['accessToken','refreshToken','scope','expiresAt','tokenType','idToken'];
+    check(session && Object.keys(session).every(key=>credentials.includes(key)));
+    const required=profile.auth==='oauth'?['accessToken']:credentials;
+    check(required.every(k=>typeof session[k]==='string' && session[k].length>0));
+    if(profile.login?.scopes.length) {
+      for(const scopes of [session.scope,values.scopes]) check(!scopes ||
+        typeof scopes==='string' && scopes.split(/[ ,]+/).every(s=>!s || profile.login!.scopes.includes(s)));
+    }
+    const next=selected.bind(values);
+    check(next.profileTarget===target);
+    const review=sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc,next,linked]));
+    if (apply!==undefined) {
+      check(db.isTransaction && apply===review);
+      if (application) run('UPDATE plugins SET settings_enc=? WHERE id=?',encrypt(settings),pin.id);
+      check(run('UPDATE connections SET method_id=?,config_enc=?,policy_identity_enc=NULL,updated_at=? WHERE id=? AND binding_revision=?',
+        selected.id,encrypt(next),Date.now(),id,row.binding_revision).changes===1);
+    }
+    return {plugin:pin.id,connection:id,method,service,mode,from:pin.from,to:pin.to,digest,target,application,shared:pin.profile.shared,rule,review};
   }
   if ('adapter' in pin) {
     const {digest,method,credentials,config,target,options,application}=pin.adapter;
@@ -260,6 +337,62 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
     return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,origin,pagePath,
       provider,providerConnection:parent.id,access,features,rules,review};
   }
+  if ('bridge' in pin) {
+    const {digest,method,sha256:hash,localId}=pin.bridge;
+    const [grant]=pkg.declaration.required;
+    check(grant.type==='program' && grant.bridge && !pkg.dependencies.length &&
+      digest===pkg.digest && row.method_id===method && row.account_id);
+    const previous=decrypt(row.credentials_enc);
+    const original=decrypt(row.config_enc)??{};
+    check(typeof previous?.token==='string' && /^[A-Za-z0-9_-]{43}$/.test(previous.token) &&
+      Object.keys(previous).every(k=>k==='token'||k==='scope'));
+    const next=bridgeService(config.dataDir,pin.id,manifest.name,pin.repo+'/'+pin.path,pkg,new AbortController().signal);
+    const entry=next.approved(row.user_id,['read']);
+    check(entry.sha256===hash);
+    const scope=previous.scope??{local:true};
+    const values:Record<string,string>={};
+    if (grant.bridge.account) {
+      check(!localId && scope.accountId===row.account_id && typeof scope.email==='string' &&
+        Object.keys(scope).every(key=>key==='accountId' || key==='email') &&
+        Object.keys(original).every(key=>key==='email' && typeof original.email==='string' &&
+          original.email.trim().toLowerCase()===scope.email.toLowerCase()));
+      values.account=scope.email;
+    } else {
+      check(localId===row.account_id && scope.local===true && Object.keys(scope).length===1 && !Object.keys(original).length);
+    }
+    const session={binding:next.binding,scope,subject:row.account_id,stamp:sha256(JSON.stringify([entry.directory,entry.sha256]))};
+    const review=sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc,next.method,entry]));
+    if (apply!==undefined) {
+      check(db.isTransaction && apply===review);
+      const recovery={config:row.config_enc,credentials:row.credentials_enc};
+      check(run(`UPDATE connections SET method_id=?,config_enc=?,credentials_enc=?,policy_identity_enc=NULL,updated_at=?
+        WHERE id=? AND binding_revision=? AND method_id=?`,
+        next.method,encrypt(values),encrypt({session,recovery}),Date.now(),id,row.binding_revision,method).changes===1);
+    }
+    return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,hash,review,actions:['read']};
+  }
+  if ('fixedCommand' in pin) {
+    const {digest,method,enabledBy,field,sha256:hash}=pin.fixedCommand;
+    const [grant]=pkg.declaration.required;
+    check(grant.type==='program' && grant.fixedCommand && !pkg.dependencies.length &&
+      digest===pkg.digest && row.method_id===method && entry.values[enabledBy]===true);
+    const previous=decrypt(row.credentials_enc);
+    const command=previous?.[field];
+    check(typeof command==='string' && Object.keys(previous).length===1 && sha256(command)===hash &&
+      !Object.keys(decrypt(row.config_enc)??{}).length);
+    const next=fixedService(config.dataDir,pin.id,manifest.name,pin.repo+'/'+pin.path,sha256(pkg.identity),grant,new AbortController().signal);
+    check(next.approved(row.user_id,command));
+    const review=sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc,next.method]));
+    if (apply!==undefined) {
+      check(db.isTransaction && apply===review);
+      const recovery={config:row.config_enc,credentials:row.credentials_enc};
+      check(run(`UPDATE connections SET method_id=?,credentials_enc=?,policy_identity_enc=NULL,updated_at=?
+        WHERE id=? AND binding_revision=? AND method_id=?`,
+        next.method,encrypt({session:{binding:next.binding,command},recovery}),
+        Date.now(),id,row.binding_revision,method).changes===1);
+    }
+    return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,hash,review};
+  }
   if ('browser' in pin || 'form' in pin) {
     const {digest,method,origin,bundle,format,feature}='browser' in pin?pin.browser:pin.form;
     check(digest===pkg.digest && row.method_id===method && !pkg.dependencies.length);
@@ -274,12 +407,19 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
     const sourceBinding=sha256(pkg.identity);
     const configValues:Record<string,unknown>={sourceBinding,origin};
     if (option) configValues[featureField(pkg.identity,option)]=true;
-    let profile, binding:string, names:string[], login;
+    let profile, binding:string, names:string[], login, storedPassword;
     if ('browser' in pin) {
       const browser=grants.find(g=>g.type==='browser');
       check(browser?.mode==='interactive' && browser.sessionCheck && browser.sessionCookie && new URL(browser.start).origin===origin);
       profile=one('SELECT * FROM browser_profiles WHERE id=? AND user_id=?',row.browser_profile_id,row.user_id);
       check(profile && (!profile.legacy_plugin || profile.legacy_plugin===pin.id));
+      check(!!browser.passwordForm===(pin.browser.passwordPage!==undefined));
+      if (!browser.passwordForm) check(previous?.password===undefined || previous?.username===undefined);
+      if (browser.passwordForm) {
+        check(browser.start===pin.browser.passwordPage && previous?.username===oldConfig?.username);
+        storedPassword=passwordLogin(previous.username,previous.password);
+        configValues.username=storedPassword.username;
+      }
       binding=browserBinding(browser);
       names=[browser.sessionCookie,...browser.sessionCheck.extraCookies??[]];
     } else {
@@ -318,11 +458,11 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
       const identity=JSON.stringify([pin.id,next,row.account_id,sourceBinding]);
       check(run(`UPDATE connections SET method_id=?,config_enc=?,credentials_enc=?,policy_identity_enc=?,updated_at=?
         WHERE id=? AND binding_revision=? AND method_id=?`,
-        next,encrypt(configValues),encrypt({session:{binding,value,extra,subject},recovery,login}),encrypt(identity),
+        next,encrypt(configValues),encrypt({session:{binding,value,extra,subject},recovery,login,passwordLogin:storedPassword}),encrypt(identity),
         Date.now(),id,row.binding_revision,method).changes===1);
     }
     return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,origin,names,review,
-      ...('form' in pin?{issuer:pin.form.issuer,relay:pin.form.relay}:{}),
+      ...('form' in pin?{issuer:pin.form.issuer,relay:pin.form.relay}:{passwordPage:pin.browser.passwordPage}),
       notice:'Session retained offline. The owner must approve linked routes and background renewal separately.'};
   }
   if ('worker' in pin) {

@@ -346,10 +346,11 @@ export function beginOutputCapture(id: number, owner: string, secrets: OutputSec
   } };
 }
 
-export function observeOutput(response: Response, id: number, owner: string, secrets: OutputSecret[]): Response {
+export function observeOutput(response: Response, id: number, owner: string, secrets: OutputSecret[], projection?:OutputPreviewRule): Response {
   const contentType = response.headers.get('content-type') ?? '';
   const json = /^application\/(?:[\w.+-]+\+)?json(?:\s*;|$)/i.test(contentType);
   const text = /^text\/plain(?:\s*;|$)/i.test(contentType);
+  if (projection && (!json || response.status!==200)) return response;
   if (!response.body || (!json && !text)) return response;
   const charsets = contentType.split(';').slice(1).map(part => part.trim()).filter(part => /^charset\b/i.test(part));
   if (charsets.length > 1 || charsets.some(part => !/^charset\s*=\s*(?:utf-?8|"utf-?8")$/i.test(part))) return response;
@@ -367,6 +368,11 @@ export function observeOutput(response: Response, id: number, owner: string, sec
       // No flush on cancellation, interrupted bodies or upstream stream errors.
       if (size > OUTPUT_INPUT_LIMIT) return;
       try {
+        if (projection) {
+          const value=projectOutput(Buffer.concat(chunks),projection,secrets.map(item=>item.value));
+          if (value) capture.capture(value);
+          return;
+        }
         const body = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
         capture.capture(json ? JSON.parse(body) : body);
       } catch { /* Invalid JSON is omitted without affecting response delivery. */ }

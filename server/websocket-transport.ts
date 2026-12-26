@@ -131,7 +131,7 @@ export async function acquireWebSocket(access: WebSocketAccess, id: string, sign
   if (!service.websocket) throw badRequest('This connection has no WebSocket operations');
   if (raw && !service.websocket.proxy) throw badRequest('This plugin does not support a WebSocket proxy');
   const relay = relays.get(service);
-  if (relay && (!raw || access.peerId)) throw badRequest('Relay requires direct proxy access');
+  if (relay && !relay.operations && (!raw || access.peerId)) throw badRequest('Relay requires direct proxy access');
   const target = endpoint(service, conn);
   const key = JSON.stringify([access.user.id, access.principal, id, raw || dedicated ? randomId('ws') : null]);
   let existing = pool.get(key);
@@ -171,7 +171,7 @@ export async function acquireWebSocket(access: WebSocketAccess, id: string, sign
             break;
           } catch (error: any) {
             channel.close();
-            if (!relay && !force && error.code === 'WEBSOCKET_AUTH_REJECTED') continue;
+            if ((!relay || relay.operations) && !force && error.code === 'WEBSOCKET_AUTH_REJECTED') continue;
             throw new HttpError(error.status === 499 || error.status === 504 ? error.status : 502, 'Upstream WebSocket authentication failed');
           }
         }

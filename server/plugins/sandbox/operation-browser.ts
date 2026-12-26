@@ -1,3 +1,5 @@
+import { config } from '../../config.ts'
+import { project, projectedForms, projectionCall, projectionFiles } from './projection.ts'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -81,8 +83,8 @@ const messageSchema=z.strictObject({
 
 // Match client intent independently of the worker-chosen destination. Neither
 // a more general grant nor a second rule may fill in missing permissions.
-export function operationRoutes(grants:Grant[],origin:string,incoming:string,path:string) {
-  const routes=grants.flatMap(g=>g.type==='network.http'?g.rules:[]).filter(rule=>{
+function availableRoutes(grants:Grant[],origin:string,incoming:string,path:string) {
+  return grants.flatMap(g=>g.type==='network.http'?g.rules:[]).filter(rule=>{
     if (!rule.viaBrowser || rule.origin!==origin || !rule.incoming?.some(m=>m===incoming)) return false
     const match=rule.viaBrowser.incomingPath
     if (!match) return true
@@ -91,6 +93,9 @@ export function operationRoutes(grants:Grant[],origin:string,incoming:string,pat
     return pattern.length===parts.length && pattern.every((part,i)=>part==='{uuid}'
       ? /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(parts[i]) : part===parts[i])
   })
+}
+export function operationRoutes(grants:Grant[],origin:string,incoming:string,path:string) {
+  const routes=availableRoutes(grants,origin,incoming,path)
   const spent=new Map<Route,number>()
   return (input:unknown)=>{
     const {url,method,body}=messageSchema.parse(input)
@@ -161,11 +166,11 @@ function activeCookie(state:OperationState) {
 // One invocation, one temporary profile. The page has no general network
 // transport. Only the approved document and host-initiated requests are
 // fulfilled via the normal address-pinned HTTPS transport.
-async function openOperation(login:Login,raw:OperationState,signal:AbortSignal,expected:string|undefined,send:typeof approvedRequest) {
+async function openOperation(login:Login,raw:OperationState,signal:AbortSignal,expected:string|undefined,send:typeof approvedRequest,files?:ReturnType<typeof projectionFiles>) {
   const policy=login.operation!
   const {origin,host}=new URL(login.start)
   const state=validateOperationState(policy,raw)
-  const pageUrl=new URL(policy.page,origin)
+  const pageUrl=files?.url??new URL(policy.page,origin)
   const ua:Record<string,string>=state.userAgent?{'user-agent':state.userAgent}:{}
   const doc=await send(routeGrant(readRule(pageUrl)),pageUrl.href,signal,'GET',undefined,activeCookie(state),undefined,false,undefined,undefined,ua,true)
   if (!doc.ok || doc.redirected) {
@@ -204,11 +209,16 @@ async function openOperation(login:Login,raw:OperationState,signal:AbortSignal,e
       void (async()=>{
         if (initial && resourceType==='Document' && request.method==='GET' && request.url===pageUrl.href) {
           initial=false
-          const csp="default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-src 'none'; sandbox allow-same-origin allow-scripts"
+          const csp="default-src 'none'; script-src 'unsafe-inline'"+(files?.assets.size?" 'self'":'')+"; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-src 'none'; sandbox allow-same-origin allow-scripts"
           return page.call('Fetch.fulfillRequest',{requestId,responseCode:200,responseHeaders:[
             {name:'content-type',value:'text/html; charset=utf-8'},{name:'content-security-policy',value:csp},
           ],body:Buffer.from(html).toString('base64')})
         }
+        const asset=files?.assets.get(request.url)
+        if (!initial && asset && request.method==='GET' && resourceType==='Script')
+          return page.call('Fetch.fulfillRequest',{requestId,responseCode:200,responseHeaders:[
+            {name:'content-type',value:'text/javascript; charset=utf-8'},
+          ],body:asset.toString('base64')})
         const ticket=pending
         if (!ticket || request.url!==ticket.url || request.method!==ticket.method ||
             !Object.entries(request.headers).some(([k,v])=>k.toLowerCase()==='x-switchboard-intent' && v===ticket.nonce))
@@ -281,7 +291,11 @@ async function openOperation(login:Login,raw:OperationState,signal:AbortSignal,e
     if (!label || label.length>256 || member(record,identity.id)!==data.subject ||
         (identity.reject && (!flag || flag===identity.reject.value))) throw forbidden('Invalid browser account')
     check(label)
-    return {close,request,subject:data.subject,account:{id:host+':'+data.subject,label}}
+    const projection=async(stage:'read'|'build'|'confirm',payload?:unknown)=>{
+      if (!files) throw forbidden('No projected page')
+      return project(page,files,check,signal,stage,payload)
+    }
+    return {close,request,projection,subject:data.subject,account:{id:host+':'+data.subject,label}}
   } catch (error) {
     await close()
     throw error
@@ -294,17 +308,60 @@ export async function checkOperation(login:Login,state:OperationState,signal:Abo
   return {subject,account}
 }
 
-export function operationWorker(login:Login,state:OperationState,subject:string,grants:Grant[],method:string,path:string,send=approvedRequest) {
+export function operationWorker(login:Login,state:OperationState,subject:string,grants:Grant[],method:string,path:string,send=approvedRequest,root=config.dataDir) {
   if (!validSubject(subject) || !login.operation) throw forbidden('Missing browser account')
   const {origin}=new URL(login.start)
   const match=operationRoutes(grants,origin,method,path)
+  const policy=login.operation
+  const mayBuild=method==='POST' && availableRoutes(grants,origin,method,path).some(r=>r.viaBrowser?.projectForm)
   let current:ReturnType<typeof openOperation>|undefined
+  let pageId:string|undefined,built=false,ready=false
+  const forms:{path:string;body:string}[]=[]
   return {
     linked:{origin,account:{id:subject},operation:{version:1,page:login.operation.page}},
     async request(input:unknown,signal:AbortSignal) {
-      const operation=match(input)
+      const message=messageSchema.parse(input)
+      if (message.url.startsWith('/.projection/')) {
+        if (!policy.projection) throw forbidden('Projection denied')
+        const call=projectionCall(policy.projection,message)
+        if (call.stage==='read') {
+          if (pageId) throw forbidden('Page already projected')
+          const files=projectionFiles(root,origin,policy,call.id)
+          await (await current)?.close()
+          pageId=call.id
+          current=openOperation(login,state,signal,subject,send,files)
+          const model=await (await current).projection('read')
+          ready=true
+          return Response.json(model)
+        }
+        if (!mayBuild || !ready || built || !current || call.id!==pageId) throw forbidden('Projection changes denied')
+        built=true
+        const payload=projectedForms.parse(await (await current).projection('build',call.values))
+        forms.push(...payload.forms)
+        return Response.json(payload.value)
+      }
+      const operation=match(message)
+      const form=operation.rule.viaBrowser?.projectForm
+      if (form) {
+        const approved=forms.shift()
+        if (!approved || approved.path!==operation.url.pathname+operation.url.search || approved.body!==operation.body) {
+          forms.length=0
+          throw forbidden('Form differs from approved projection')
+        }
+      }
       current??=openOperation(login,state,signal,subject,send)
-      return (await current).request(operation)
+      const page=await current
+      try {
+        const result=await page.request(operation)
+        if (!form) return result
+        if (!result.ok) { forms.length=0; return result }
+        const confirmation=await page.projection('confirm',await result.text())
+        if (!confirmation.confirmed) forms.length=0
+        return Response.json(confirmation)
+      } catch(error) {
+        forms.length=0
+        throw error
+      }
     },
     async close(){await (await current?.catch(()=>undefined))?.close()},
   }

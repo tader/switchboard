@@ -154,6 +154,35 @@ For fixed access levels, set `signIn.scopes` to the required common scopes and a
 
 Leave plugin settings, dependencies, other grants and optional features out of this manifest. Review the API, upload and authentication origins carefully. Changes to the source or rule require new connections and fresh OAuth settings. Revoke old tokens at the provider when replacing connections.
 
+### Host-managed connection profiles
+
+Use one required `network.http` grant with a `profile` on each rule to offer several services or sign-in methods from one plugin. The host applies credentials to client requests under the reviewed path, including subpaths and any query. The worker receives the account check responses during sign-in. Choose check endpoints that never echo secrets. The following example permits reads on one of the public HTTPS servers entered by the administrator.
+
+```json
+{
+  "version": 1,
+  "tenant": true,
+  "required": [{
+    "type": "network.http",
+    "rules": [{
+      "origin": "https://tenant.invalid",
+      "path": "/items",
+      "methods": ["GET"],
+      "profile": {
+        "service": "items", "name": "Items", "id": "key", "label": "Personal token",
+        "auth": "bearer", "site": "url", "checks": [{"path": "/me"}]
+      }
+    }]
+  }]
+}
+```
+
+Return `{name}` for `describe` and `{account: {id, label}}` for `account`. The latter receives `service`, `method`, `origin` and the ordered account check results in `profiles`. For fixed origins, omit `tenant` and `site`. For one cloud subdomain per connection, set `site` to `"site"`, `subdomain` to true and use the exact parent HTTPS origin. Set `auth` to `basic` for username and password or `oauth` with `login` for authorization code sign-in. Each OAuth profile declares its authorize URL, token URL and scopes. Configure confidential client settings through the plugin settings screen.
+
+With `tenant`, each optional feature can contain one `network.connect` or `network.local` grant. These add separate methods for owner-selected public HTTPS or local HTTP(S) servers. Leave the approved list empty to disable exact server methods. Prefer HTTPS. A local HTTP server receives credentials in plain text. Switchboard checks addresses before opening each connection and keeps each sign-in bound to the selected server, context path, method and network zone. An owner may explicitly link a named static credential. The host checks it at the destination before linking.
+
+A `socket` declaration specifies the endpoint and the JSON greeting, token and reply fields for WebSocket authentication. The worker supplies operation metadata via `operations` and exports `createSession(channel, signal)`. It can read and write messages on the authenticated channel. The host handles the initial credential exchange and closes the socket on revocation. Set `proxy` to true only when clients may send arbitrary frames directly.
+
 ### Isolated authentication adapters
 
 Use an authentication adapter when a service needs a custom sign-in and header format. The plugin can read the connection’s sign-in fields, login responses and saved session. Only approve this for a trusted plugin. Switchboard runs each step in a new isolated process, checks each login request and sends authorized client requests itself. The plugin sees the client method and URL path. It receives no client body, query or API response.
@@ -368,6 +397,15 @@ Use only same-origin `network.http` request rules with `incoming` and `viaBrowse
 
 The worker receives `linked.origin`, `linked.account.id` and `linked.operation.page` and uses relative paths in `ctx.http.fetch`. It cannot set headers, follow redirects or control the browser. Review endpoints carefully because the plugin can read successful responses. A change to the operation settings or effective routes invalidates the old connection boundary.
 
+#### Administrator-installed page projections
+
+An operation browser can declare one optional `projection` inside its operation settings with a `name`, a pinned `sha256`, a `query` object containing one literal `{id}` placeholder and an `assets` array of exact local script paths and hashes. The host opens the same operation page with these query parameters and verifies the account again. Extra scripts can only come from independently installed files. They are never downloaded by the page.
+
+Use only code you trust to see the page data. Review the projection function and every script separately before placing them under `isolated-private/projection-<key>/` as `<sha256>.js`, one regular file per hash. Compute the key using `projectionKey(origin, operation)` in `server/plugins/sandbox/projection.ts` with the exact approved operation settings. Changes to the origin or operation require new provisioning.
+
+The worker uses a local GET to `/.projection/<name>/<id>` to read a model. The projection function receives `{stage, id, origin, payload}`. The read stage returns an object. For changes, add `projectForm: true` to an approved `viaBrowser` form POST with a specific incoming POST path. A single local POST with `{values}` to the same projection invokes the build stage. Its result has a worker-visible `value` object and an ordered `forms` array. The host checks each subsequent POST against the exact `path` and URL-encoded `body` from that array. The confirm stage receives the server response text and returns `{confirmed: true}` for a verified response. A failed verification blocks the remaining steps.
+
+
 ### Sharing one browser session endpoint
 
 On the browser service, add `"shareWith": "reader"` to a GET rule on the sign-in origin. On the receiving service, use `"sessionFrom": "login"` on the same rule. Replace `reader` and `login` with the receiving and signing-in plugin IDs. Both rules must use the same HTTPS origin, exact path and network zone. Omit query parameters, bearer tokens and handler scopes. The receiving plugin can declare only this single required rule and no optional features.
@@ -436,6 +474,26 @@ Call `filesystem.files.replace` or `filesystem.files.delete` with a fresh idempo
 
 Only regular files up to 48 KiB with a single hard link are visible. Names must start with an ASCII letter, digit, underscore or hyphen and may also contain dots after the first character. The maximum length is 180 characters. The listing omits subfolders and symbolic links. Use a dedicated folder with at most 1,000 entries, including hidden entries. Listings return up to 100 files per page. Restart from the first page if a cursor becomes stale.
 
+#### Fixed commands
+
+A host-only service declares exactly one required `program` with `fixedCommand: true`, a name, repository and `actions: ["run"]`. Omit dependencies and other permissions. The plugin describes the service. Only the host accepts an encrypted command or runs it. Each invocation uses the exact text with no request interpolation and returns the output directly to the caller.
+
+**A command can use all of the server account’s permissions.** Independently verify the text, shell interpretation, executables and inputs. Protect them from replacement. Add a `commands` array to the resource file. Each decision needs the plugin, source and local user as above, the grant’s name and repository, `allowUnrestrictedProcess: true` and `sha256` of the exact UTF-8 command bytes without an extra newline. Removing approval interrupts the running command. Detached processes can survive. The host uses the platform shell with a 30-second limit and at most 1 MiB of combined output.
+
+To migrate a previously enabled connection offline, add a `fixedCommand` section with the approved package `digest`, original `method`, old boolean setting name in `enabledBy`, original credential field name in `field`, and the approved command digest in `sha256`. Never include the command in review files. A separate local policy decision must already match the original owner.
+
+#### Local program bridges
+
+A `program` with `bridge: {}` and `actions: ["read"]` declares a local service. Use `bridge: {"account":true}` for a service that requires an account name. Keep a single required program and no dependencies. Declare `["write"]` and `["send"]` separately as optional features of the same program. A connection owner must enable those actions, even when installation permits them.
+
+**The external program has the full privileges of the server account.** Review the entry point, all imported modules and native helpers independently. They must enforce the action list, validate account scope and interpret requests only as data. Use a protected, dedicated directory with `entry.mjs`, its local files and at most one `lib` subdirectory. Do not rely on an external module tree or use links. Protect parent directories and the resource policy from replacement.
+
+Add an entry to `bridges` in the resource file with the exact `plugin`, `source`, `user`, grant `name`, `repository`, permitted `actions`, canonical absolute `directory`, lowercase `sha256` and `allowUnrestrictedProcess: true`. The digest covers a compact JSON array of pairs of relative file names and lowercase SHA-256 file digests, in sorted depth-first directory order. The host checks it before and after each invocation. Reconnect after reviewing any change to the files or location.
+
+Switchboard runs the local module with its Node runtime, passes the persistent plugin data directory as an argument and sends one JSON object on standard input. A connect request includes `operation: "connect"`, any account name and approved actions. Return status 200 and a body containing `account` with ID and label and a `scope` object. Other requests use `operation: "request"`, `method`, `path`, any JSON body, saved scope and actions. Return a JSON object with `status` and `body`. Only the host and local program handle connection data. Removing approval interrupts pending work. Check the result of a mutation in the local application before retrying.
+
+For compatible local connections, the offline migration file’s `bridge` section pins the new package `digest`, original `method` and bridge `sha256`. Include `localId` for a single local account. Named accounts require a matching stored account ID and email. Migration keeps a recovery copy and enables reads only. Reconnect to approve optional actions.
+
 #### External programs
 
 **External programs run with the server account’s permissions.** They can bypass the plugin’s network and file restrictions. A foreground `program` grant lists a name, repository and actions. Each matching host entry also needs `name`, `repository`, `action`, an absolute executable `path`, its independently verified lowercase `sha256`, fixed `args` and `allowUnrestrictedProcess` set to true. Provision the executable locally. Switchboard checks the bytes before launching a temporary copy. `ctx.program.run(name, action)` returns standard output. There is no shell argument field. Use only a trusted, standalone executable that can finish within four seconds.
@@ -443,6 +501,17 @@ Only regular files up to 48 KiB with a single hard link are visible. Names must 
 Alternatively, replace `path` with `"release": {"tag": "v1.0.0", "asset": "worker-linux"}`. Obtain the SHA-256 digest independently. Run `npm run prepare:programs` with the instance data directory selected to download and verify the configured GitHub release assets. Repeat this step after clearing the cache.
 
 For an ongoing task, set `"background": true` in both the program grant and the host entry. Use `await ctx.program.start(name, action)` and `await ctx.program.stop(name, action)`. Repeated starts reuse the same running action for that connection. Output is discarded. Switchboard stops the direct child on connection changes, access revocation or plugin unload. On macOS and Linux, Switchboard also stops processes in the same process group when the direct child stops. Independent descendants can survive, including children that start a new session. On Windows only the direct child is stopped. Switchboard watches the host policy and checks it every 250 milliseconds as a fallback. Removing or changing the matching approval stops the direct child. Stop the program first when you need it to exit before an edit.
+
+#### Reviewed workflows
+
+An optional program for an interactive browser lookup may use `"workflow":{"base":"/drafts"}`, `"background":true` and exactly `"actions":["preview","commit","cancel"]`. Put this program alone in its optional feature and require storage. The connection owner must opt in separately. The trusted executable receives **all approved lookup cookies**. It runs with the server account’s permissions. Do not approve it if it could log credentials, execute caller-provided code or leave detached processes. This mode is unavailable on Windows.
+
+Provision one self-contained executable and add a single matching entry under `workflows` in the host policy. Supply `plugin`, `source`, `user`, `name`, `repository`, `base`, exact HTTPS `origin`, ordered `cookies`, absolute `path`, verified `sha256`, `allowUnrestrictedProcess: true` and `allowSessionTransfer: true`. No command arguments are accepted.
+
+Use POST to the base followed by a UUID and the action, without query parameters. Call `ctx.program.workflow(name, stage, data)`. An empty preview request allows stage `preview` with a structured draft containing the exact `id`. This opens one session for up to five minutes. An empty cancel request allows `cancel`. Commit requires exactly `{"confirm": <preview>}` matching the trusted program’s preview. Inspect the current state via `inspect` and then call `commit` or `cancel` on that request. Only preview accepts data. Save the pending outcome before every irreversible step. Never replay a missing result. Review outstanding external state manually after a process exit, recovery or interruption.
+
+The executable exchanges one line of JSON at a time over standard input and output. Every input includes version 1, a fresh nonce, stage and ID. Preview includes the origin, cookie pairs and draft data. Commit includes the confirmed preview. Reply within 20 seconds with a single line of at most 48 KiB containing the same nonce and a `value` object for the worker. Include a separate `preview` object only on preview. The executable must check the intended targets, show the complete preview, verify it again before submitting and stop when its input closes. Never return credentials. The host rejects a second preview or submission for the same ID using local private markers. These markers do not survive a fresh installation. Reconcile outstanding drafts before using restored data.
+
 
 ## Unrestricted plugin API
 
@@ -611,6 +680,8 @@ The command keeps the connection ID and stored tokens. Shared credentials, activ
 
 For a browser connection with an existing local profile and verified account ID, the reviewed file can use a `browser` section with the approved package `digest`, original `method`, exact HTTPS `origin`, saved session field `bundle` and its `format`. This requires a matching server approval and a compatible session containing the account and named cookies. The command keeps the original profile and stores the previous encrypted data with the connection until replacement or deletion. It cannot verify a session online. Reconnect with the original account to enable sharing or background renewal. No other plugin receives access during migration.
 
+A checked browser sign-in may declare `passwordForm: true`. The owner enters a username and password. Switchboard stores them encrypted and fills one password form on the exact approved start URL. The page can read both values. Only use this for a trusted site with a single username field and a same-origin POST form in the top-level page. Background use requires a separate compatible permission for the same start URL and the owner’s renewal choice. To migrate stored credentials, pin the complete start URL as `browser.passwordPage` and verify the original username.
+
 For an optional browser method, include its approved `feature` name in the `browser` section. To retain an existing password and authenticator setup key, use a `form` section instead. Alongside the package digest, method, origin, bundle, format and feature, pin the original `issuer`, any `relay`, the name of the credential object in `login` and the name of its authenticator key field in `setupKey`. Supply field names only. Never put passwords, setup keys or cookies in the policy file. The original login object must contain `username` and `password`. Switchboard checks the saved username, account, server and cookie names. No network request is made during conversion. Reconnect and explicitly approve the issuer before using the retained factors. Automatic sign-in and linked routes stay off until approved by the owner.
 
 For a service that uses a temporary browser for operations, the offline migration also needs an encrypted snapshot prepared by a separately reviewed converter. Use the converter supplied for the exact old and new formats. The review binds the snapshot to the original connection, owner scope, server, page, subject and new package digest. Check the cookie names, local storage keys and record count. Existing records must match the complete snapshot or the migration stops. If interrupted, retry with the same snapshot. Keep the backup until the original account and outstanding operations have been verified. Optional permissions remain disabled.
@@ -620,6 +691,8 @@ To keep a local linked connection, migrate its sign-in connection first. Have th
 For delegated connections use `"methods":["service-account"]` only after verifying that each previous access level corresponds to the same scope in the new declaration. The tool matches `readonly` or `full` to one unambiguous choice and verifies the stored subject and issuer. It cannot infer previous scopes from a private key. Compare the selected scope and token URL in the preview with the previous configuration.
 
 #### Transfer a session to an isolated authentication adapter
+
+For a host-managed connection profile, replace `methods` with `profile`. Include the reviewed package SHA-256 `digest`, original `service` and `method` IDs, exact existing base URL including any context path as `target`, and the approved `mode` (`fixed`, `approved`, `internet` or `local`). For an existing named static credential, also provide its original ID as `shared`. Only the same owner, format and destination can retain this link. Verify the account check paths and any OAuth application endpoints with the owner before applying. The procedure retains encrypted credentials and rebinds approved connections one at a time.
 
 Get the connection owner’s consent before sharing stored credentials with an adapter. Use the same offline procedure and independently verify the adapter code, credential keys and destinations first. Replace `methods` in the transition file with `adapter`. Supply the reviewed package SHA-256 `digest`, old `method`, exact HTTPS API origin as `target`, and the approved arrays of `credentials` and `config` keys. Check the contents of any nested values. For a redirect method, set `application` to true to preserve compatible client settings. Check the token endpoint before proceeding.
 

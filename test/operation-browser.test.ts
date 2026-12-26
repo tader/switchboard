@@ -102,3 +102,65 @@ test('temporary operation browser checks the account, attaches headers and withh
     await assert.rejects(worker.request(get,AbortSignal.abort()))
   } finally {await worker.close()}
 })
+
+test('page projection requires a separate pin, verified account, and exact form route', async t=>{
+  const {createHash}=await import('node:crypto')
+  const {mkdtempSync,mkdirSync,writeFileSync,rmSync}=await import('node:fs')
+  const {join}=await import('node:path')
+  const {tmpdir}=await import('node:os')
+  const {projectionKey}=await import('../server/plugins/sandbox/projection.ts')
+  const script=`({stage,id,payload})=>{
+    if (stage==='confirm')return {confirmed:payload==='done'}
+    if (stage==='build')return {value:{id,text:payload.answer},forms:[{path:'/save',body:'value='+payload.answer}]}
+    return {id,title:window.form.title}
+  }`
+  const asset='window.form={title:"Sample"}'
+  const hash=(s:string)=>createHash('sha256').update(s).digest('hex')
+  const projection={name:'editor',sha256:hash(script),query:{page:'editor',record:'{id}'},assets:[{path:'/asset.js',sha256:hash(asset)}]}
+  const approval={...login,operation:{...operation,projection}}
+  const submit={...write,methods:['POST'],path:'/save',form:true,viaBrowser:{incomingPath:'/commit/{uuid}',projectForm:true}}
+  const manifest={...permissions,required:[approval,{type:'network.http',rules:[read,submit]}]}
+  const allowed=permissionSchema.parse(manifest).required
+  for(const query of [{record:'{id}',_method:'test'},{key:'{id}',other:'{id}'},{key:'fixed'}])
+    assert.throws(()=>permissionSchema.parse({...manifest,required:[{...approval,operation:{...operation,projection:{...projection,query}}},manifest.required[1]]}))
+  assert.throws(()=>permissionSchema.parse({...manifest,required:[login,manifest.required[1]]}))
+  assert.equal(covers(grants,allowed[0]),false)
+  const root=mkdtempSync(join(tmpdir(),'projection-'))
+  t.after(()=>rmSync(root,{recursive:true,force:true}))
+  const folder=join(root,'isolated-private','projection-'+projectionKey(origin,approval.operation))
+  mkdirSync(folder,{recursive:true})
+  const file=join(folder,hash(script)+'.js')
+  writeFileSync(file,'modified')
+  writeFileSync(join(folder,hash(asset)+'.js'),asset)
+  const seen:string[]=[]
+  const send:typeof approvedRequest=async (_grants,url)=>{
+    seen.push(url)
+    if (url===origin+'/dashboard?page=editor&record=one') return new Response(`<script src="/asset.js"></script>
+      <script>window.viewer={id:'reader'};window.request={check:'protected-header'}</script>`)
+    if (url===origin+'/members/reader?summary=true') return Response.json({user:{id:'reader',type:'member',label:'Example'}})
+    if (url===origin+'/save') return new Response('done')
+    throw Error('Unexpected request')
+  }
+  const worker=operationWorker(approval,state,'reader',allowed,'POST',commit,send,root)
+  const signal=AbortSignal.timeout(60000)
+  const readPage={type:'request',method:'GET',url:'/.projection/editor/one'}
+  const build={...readPage,method:'POST',body:JSON.stringify({values:{answer:'test'}})}
+  const form={type:'request',method:'POST',url:'/save',body:'value=test'}
+  await assert.rejects(worker.request(readPage,signal))
+  await assert.rejects(worker.request({...readPage,url:readPage.url+'?x=1'},signal))
+  await assert.rejects(worker.request(build,signal))
+  await assert.rejects(worker.request(form,signal))
+  assert.equal(seen.length,0)
+  writeFileSync(file,script)
+  if (process.getuid?.()===0 || !await findBrowser().catch(()=>undefined))return
+  const active=operationWorker(approval,state,'reader',allowed,'POST',commit,send,root)
+  try {
+    assert.deepEqual(await (await active.request(readPage,signal)).json(),{id:'one',title:'Sample'})
+    await assert.rejects(active.request({...build,url:build.url+'2'},signal))
+    await assert.rejects(active.request({...build,body:'{"values":{"__proto__":"bad"}}'},signal))
+    assert.deepEqual(await (await active.request(build,signal)).json(),{id:'one',text:'test'})
+    await assert.rejects(active.request(build,signal))
+    assert.deepEqual(await (await active.request(form,signal)).json(),{confirmed:true})
+    assert.equal(seen.length,3)
+  } finally {await active.close()}
+})
