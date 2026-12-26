@@ -5,6 +5,7 @@ const path=z.string().max(512).regex(/^\/[a-zA-Z0-9_-][a-zA-Z0-9._/-]*$/).refine
 const scope=z.string().regex(/^[a-zA-Z0-9._:-]{1,128}$/)
 const routes=z.array(path).min(1).max(64)
 const client=z.strictObject({
+  preview:z.strictObject({path,field:key,maxBytes:z.number().int().min(1).max(256)}).optional(),
   readPosts:z.array(path).max(16),authorize:path,token:path,read:routes,write:routes,
   readScopes:z.array(scope).min(1).max(64),writeScopes:z.array(scope).min(1).max(64),
   userSocket:path,appSocket:path,appEvents:path,socketOrigin:z.string().regex(/^https:\/\/[a-z0-9.-]+$/),
