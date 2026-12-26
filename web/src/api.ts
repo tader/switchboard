@@ -441,6 +441,7 @@ export interface ApiContractPolicy {
     omit?:{backend:string;fields:string[]}[]}[]
 }
 export interface HostApi {
+  profiles?:{domain:string;serviceAccounts?:true}
   preview?:{path:string;field:string;limit:number}
   contracts?:ApiContractPolicy
   identityPath?:string
@@ -469,7 +470,7 @@ export interface PluginGrant {
   formLogin?:{origin:string;issuer:string;relay?:string;sessionCookie:string;sessionCheck:{path:string;extraCookies?:string[]}};
   complete?:string; oidc?:{issuer:string;clientIds:string[];secret:string}; sessionQuery?:BrowserQuery; operation?:BrowserOperation; passwordForm?:true; sessionCheck?:{path:string;cookiePath:string;extraCookies?:string[]}; sessionCookie?:string; background?:boolean; workflow?:{base:string}; fixedCommand?:true; authority?:{origin:string;identity:string;cookie:string;provider:string;consumer:string;client?:{authorize:string;token:string;read:string[];write:string[];readScopes:string[];writeScopes:string[];userSocket:string;appSocket:string;appEvents:string;socketOrigin:string}}; bridge?:{account?:true;gateway?:{suffix?:string;read:string[];write:string[]};pairing?:('qr'|'phone')[]}; name?:string; root?:string; listing?:true; clientCreate?:true; clientModify?:true; contractOnly?:true; mode?:string; repository?:string; start?:string; actions?:string[];
   type: string;
-  rules?: { origin: string; webApi?:WebApi; webAccount?:WebAccount; pairing?:ServerPairing; profile?:IsolatedProfile; adapter?:AuthAdapter; adapterRoute?:"exact"|"prefix"; hostApi?:HostApi; headers?:string[]; incoming?:string[]; maxPosts?:number; queryBody?:QueryFields; viaBrowser?:{projectForm?:true;incomingPath?:string;singleItem?:{key:string;value:string}}; form?:true; xml?:true; navigation?:unknown[]; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; sessionFrom?: string; shareWith?: string; duplex?: true; handler?: string; bearer?: string; path: string; methods: string[]; query: string[]; local: boolean }[];
+  rules?: { origin: string; webApi?:WebApi; webAccount?:WebAccount; pairing?:ServerPairing; profile?:IsolatedProfile; adapter?:AuthAdapter; adapterRoute?:"exact"|"prefix"; hostApi?:HostApi; headers?:string[]; incoming?:string[]; maxPosts?:number; queryBody?:QueryFields; viaBrowser?:{projectForm?:true;incomingPath?:string;singleItem?:{key:string;value:string}}; form?:true; xml?:true; navigation?:unknown[]; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; peerSession?:true; sessionFrom?: string; shareWith?: string; duplex?: true; handler?: string; bearer?: string; path: string; methods: string[]; query: string[]; local: boolean }[];
 }
 export interface PluginPlan {
   planId: string;
@@ -501,7 +502,22 @@ export interface WebAccount {
 export interface WebApiRoute {
   exact?:true; prefixes:string[]; access?:string[]; read:string[]; write:string[]; send?:string[]; sendPaths?:string[]
 }
+type TransferPattern=(string|{prefix?:string;suffix?:string;owner?:true})[]
+type RelayRequest={path:string;method:'GET'|'POST'|'PUT'|'PATCH'|'DELETE'}
 export interface WebApi {
+  relay?:{
+    client:string;write:string;readPost:string[]
+    exchange:{origin:string;path:string;audience:string;header:string;value:string;result:string[];lifetime:string[]
+      subject:string;subjectPrefix:string;zone:string;server:string[];domain:string;credential:'authentication'|'authorization';prefix:string}
+    routes:(RelayRequest & {origin?:string;audience?:string;readPost?:true;query?:string[];fixed?:Record<string,string>
+      when?:string[];selfPrefix?:string;invoke?:RelayRequest[]})[]
+  }
+  mapper?:{
+    routes:{path:TransferPattern;action:'read'|'download'|'replace'|'create';fixed?:Record<string,string>;query?:string[]}[]
+    write:string[];redirects?:string[]
+    owner?:{path:string[];query:Record<string,string>;field:string;except:string[]}
+  }
+  download?:{service:string;label:string;request:TransferPattern;target:TransferPattern;redirects:string[];reference:string}
   contracts?:ApiContractPolicy
   service:string; backend:string; account:WebAccount; identityPath:string; identityScope:string
   app?:{owner:string; authorizePath:string; devicePath:string; verification:string[]; tenant:string; scopes:string[]; products:string[]}

@@ -1,3 +1,4 @@
+import {apiProfileService} from './api-profiles.ts'
 import {apiContracts} from './api-contracts.ts'
 import {webApiService} from './web-api.ts'
 import {webAccountService} from './web-account.ts'
@@ -49,7 +50,7 @@ import { forwardStream } from './stream.ts'
 import { runIsolated, streamResult } from './run.ts'
 
 // Only the host can register a dispatch function. Never deserialize executable hooks.
-type Scope = {workflow?:ReturnType<ReturnType<typeof workflowPrograms>['bind']>;query?:ReturnType<typeof queryWorker>;operation?:ReturnType<typeof operationWorker>;headers?:Headers;linked?:ReturnType<typeof import('./session-link.ts').linkedSession>;upload?:Upload; sharedToken?:string; streaming?:boolean; user:string; connection:string; origin?:string; session?:Parameters<typeof sessionHeader>[1]; values?:Record<string,unknown>; body?:Uint8Array|string|null}
+type Scope = {methodId?:string;workflow?:ReturnType<ReturnType<typeof workflowPrograms>['bind']>;query?:ReturnType<typeof queryWorker>;operation?:ReturnType<typeof operationWorker>;headers?:Headers;linked?:ReturnType<typeof import('./session-link.ts').linkedSession>;upload?:Upload; sharedToken?:string; streaming?:boolean; user:string; connection:string; origin?:string; session?:Parameters<typeof sessionHeader>[1]; values?:Record<string,unknown>; body?:Uint8Array|string|null}
 type Dispatch = (url:URL, method:string, signal?:AbortSignal, scope?:Scope) => Promise<Response>
 export const localDispatch = new WeakMap<ServiceDefinition,Dispatch>()
 
@@ -185,14 +186,18 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     return instance
   }
   if (rules[0]?.webApi) {
-    const {service,bound,dispatch,resolve}=await webApiService(p.id,info.name,pkg,lifetime.signal,{clientId,secret:clientSecret,tenant},dependency)
+    const {service,bound,dispatch,resolve,download}=await webApiService(p.id,info.name,pkg,lifetime.signal,{clientId,secret:clientSecret,tenant},dependency)
     const contracts=rules[0].webApi.contracts
     if(contracts) service.contracts=apiContracts(contracts,info,pkg.bundle,pkg.identity,lifetime.signal,resolve)
     else if(info.collect || info.contracts.length) throw forbidden('Missing contract permission')
     connectionBindings.set(service,bound)
     localDispatch.set(service,dispatch)
     const cancel=()=>lifetime.abort()
-    const instance={services:[service],dispose:async()=>cancel()}
+    if(download) {
+      connectionBindings.set(download.service,download.bound)
+      localDispatch.set(download.service,download.dispatch)
+    }
+    const instance={services:download?[service,download.service]:[service],dispose:async()=>cancel()}
     cancellation.set(instance,cancel)
     return instance
   }
@@ -235,8 +240,10 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     return instance
   }
   if (rules[0]?.hostApi) {
-    const {service,dispatch}=await hostService(p.id,info.name,rules[0],sourceBinding,lifetime.signal,clientId,clientSecret)
     const api=rules[0].hostApi
+    const {service,dispatch}=api.profiles?
+      await apiProfileService(p.id,info.name,rules[0],sourceBinding,lifetime.signal,clientId,clientSecret,tenant):
+      await hostService(p.id,info.name,rules[0],sourceBinding,lifetime.signal,clientId,clientSecret)
     if(api.contracts) {
       service.contracts=apiContracts(api.contracts,info,pkg.bundle,pkg.identity,lifetime.signal,conn=>{
         const match=/^(?:linked-)?(?:personal|oauth)-(\d+)-/.exec(conn.methodId)
@@ -337,7 +344,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     if (login?.sessionCookie) for (const rule of routes) {
       if (rule.shareWith && rule.origin===new URL(login.start).origin) methodFields.push({
         key:shareField(rule),type:'boolean',default:false,label:'Let '+rule.shareWith+' use this session for '+rule.methods.join(', ')+' '+rule.origin+rule.path,
-        description:'Only your own linked connections can use this session. The endpoint may echo credentials.'+
+        description:(rule.peerSession?'A direct peer with authentication sharing can also use this route. The endpoint may echo credentials.':'Only your own linked connections can use this session. The endpoint may echo credentials.')+
           (rule.navigation && rule.incoming?.includes('GET')?' A read can send one XML POST matching the approved navigation template.':'')})
     }
     if (login) methodFields.push({key:'acceptBrowserNetwork',type:'boolean',label:'Allow the browser to reach internet and local network sites',description:'The browser starts at '+login.start+'. Redirects and page resources can contact other sites, including localhost.'+
@@ -448,7 +455,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
       if (!rule.shareWith) continue
       methodFields.push({key:shareField(rule),type:'boolean',default:false,
         label:'Let '+rule.shareWith+' use this session for '+rule.methods.join(', ')+' '+rule.origin+rule.path,
-        description:'The endpoint may echo credentials.'+(rule.navigation && rule.incoming?.includes('GET')?
+        description:(rule.peerSession?'A direct peer with authentication sharing can also use this route. ':'')+'The endpoint may echo credentials.'+(rule.navigation && rule.incoming?.includes('GET')?
           ' A read can send one XML POST matching the approved navigation template.':'')})
     }
     methods.push({

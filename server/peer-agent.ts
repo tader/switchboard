@@ -60,6 +60,10 @@ export async function handleSharedRequest(peerId: string, peerUserId: string, op
   const row = sharedConnection(peerId, payload.connection);
   const user = getUser(row.user_id)!;
   const caller = peerCaller(peerId, peerUserId, payload.caller);
+  if (operation === 'session') {
+    const {servePeerSession}=await import('./plugins/sandbox/peer-session.ts')
+    return servePeerSession(peerId,peerUserId,caller,payload,signal??AbortSignal.timeout(120000))
+  }
   if (operation === 'credentials') {
     if (row.peer_id || !one('SELECT 1 FROM connection_credential_shares WHERE connection_id = ? AND peer_id = ?', row.id, peerId)) throw new HttpError(403, 'Authentication is not shared with this peer');
     return provideCredentials(user.id, row.id, payload.format, payload.forceAuthentication === true, signal);

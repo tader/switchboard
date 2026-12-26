@@ -52,6 +52,7 @@ export interface ApiContractPolicy {
     omit?:{backend:string;fields:string[]}[]}[]
 }
 export interface HostApi {
+  profiles?:{domain:string;serviceAccounts?:true}
   preview?:{path:string;field:string;limit:number}
   contracts?:ApiContractPolicy
   identityPath?:string
@@ -92,7 +93,7 @@ export interface FormLogin {
 }
 
 export type IsolatedPermission =
-  | { type:'network.http'; formLogin?:FormLogin; rules:{ origin:string; webApi?:WebApi; webAccount?:WebAccount; pairing?:ServerPairing; profile?:IsolatedProfile; adapter?:AuthAdapter; adapterRoute?:"exact"|"prefix"; hostApi?:HostApi; headers?:string[]; incoming?:string[]; maxPosts?:number; queryBody?:QueryFields; viaBrowser?:{incomingPath?:string;singleItem?:{key:string;value:string}}; form?:true; xml?:true; navigation?:XmlNavigation; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; sessionFrom?:string; shareWith?:string; duplex?:true; handler?:string; bearer?:string; local?:boolean; path:string; methods:('GET'|'HEAD'|'POST'|'PUT'|'PATCH'|'DELETE')[]; query?:string[] }[] }
+  | { type:'network.http'; formLogin?:FormLogin; rules:{ origin:string; webApi?:WebApi; webAccount?:WebAccount; pairing?:ServerPairing; profile?:IsolatedProfile; adapter?:AuthAdapter; adapterRoute?:"exact"|"prefix"; hostApi?:HostApi; headers?:string[]; incoming?:string[]; maxPosts?:number; queryBody?:QueryFields; viaBrowser?:{incomingPath?:string;singleItem?:{key:string;value:string}}; form?:true; xml?:true; navigation?:XmlNavigation; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; peerSession?:true; sessionFrom?:string; shareWith?:string; duplex?:true; handler?:string; bearer?:string; local?:boolean; path:string; methods:('GET'|'HEAD'|'POST'|'PUT'|'PATCH'|'DELETE')[]; query?:string[] }[] }
   | { type:'network.connect'|'network.local'|'storage' }
   | { type:'filesystem'; root:string; listing?:true; clientCreate?:true; clientModify?:true; contractOnly?:true; mode:'read'|'read-write' }
   | { type:'secrets.read'; name:string }
@@ -797,7 +798,22 @@ export interface WebAccount {
 export interface WebApiRoute {
   exact?:true; prefixes:string[]; access?:string[]; read:string[]; write:string[]; send?:string[]; sendPaths?:string[]
 }
+type TransferPattern=(string|{prefix?:string;suffix?:string;owner?:true})[]
+type RelayRequest={path:string;method:'GET'|'POST'|'PUT'|'PATCH'|'DELETE'}
 export interface WebApi {
+  relay?:{
+    client:string;write:string;readPost:string[]
+    exchange:{origin:string;path:string;audience:string;header:string;value:string;result:string[];lifetime:string[]
+      subject:string;subjectPrefix:string;zone:string;server:string[];domain:string;credential:'authentication'|'authorization';prefix:string}
+    routes:(RelayRequest & {origin?:string;audience?:string;readPost?:true;query?:string[];fixed?:Record<string,string>
+      when?:string[];selfPrefix?:string;invoke?:RelayRequest[]})[]
+  }
+  mapper?:{
+    routes:{path:TransferPattern;action:'read'|'download'|'replace'|'create';fixed?:Record<string,string>;query?:string[]}[]
+    write:string[];redirects?:string[]
+    owner?:{path:string[];query:Record<string,string>;field:string;except:string[]}
+  }
+  download?:{service:string;label:string;request:TransferPattern;target:TransferPattern;redirects:string[];reference:string}
   contracts?:ApiContractPolicy
   service:string; backend:string; account:WebAccount; identityPath:string; identityScope:string
   app?:{owner:string; authorizePath:string; devicePath:string; verification:string[]; tenant:string; scopes:string[]; products:string[]}

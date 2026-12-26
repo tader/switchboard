@@ -120,3 +120,151 @@ test('an alternate audience receives only its own resource token and read limits
   await assert.rejects(async()=>auth.authorize(req(origin+'/v1/notes'),conn,{}))
   await assert.rejects(async()=>auth.authorize(req(resource.origin+'/v2/notes','DELETE'),conn,{}))
 })
+
+test('file redirects are scoped to explicit hosts and lose authorization',async()=>{
+  const {webPolicy}=await import('../server/plugins/sandbox/web-api-policy.ts')
+  const {directDownload,internal}=await import('../server/plugins/sandbox/transfer.ts')
+  const api={...webApi,fallback:undefined,download:{service:'download',label:'Download',request:['files',{}],
+    target:['notes',{}],redirects:['cdn.example.org'],reference:'file'}}
+  const policy=webPolicy(setup(api as unknown as typeof webApi))
+  const signal=new AbortController().signal
+  let calls=0
+  let target='https://sub.cdn.example.org/signed'
+  const invoke=(path:string,method='GET')=>directDownload(policy,new URL(internal+path),method,{access:'read',authenticationSource:'source'},
+    'Bearer private',signal,async(_g,url,_s,_v,_b,_c,_p,_stream,_upload,_check,headers)=>{
+      calls++
+      if(url===origin+'/v1/notes/one') {
+        assert.equal(headers?.authorization,'Bearer private')
+        return Response.redirect(target)
+      }
+      assert.equal(url,target)
+      assert.equal(headers?.authorization,undefined)
+      return new Response('content')
+    })
+  for(const path of ['/files/%2f','/files/%252f','/files/%3a','/files/$batch','/files/one?other','/files/one/two'])
+    await assert.rejects(invoke(path))
+  await assert.rejects(invoke('/files/one','POST'))
+  assert.equal(calls,0)
+  assert.equal(await (await invoke('/files/one')).text(),'content')
+  assert.equal(calls,2)
+  target='https://othercdn.example.org/other'
+  await assert.rejects(invoke('/files/one'))
+  assert.equal(calls,3)
+})
+
+test('delegated adapter is restricted to fixed routes, owner, verb, query and access',async()=>{
+  const {webPolicy}=await import('../server/plugins/sandbox/web-api-policy.ts')
+  const {mappedTransfer,internal}=await import('../server/plugins/sandbox/transfer.ts')
+  const path=['users',{owner:true},'notes',{}]
+  const api={...webApi,fallback:undefined,mapper:{
+    routes:[{path,action:'read',fixed:{fields:'title'}},{path,action:'replace'}],
+    write:['edit'],owner:{path:['self'],query:{},field:'id',except:[]},
+  }}
+  assert.equal(permissionSchema.safeParse(make(api as unknown as typeof webApi)).success,false)
+  const raw=make(api as unknown as typeof webApi)
+  raw.required[0].rules[0].methods.push('PUT')
+  const policy=webPolicy({...setup(),declaration:permissionSchema.parse(raw)})
+  const signal=new AbortController().signal
+  const url=origin+'/v1/users/one/notes/first'
+  const worker={source:`export default async function(ctx,args){
+    if(JSON.stringify(args).includes('private')) throw Error()
+    const request=(url,method='GET',version)=>ctx.call('transfer','request',{url,method,version})
+    const url=${JSON.stringify(url)}
+    const denied=async result=>{try{await result}catch{return}throw Error()}
+    await denied(request(url))
+    await denied(request(url+'?fields=title&extra=1'))
+    await denied(request(url.replace('/one/','/two/')+'?fields=title'))
+    const data=await request(url+'?fields=title')
+    await ctx.call('transfer','append',data.data)
+    await denied(request(url,'PUT','*'))
+    await request(url,'PUT','"1"')
+    await denied(request(url,'PUT','"1"'))
+    return {status:200,value:atob(data.data)}
+  }`}
+  let writes=0
+  const invoke=(access:string)=>mappedTransfer(policy,worker,new URL(internal+'/save'),'POST',{access},null,'Bearer private',signal,
+    async(_g,raw,_s,verb,_b,_c,_p,_stream,upload,_check,headers)=>{
+      assert.equal(headers?.authorization,'Bearer private')
+      if(raw===origin+'/v1/self?') return Response.json({id:'one'})
+      if(verb==='GET' && raw===url+'?fields=title') return new Response('sample')
+      writes++
+      assert.equal(raw,url)
+      assert.equal(headers?.['if-match'],'"1"')
+      assert.equal(await new Response(upload!.stream).text(),'sample')
+      return Response.json({})
+    })
+  await assert.rejects(invoke('read'))
+  assert.equal(await (await invoke('edit')).json(),'sample')
+  assert.equal(writes,1)
+})
+
+test('regional API sessions bind the selected user, token audience and operation before worker access',async()=>{
+  const domain='files.api.example.org'
+  const regional='https://west.'+domain
+  const audience=resource.backend
+  const relay={client:'sample',write:'edit',readPost:[],
+    exchange:{origin,path:'/exchange',audience,header:'x-mode',value:'renew',result:['value'],lifetime:['ttl'],
+      subject:'sub',subjectPrefix:'',zone:'zone',server:['endpoint'],domain,credential:'authorization',prefix:'Session '},
+    routes:[{path:'/notes/{id}',method:'GET'},{path:'/notes/{id}',method:'POST',invoke:[{path:'/save',method:'POST'}]}]}
+  const declaration=permissionSchema.parse(make({...webApi,app:undefined,fallback:undefined,relay} as unknown as typeof webApi))
+  const pkg={...setup(),declaration,code:`export default async function(ctx,args) {
+    if(JSON.stringify(args).includes('synthetic-secret')) throw Error()
+    const issue=(url,method='GET')=>ctx.call('relay','request',{url,method})
+    const deny=async result=>{try{await result}catch{return}throw Error()}
+    const path='/notes/one'
+    await deny(issue('https://east.${domain}'+path))
+    await deny(issue(args.origin+path+'?extra=1'))
+    await deny(issue(args.origin+'/notes/%2F'))
+    await deny(issue(args.origin+'/other'))
+    if(args.method==='GET') await deny(issue(args.origin+path,'POST'))
+    const response=await issue(args.origin+path,args.method)
+    await ctx.call('relay','reply',response.data)
+    return {status:200}
+  }`}
+  const identity={tenant:randomUUID(),oid:randomUUID()}
+  const session={identity,format:account.format,clientId:'sample',origin:account.clients[0].origins[0],
+    refreshToken:'synthetic-secret-refresh',accessToken:'synthetic-secret-primary',expiresAt:Date.now()+3600000,scope:'Profile Edit',
+    generation:randomUUID(),resources:{[audience]:{accessToken:'synthetic-secret-alt',expiresAt:Date.now()+3600000,scope:'extra'}}}
+  let endpoint=regional,sub=identity.oid,token='',writes=0,reads=0,exchanges=0
+  const controller=new AbortController()
+  const result=await webApiService('sample','Sample',pkg,controller.signal,{},undefined,
+    async(_g,raw,_signal,method,_body,_cookie,_values,_stream,_upload,_check,headers)=>{
+      if(raw===origin+'/exchange') {
+        exchanges++
+        assert.equal(method,'POST')
+        assert.equal(headers?.authorization,'Bearer synthetic-secret-alt')
+        token='e30.'+Buffer.from(JSON.stringify({sub,realm:identity.tenant})).toString('base64url')+'.fixture'
+        return Response.json({value:token,ttl:3600,zone:'west',endpoint})
+      }
+      if(method==='POST') writes++
+      else reads++
+      assert.equal(raw,regional+'/notes/one')
+      assert.equal(headers?.authorization,'Session '+token)
+      return Response.json({ok:true})
+    })
+  const auth=result.service.authMethods[0]
+  assert.equal(auth.token,undefined)
+  const conn={id:'id',name:'Sample',methodId:auth.id,serviceId:result.service.id,account:{label:'Example',id:identity.tenant+':'+identity.oid},
+    config:{authenticationSource:'source',access:'read'},credentials:session} as Connection
+  async function invoke(method='GET') {
+    const input=req('https://isolated.invalid/save',method)
+    await auth.authorize(input,conn,{})
+    const context={connection:conn.id,user:'test',headers:input.headers,values:conn.config}
+    const response=await result.dispatch(input.url,method,controller.signal,context)
+    await assert.rejects(result.dispatch(input.url,method,controller.signal,context))
+    return response.json()
+  }
+  await assert.rejects(invoke('POST'))
+  assert.equal(exchanges,0)
+  assert.deepEqual(await invoke(),{ok:true})
+  assert.equal(writes,0)
+  conn.config.access='edit'
+  assert.deepEqual(await invoke('POST'),{ok:true})
+  assert.equal(writes,1)
+  endpoint=regional+'.invalid'
+  await assert.rejects(invoke())
+  endpoint=regional
+  sub=randomUUID()
+  await assert.rejects(invoke())
+  assert.equal(reads,1)
+})

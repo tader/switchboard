@@ -540,7 +540,11 @@ export async function startConnect(
   const inputConfig = { ...(input.config ?? {}) };
   if (source) for (const key of JSON.parse(source.config_keys)) if (inputConfig[key] === '' || inputConfig[key] === undefined) delete inputConfig[key];
   const cfg = validateConfig(method, source ? { ...decrypt(source.config_enc), ...importCredential(method, decrypt(source.credentials_enc)), ...inputConfig } : inputConfig, previous);
-  bindSessionLink(user.id, service, cfg, loadConnection, method.id);
+  if (method.fields?.some(f=>f.key==='browserConnection' && f.credentialFormat?.startsWith('routes/')) &&
+      getConnectionRow(user.id,cfg.browserConnection).peer_id) {
+    const {bindPeerSession}=await import('./plugins/sandbox/peer-session.ts');
+    await bindPeerSession(user.id,service,cfg,method.id);
+  } else bindSessionLink(user.id, service, cfg, loadConnection, method.id);
   if (source) {
     const candidate = { ...existing, id: existing?.id ?? '', name: existing?.name ?? '', serviceId, methodId: method.id, config: cfg, credentials: importCredential(method, decrypt(source.credentials_enc)) } as Connection;
     assertCompatible(source, candidate, method);

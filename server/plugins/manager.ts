@@ -1,3 +1,4 @@
+import { approvedProfiles } from './sandbox/api-profiles.ts';
 import { recoveryKey } from './upgrade-settings.ts';
 import { validateLocalOperations } from '../local-schema.ts';
 import { hostFields } from './sandbox/host-api.ts';
@@ -645,6 +646,12 @@ class PluginManager {
     const host = hostFields(p);
     for (const f of host) {
       const value = values[f.key];
+      if (f.type === 'textarea' && f.key.endsWith('_profiles')) {
+        const grant=permissionSchema.parse(p.manifest.permissions).required[0];
+        if (grant.type!=='network.http' || !grant.rules[0].hostApi?.profiles) throw badRequest('Invalid API settings');
+        approvedProfiles(grant.rules[0],value);
+        continue;
+      }
       if (f.type === 'boolean') {
         if (value != null && typeof value !== 'boolean') throw badRequest('Invalid OAuth setting');
         continue;

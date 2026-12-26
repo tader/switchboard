@@ -14,6 +14,11 @@ test('review renders distinct browser, program, API and unrestricted warnings', 
   t.after(() => vite.close());
   const { GrantList, UnrestrictedNotice } = await vite.ssrLoadModule('/src/components/PluginChanges.tsx');
   const render = grant => renderToStaticMarkup(createElement(GrantList, { grants: [grant] }));
+  const managed = render({type:'network.http',rules:[{origin:'https://records.example.org',path:'/',query:[],methods:['GET'],
+    hostApi:{profiles:{domain:'example.org',serviceAccounts:true},identityPath:'/subject',signIn:{
+      authorizeUrl:'https://auth.example.org/authorize',tokenUrl:'https://auth.example.org/token',scopes:['identity']}}}]});
+  for (const phrase of ['Administrator-approved API profiles','*.example.org','No profiles means no access','private key','Required OAuth scopes'])
+    assert.ok(managed.includes(phrase),phrase);
   const browser = render({ type: 'browser', mode: 'interactive', start: 'https://login.example.org/' });
   assert.match(browser, /Redirects and page resources.*local network.*localhost/);
   assert.doesNotMatch(browser, /server account/);

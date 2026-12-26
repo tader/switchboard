@@ -40,6 +40,7 @@ export interface SandboxRequest {
   handlerStatus?:boolean
   linkedPostBudget?:number
   handlerRequest?: (message:unknown,signal:AbortSignal)=>Promise<Response>
+  transferChunks?:boolean
   helper?: (dependency:string,operation:string,input:unknown,signal:AbortSignal)=>Promise<unknown>
   denied?: (kind:'helper'|'network'|'storage'|'secret'|'file'|'program')=>void
   secrets?: Record<string,string>
@@ -124,7 +125,7 @@ async function execute(request: SandboxRequest): Promise<unknown> {
       await writeFile(join(dir,'legacy',key+'.db'),bytes,{flag:'wx',mode:0o400})
     }
     const init=JSON.stringify({protocol:1,entry,socket:!!request.socket,source:entry ? undefined : Buffer.from(request.source).toString('base64'),args:request.args})
-    if (Buffer.byteLength(init)>(request.publicDescription?136:4)*limit) throw Error('Plugin input too large')
+    if (Buffer.byteLength(init)>(request.publicDescription?136:request.transferChunks?32:4)*limit) throw Error('Plugin input too large')
     const signal = AbortSignal.any([AbortSignal.timeout(request.timeoutMs ?? 5000), ...(request.signal ? [request.signal] : [])])
     signal.throwIfAborted()
     const extended=request.contractResponse && request.extendedContract
@@ -194,7 +195,7 @@ async function execute(request: SandboxRequest): Promise<unknown> {
           }
           if (msg?.type === 'result') return msg.value
           if (msg?.type==='request' && msg.method==='POST' && linkedPosts>0) linkedPosts--
-          else if (++count > (extended?256:32)) throw new Error('Invalid plugin request')
+          else if (++count > (request.transferChunks?1024:extended?256:32)) throw new Error('Invalid plugin request')
           if (msg?.type === 'helper') {
             signal.throwIfAborted()
             let result:{value?:unknown; error?:string}
