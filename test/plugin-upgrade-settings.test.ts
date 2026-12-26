@@ -460,3 +460,72 @@ for (const form of [false,true]) test('migration requires the approved optional 
   } finally { if(db.isTransaction)db.exec('ROLLBACK'); }
   await assert.rejects(inspectHost(pin,id));
 });
+
+test('operation migration verifies the scoped snapshot and resumes after an interrupted commit',async()=>{
+  const {mkdirSync,writeFileSync}=await import('node:fs');
+  const {db}=await import('../server/db.ts');
+  const {sha256}=await import('../server/crypto.ts');
+  const {inspectHost}=await import('../server/plugins/migrate-host.ts');
+  const {connectionStamp}=await import('../server/plugins/upgrade-settings.ts');
+  const {approve,isolatedPackage,saveDecision}=await import('../server/plugins/sandbox/approval.ts');
+  const {storageFor}=await import('../server/plugins/sandbox/storage.ts');
+  const id='sample-records',dir=join(root,'plugins',id),origin='https://service.example.invalid';
+  const target={...source,commit:'d'.repeat(40)};
+  const login={type:'browser',mode:'interactive',start:origin+'/login',complete:'/done',operation:{
+    page:'/dashboard',cookies:['sid'],localStorage:['selection'],subject:['viewer.id'],
+    identity:{path:'/members/{subject}',id:'user.id',label:['user.label']},headers:[],
+  }};
+  const read={origin,path:'/items',methods:['GET'],incoming:['GET'],handler:'request',viaBrowser:{}};
+  const permissions={version:1,required:[login,{type:'storage'},{type:'network.http',rules:[read]}]};
+  const next={id,name:'Sample',version:'2.0.0',permissions} as PluginManifest;
+  mkdirSync(dir,{recursive:true});
+  writeFileSync(join(dir,'plugin.json'),JSON.stringify(next));
+  writeFileSync(join(dir,'index.ts'),"export default ()=>({name:'Sample'})");
+  const pkg=isolatedPackage(dir,next,target);
+  const credentials={origin,section:'dashboard',owner:'person',folder:'original',state:{
+    cookies:[{name:'sid',domain:'service.example.invalid',path:'/',secure:true,expires:-1,value:'private-cookie'},
+      {name:'other',value:'unused'}],
+    origins:[{origin,localStorage:[{name:'selection',value:'choice'},{name:'other',value:'unused'}]}],
+  }};
+  run("INSERT INTO users(id,username,created_at) VALUES('u_records','records-owner',1)");
+  run("INSERT INTO browser_profiles(id,user_id,created_at) VALUES('p_records','u_records',1)");
+  run(`INSERT INTO connections(id,user_id,service_id,method_id,name,account_id,config_enc,credentials_enc,browser_profile_id,created_at,updated_at)
+    VALUES('c_records','u_records',?,'login','records','person',?,?,'p_records',1,1)`,id,encrypt({}),encrypt(credentials));
+  const row=()=>one("SELECT * FROM connections WHERE id='c_records'");
+  const original=row(),stamp=connectionStamp(original);
+  const settings=protectSettings({...before,manifest:{...manifest,id}},{manifest:next,source:target},null,[stamp]);
+  run('INSERT INTO plugins(id,source,settings_enc) VALUES(?,?,?)',id,JSON.stringify(target),settings);
+  saveDecision(id,approve(pkg,'admin',[]));
+  const transition=(scope:string,value:string)=>{
+    const data=encrypt({stamp,digest:pkg.digest,scope,origin,subject:'person',page:'/dashboard',
+      commands:[{op:'set',key:'pending',value}]});
+    const snapshot=sha256(data);
+    writeFileSync(join(root,'isolated-private','transition-'+snapshot),data);
+    return {id,repo:source.repo,path:source.path,from:source.commit,to:target.commit,permissions,
+      operation:{digest:pkg.digest,method:'login',origin,pageField:'section',scopeField:'folder',subjectField:'owner',snapshot}};
+  };
+  await assert.rejects(inspectHost(transition('other','secret-record'),original.id));
+  const pin=transition('original','secret-record');
+  const apply=async(spec:typeof pin,commit:boolean)=>{
+    const preview=await inspectHost(spec,original.id);
+    assert.doesNotMatch(JSON.stringify(preview),/private-cookie|secret-record|choice/);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      await inspectHost(spec,original.id,preview.review);
+      if(commit)db.exec('COMMIT');
+    } finally { if(db.isTransaction)db.exec('ROLLBACK'); }
+  };
+  await apply(pin,false);
+  assert.equal(row().method_id,'login');
+  await assert.rejects(apply(transition('original','changed'),true));
+  assert.equal(row().credentials_enc,original.credentials_enc);
+  await apply(pin,true);
+  const saved=row(),active=decrypt(saved.credentials_enc);
+  assert.equal(saved.binding_revision,original.binding_revision);
+  assert.equal(saved.browser_profile_id,original.browser_profile_id);
+  assert.equal(saved.account_id,'service.example.invalid:person');
+  assert.equal(active.session.operation.cookies[0].value,'private-cookie');
+  assert.deepEqual(active.session.operation.local,[['selection','choice']]);
+  assert(!JSON.stringify(active.session).includes('unused'));
+  assert.equal(storageFor(root,pkg.identity,original.user_id,original.id)({type:'storage',area:'persistent',op:'get',key:'pending'}),'secret-record');
+});

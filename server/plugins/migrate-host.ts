@@ -13,6 +13,8 @@ import { browserBinding, formBinding, validCookie } from './sandbox/browser.ts';
 import { bindTenant, featureField, selectedGrants, workerBoundary } from './sandbox/permissions.ts';
 import { hostFields, hostService, serviceKey } from './sandbox/host-api.ts';
 import { validateManifest } from './manager.ts';
+import { validateOperationState } from './sandbox/operation-browser.ts';
+import { storageFor } from './sandbox/storage.ts';
 import { connectionStamp, recoveryKey } from './upgrade-settings.ts';
 
 const commit = z.string().regex(/^[0-9a-f]{40}$/);
@@ -29,6 +31,10 @@ const sessionPin = z.strictObject({
   format: z.string().min(1).max(128),
 });
 const policy = z.union([
+  transition.extend({operation:z.strictObject({
+    digest:z.string().regex(/^[a-f0-9]{64}$/),method:name,origin:z.string().max(512),
+    pageField:name,scopeField:name,subjectField:name,snapshot:z.string().regex(/^[a-f0-9]{64}$/),
+  })}),
   transition.extend({
     adapter: z.strictObject({
       digest:z.string().regex(/^[a-f0-9]{64}$/), method:name,
@@ -71,7 +77,7 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
   check(!pkg.review.requiresReview && pkg.previous?.digest === pkg.digest && !pkg.previous.unrestricted);
   const row = one(`SELECT * FROM connections WHERE id=? AND service_id=? AND status='ok'
     AND peer_id IS NULL AND credential_id IS NULL AND kind='http'`, id, pin.id);
-  check(row?.binding_revision && (!!row.browser_profile_id === ('browser' in pin)));
+  check(row?.binding_revision && (!!row.browser_profile_id === ('browser' in pin || 'operation' in pin)));
   check(!one('SELECT 1 FROM connection_policies WHERE connection_id=?', id));
   check(!one('SELECT 1 FROM connect_flows WHERE connection_id=?', id));
   const settings = decrypt(installed.settings_enc);
@@ -80,6 +86,64 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
   check(entry.source.repo.toLowerCase() === pin.repo && entry.source.path === pin.path && entry.source.commit === pin.from &&
     entry.destination.repo.toLowerCase() === pin.repo && entry.destination.path === pin.path &&
     entry.destination.commit === pin.to && entry.connections.includes(stamp));
+  if ('operation' in pin) {
+    const {digest,method,origin,pageField,scopeField,subjectField,snapshot}=pin.operation;
+    check(digest===pkg.digest && row.method_id===method && !pkg.dependencies.length);
+    const grants=pkg.declaration.required;
+    const login=grants.find(g=>g.type==='browser');
+    check(login?.operation && new URL(login.start).origin===origin && grants.some(g=>g.type==='storage'));
+    const profile=one('SELECT * FROM browser_profiles WHERE id=? AND user_id=?',row.browser_profile_id,row.user_id);
+    check(profile && (!profile.legacy_plugin || profile.legacy_plugin===pin.id));
+    const previous=decrypt(row.credentials_enc);
+    const subject=previous[subjectField],scope=previous[scopeField];
+    check(typeof subject==='string' && /^[a-zA-Z0-9_-]{1,96}$/.test(subject) && row.account_id===subject);
+    check(typeof scope==='string' && scope.length && scope.length<=128 && previous.origin===origin &&
+      typeof previous[pageField]==='string' && '/'+previous[pageField]===login.operation.page);
+    const {host,hostname}=new URL(origin);
+    const cookies=login.operation.cookies.map(name=>{
+      const choices=previous.state.cookies.filter((item:Record<string,unknown>)=>item.name===name &&
+        item.secure===true && item.domain===hostname && item.path==='/' && !item.partitionKey && !item.partitionKeyOpaque);
+      check(choices.length===1);
+      const [{value,expires}]=choices;
+      check(expires===-1 || (typeof expires==='number' && expires*1000>Date.now()));
+      return {name,value,...(expires===-1?{}:{expires})};
+    });
+    const stores=previous.state.origins.filter((item:Record<string,unknown>)=>item.origin===origin);
+    check(stores.length<=1);
+    const local=(stores[0]?.localStorage??[]).filter((item:Record<string,string>)=>login.operation!.localStorage?.includes(item.name))
+      .map((item:Record<string,string>)=>[item.name,item.value]);
+    const operation=validateOperationState(login.operation,{cookies,local,userAgent:previous.userAgent});
+    // A separately reviewed offline converter stages one encrypted snapshot. Never run plugin code here.
+    const folder=join(config.dataDir,'isolated-private');
+    check(lstatSync(folder).isDirectory());
+    const file=join(folder,'transition-'+snapshot);
+    const stat=lstatSync(file);
+    check(stat.isFile() && stat.nlink===1 && stat.size<=6*1024*1024);
+    const encrypted=readFileSync(file,'utf8');
+    check(sha256(encrypted)===snapshot);
+    const staged=decrypt(encrypted);
+    check(staged.stamp===stamp && staged.digest===digest && staged.scope===scope &&
+      staged.origin===origin && staged.subject===subject && staged.page===login.operation.page);
+    const commands=z.array(z.strictObject({op:z.literal('set'),key:z.string().min(1).max(256).regex(/^[^\0]+$/),
+      value:z.string().max(48*1024)})).min(1).max(128).parse(staged.commands);
+    check(new Set(commands.map(c=>c.key)).size===commands.length);
+    const binding=browserBinding(login),next='login-'+binding.slice(0,20);
+    const sourceBinding=sha256(pkg.identity),account=host+':'+subject;
+    const review=sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc,profile]));
+    if (apply!==undefined) {
+      check(db.isTransaction && apply===review);
+      const recovery={config:row.config_enc,credentials:row.credentials_enc};
+      const identity=JSON.stringify([pin.id,next,account,sourceBinding]);
+      check(run(`UPDATE connections SET method_id=?,account_id=?,config_enc=?,credentials_enc=?,policy_identity_enc=?,updated_at=?
+        WHERE id=? AND binding_revision=? AND method_id=?`,
+        next,account,encrypt({sourceBinding,workerBoundary:workerBoundary(pkg.identity,grants)}),
+        encrypt({session:{binding,operation,subject},recovery}),encrypt(identity),Date.now(),id,row.binding_revision,method).changes===1);
+      check(storageFor(config.dataDir,pkg.identity,row.user_id,id,true)({
+        type:'storage',area:'persistent',op:'batch',commands})===true);
+    }
+    return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,origin,review,
+      page:login.operation.page,records:commands.length,cookies:login.operation.cookies,localStorage:login.operation.localStorage};
+  }
   if ('adapter' in pin) {
     const {digest,method,credentials,config,target,options,application}=pin.adapter;
     check(digest===pkg.digest && row.method_id===method && !pkg.dependencies.length);
