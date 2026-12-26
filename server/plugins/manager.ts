@@ -1,3 +1,4 @@
+import { recoveryKey } from './upgrade-settings.ts';
 import { validateLocalOperations } from '../local-schema.ts';
 import { hostFields } from './sandbox/host-api.ts';
 import { oauthPrefix, oauthSetting } from './sandbox/shared-oauth.ts';
@@ -631,6 +632,10 @@ class PluginManager {
     if (p.manifest.kind === 'contract') throw badRequest('Contract packages have no settings');
     const stored = this.storedSettings(id);
     const next: Record<string, any> = {};
+    const fields = this.settingsFields(p);
+    for (const [key, value] of Object.entries(stored)) {
+      if (key === recoveryKey || (key.startsWith(oauthPrefix) && !fields.some(f => f.key === key))) next[key] = value;
+    }
     const field = oauthSetting(p);
     const host = hostFields(p);
     for (const f of host) {
@@ -642,7 +647,7 @@ class PluginManager {
       throw badRequest('OAuth settings changed. Reopen plugin settings.');
     if (field && values[field.key] != null && (typeof values[field.key] !== 'string' || values[field.key].length > 4096))
       throw badRequest('Invalid OAuth client secret');
-    for (const f of this.settingsFields(p)) {
+    for (const f of fields) {
       const v = values[f.key];
       if (f.type === 'secret' && (v === undefined || v === null)) {
         if (stored[f.key] !== undefined) next[f.key] = stored[f.key];

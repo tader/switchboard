@@ -16,7 +16,7 @@ type Rule=Extract<Grant,{type:'network.http'}>['rules'][number]
 const digest=(data:unknown)=>createHash('sha256').update(JSON.stringify(data)).digest('hex')
 const validToken=(s:unknown):s is string=>typeof s==='string' && /^[a-zA-Z0-9._~+/-]{1,16384}=*$/.test(s) && s.length<=16384
 
-export function hostFields(p:PluginRecord):Field[] {
+export function hostFields(p:Pick<PluginRecord,'id'|'source'|'manifest'>):Field[] {
   const parsed=permissionSchema.safeParse(p.manifest.permissions)
   const grant=parsed.success && parsed.data.required[0]
   if (!grant || grant.type!=='network.http') return []
