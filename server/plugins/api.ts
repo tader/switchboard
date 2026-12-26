@@ -797,7 +797,14 @@ export interface WebAccount {
 export interface WebApiRoute {
   exact?:true; prefixes:string[]; access?:string[]; read:string[]; write:string[]; send?:string[]; sendPaths?:string[]
 }
+type TransferPattern=(string|{prefix?:string;suffix?:string;owner?:true})[]
 export interface WebApi {
+  mapper?:{
+    routes:{path:TransferPattern;action:'read'|'download'|'replace'|'create';fixed?:Record<string,string>;query?:string[]}[]
+    write:string[];redirects?:string[]
+    owner?:{path:string[];query:Record<string,string>;field:string;except:string[]}
+  }
+  download?:{service:string;label:string;request:TransferPattern;target:TransferPattern;redirects:string[];reference:string}
   contracts?:ApiContractPolicy
   service:string; backend:string; account:WebAccount; identityPath:string; identityScope:string
   app?:{owner:string; authorizePath:string; devicePath:string; verification:string[]; tenant:string; scopes:string[]; products:string[]}

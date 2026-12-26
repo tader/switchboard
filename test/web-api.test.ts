@@ -120,3 +120,80 @@ test('an alternate audience receives only its own resource token and read limits
   await assert.rejects(async()=>auth.authorize(req(origin+'/v1/notes'),conn,{}))
   await assert.rejects(async()=>auth.authorize(req(resource.origin+'/v2/notes','DELETE'),conn,{}))
 })
+
+test('file redirects are scoped to explicit hosts and lose authorization',async()=>{
+  const {webPolicy}=await import('../server/plugins/sandbox/web-api-policy.ts')
+  const {directDownload,internal}=await import('../server/plugins/sandbox/transfer.ts')
+  const api={...webApi,fallback:undefined,download:{service:'download',label:'Download',request:['files',{}],
+    target:['notes',{}],redirects:['cdn.example.org'],reference:'file'}}
+  const policy=webPolicy(setup(api as unknown as typeof webApi))
+  const signal=new AbortController().signal
+  let calls=0
+  let target='https://sub.cdn.example.org/signed'
+  const invoke=(path:string,method='GET')=>directDownload(policy,new URL(internal+path),method,{access:'read',authenticationSource:'source'},
+    'Bearer private',signal,async(_g,url,_s,_v,_b,_c,_p,_stream,_upload,_check,headers)=>{
+      calls++
+      if(url===origin+'/v1/notes/one') {
+        assert.equal(headers?.authorization,'Bearer private')
+        return Response.redirect(target)
+      }
+      assert.equal(url,target)
+      assert.equal(headers?.authorization,undefined)
+      return new Response('content')
+    })
+  for(const path of ['/files/%2f','/files/%252f','/files/%3a','/files/$batch','/files/one?other','/files/one/two'])
+    await assert.rejects(invoke(path))
+  await assert.rejects(invoke('/files/one','POST'))
+  assert.equal(calls,0)
+  assert.equal(await (await invoke('/files/one')).text(),'content')
+  assert.equal(calls,2)
+  target='https://othercdn.example.org/other'
+  await assert.rejects(invoke('/files/one'))
+  assert.equal(calls,3)
+})
+
+test('delegated adapter is restricted to fixed routes, owner, verb, query and access',async()=>{
+  const {webPolicy}=await import('../server/plugins/sandbox/web-api-policy.ts')
+  const {mappedTransfer,internal}=await import('../server/plugins/sandbox/transfer.ts')
+  const path=['users',{owner:true},'notes',{}]
+  const api={...webApi,fallback:undefined,mapper:{
+    routes:[{path,action:'read',fixed:{fields:'title'}},{path,action:'replace'}],
+    write:['edit'],owner:{path:['self'],query:{},field:'id',except:[]},
+  }}
+  assert.equal(permissionSchema.safeParse(make(api as unknown as typeof webApi)).success,false)
+  const raw=make(api as unknown as typeof webApi)
+  raw.required[0].rules[0].methods.push('PUT')
+  const policy=webPolicy({...setup(),declaration:permissionSchema.parse(raw)})
+  const signal=new AbortController().signal
+  const url=origin+'/v1/users/one/notes/first'
+  const worker={source:`export default async function(ctx,args){
+    if(JSON.stringify(args).includes('private')) throw Error()
+    const request=(url,method='GET',version)=>ctx.call('transfer','request',{url,method,version})
+    const url=${JSON.stringify(url)}
+    const denied=async result=>{try{await result}catch{return}throw Error()}
+    await denied(request(url))
+    await denied(request(url+'?fields=title&extra=1'))
+    await denied(request(url.replace('/one/','/two/')+'?fields=title'))
+    const data=await request(url+'?fields=title')
+    await ctx.call('transfer','append',data.data)
+    await denied(request(url,'PUT','*'))
+    await request(url,'PUT','"1"')
+    await denied(request(url,'PUT','"1"'))
+    return {status:200,value:atob(data.data)}
+  }`}
+  let writes=0
+  const invoke=(access:string)=>mappedTransfer(policy,worker,new URL(internal+'/save'),'POST',{access},null,'Bearer private',signal,
+    async(_g,raw,_s,verb,_b,_c,_p,_stream,upload,_check,headers)=>{
+      assert.equal(headers?.authorization,'Bearer private')
+      if(raw===origin+'/v1/self?') return Response.json({id:'one'})
+      if(verb==='GET' && raw===url+'?fields=title') return new Response('sample')
+      writes++
+      assert.equal(raw,url)
+      assert.equal(headers?.['if-match'],'"1"')
+      assert.equal(await new Response(upload!.stream).text(),'sample')
+      return Response.json({})
+    })
+  await assert.rejects(invoke('read'))
+  assert.equal(await (await invoke('edit')).json(),'sample')
+  assert.equal(writes,1)
+})

@@ -44,7 +44,7 @@ export function inspectWebApi(pin:{id:string;repo:string;from:string;to:string;w
   const {digest,method,service,backend,target,owner,provider,shared,application}=pin.webApi
   const p=webPolicy(pkg)
   const {api,select,source}=p
-  check(digest===pkg.digest && row.method_id===method && row.account_id && api.service===service && api.app?.owner===owner.id)
+  check(digest===pkg.digest && row.method_id===method && row.account_id && (api.service===service || api.download?.service===service) && api.app?.owner===owner.id)
   const parent=approved(pin.repo,owner)
   if(owner.id!==pin.id) {
     check(pkg.dependencies.length===1 && pkg.dependencies[0]===owner.id)
@@ -69,9 +69,11 @@ export function inspectWebApi(pin:{id:string;repo:string;from:string;to:string;w
     }
   }
   let binding,credential,context,format,providerStamp
+  if(api.mapper || service!==api.service) check(!shared)
   const scope=api.custom?'scopes':'access'
   if(method==='authentication-source') {
     check(provider && cfg.backend===backend && Object.keys(cfg).every(k=>[scope,'authenticationSource','backend'].includes(k)))
+    if(api.mapper && !cfg.access && api.access.length===1) cfg.access=api.access[0].value
     const resource=select(cfg)
     check(resource.origin+resource.path===target)
     const previous=api.account.format
@@ -108,7 +110,7 @@ export function inspectWebApi(pin:{id:string;repo:string;from:string;to:string;w
       resolved.validate(decrypt(auth.credentials_enc),auth.account_id)
     }
   } else {
-    check(!shared && !provider && backend===api.backend && target===p.primary && api.app &&
+    check(!api.mapper && !shared && !provider && backend===api.backend && target===p.primary && api.app &&
       Object.keys(cfg).every(k=>[scope,'clientId','clientSecret','tenant'].includes(k) && typeof cfg[k]==='string'))
     const saved=decrypt(row.credentials_enc)
     const token=z.string().regex(/^[a-zA-Z0-9._~+/-]+=*$/).max(100000)

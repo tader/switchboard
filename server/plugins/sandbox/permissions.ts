@@ -301,6 +301,7 @@ export const permissionSchema = z.strictObject({
     if (rules.some(r=>r.webApi)) {
       if(all.length!==1 || value.required.length!==1 || value.tenant || value.tenantPage || rules.length!==1 || forms.length) return false
       const rule=rules[0],api=rule.webApi!
+      if(api.mapper && api.mapper.routes.some(r=>(r.action==='create'||r.action==='replace')&&!rule.methods.includes('PUT'))) return false
       if(!api.contracts) return true
       return !api.custom && api.contracts.operations.every(op=>
         op.access.every(level=>api.access.some(a=>a.value===level)) && op.routes.every(r=>

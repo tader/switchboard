@@ -185,14 +185,18 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     return instance
   }
   if (rules[0]?.webApi) {
-    const {service,bound,dispatch,resolve}=await webApiService(p.id,info.name,pkg,lifetime.signal,{clientId,secret:clientSecret,tenant},dependency)
+    const {service,bound,dispatch,resolve,download}=await webApiService(p.id,info.name,pkg,lifetime.signal,{clientId,secret:clientSecret,tenant},dependency)
     const contracts=rules[0].webApi.contracts
     if(contracts) service.contracts=apiContracts(contracts,info,pkg.bundle,pkg.identity,lifetime.signal,resolve)
     else if(info.collect || info.contracts.length) throw forbidden('Missing contract permission')
     connectionBindings.set(service,bound)
     localDispatch.set(service,dispatch)
     const cancel=()=>lifetime.abort()
-    const instance={services:[service],dispose:async()=>cancel()}
+    if(download) {
+      connectionBindings.set(download.service,download.bound)
+      localDispatch.set(download.service,download.dispatch)
+    }
+    const instance={services:download?[service,download.service]:[service],dispose:async()=>cancel()}
     cancellation.set(instance,cancel)
     return instance
   }

@@ -170,12 +170,14 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
             </div>}
         {rule.webApi && <div className="space-y-1">
           <strong>Delegated access to {rule.webApi.service}</strong>
-          <p>Switchboard can use the account you select, including a shared browser account, to send authenticated requests to paths under this API with any query. The worker does not receive tokens.</p>
+          {rule.webApi.mapper && <p>The adapter in {rule.webApi.app?.owner} can read API responses to process your requests. {rule.webApi.mapper.write.length?'It can upload changes during a write request. ':''}Review the approved destinations and routes below.</p>}
+          {(rule.webApi.mapper?.redirects || rule.webApi.download) && <p>Switchboard can follow file links to these domains and their subdomains without forwarding authorization headers. {(rule.webApi.mapper?.redirects ?? rule.webApi.download?.redirects)?.join(', ')}</p>}
+          <p>Switchboard can use the account you select, including a shared browser account, to send authenticated requests to {rule.webApi.mapper?'the routes listed below':'paths under this API with any query'}. The worker does not receive tokens.</p>
           <code className="block">Identity check · GET {rule.origin}{rule.webApi.identityPath}{rule.webApi.account.identity.query ? '?'+rule.webApi.account.identity.query : ''}</code>
           <code className="block">Renew · POST {rule.webApi.account.issuer}/&lt;tenant&gt;{rule.webApi.account.tokenPath}</code>
           <p>Browser account scopes include {rule.webApi.account.scopes.join(', ')}.</p>
           {rule.webApi.fallback && <p>If needed, Switchboard can also obtain a token with {rule.webApi.fallback.scopes.join(', ')} and send it to {rule.webApi.fallback.origin}{rule.webApi.fallback.path}.</p>}
-          {rule.webApi.app && <>
+          {rule.webApi.app && !rule.webApi.mapper && <>
             <p>Use your application or the one configured for {rule.webApi.app.owner}. Sign in at {rule.webApi.account.issuer}/&lt;tenant&gt;{rule.webApi.app.authorizePath} or request a code at {rule.webApi.account.issuer}/&lt;tenant&gt;{rule.webApi.app.devicePath}.</p>
             <p>Application permissions include {rule.webApi.app.scopes.join(', ')}.</p>
           </>}
