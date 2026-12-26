@@ -137,3 +137,56 @@ test('access review defaults to supported options and labels the actual selectio
   assert.doesNotMatch(unavailable, /checked=""/);
   assert.match(unavailable, /Approve selected permissions/);
 });
+
+test('bulk approval selects available permissions without changing the existing review', async t => {
+  const vite = await createServer({
+    root: resolve(import.meta.dirname, '..'), configFile: false,
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  t.after(() => vite.close());
+  const { bulkApproval } = await vite.ssrLoadModule('/src/components/PluginChanges.tsx');
+  const storage = { type: 'storage' }, unsupported = { type: 'unknown' };
+  const permissions = { required: [storage], optional: [
+    { feature: 'extra', grants: [storage] }, { feature: 'future', grants: [unsupported] },
+  ] };
+  const changes = [
+    { id: 'one', approvalRequired: true, permissions },
+    { id: 'two', approvalRequired: true, dependency: true, permissions, features: ['extra'] },
+    { id: 'legacy', approvalRequired: true },
+    { id: 'blocked', approvalRequired: true, permissions: { required: [unsupported], optional: [] } },
+    { id: 'unchanged', approvalRequired: false },
+    { id: 'other', contract: {}, approvalRequired: true },
+  ];
+  const choices = new Map([['one', []]]);
+  const result = bulkApproval(changes, choices);
+  assert.deepEqual([...choices], [['one', []]]);
+  assert.deepEqual([...result.next], [['one', ['extra']], ['two', ['extra']], ['legacy', []]]);
+  assert.deepEqual([result.selected, result.total, result.unrestricted, result.optional], [2, 5, 1, 2]);
+  const again = bulkApproval(changes, result.next);
+  assert.equal(again.selected, again.total);
+  assert.deepEqual(again.next, result.next);
+});
+
+test('review reports missing approvals and validates server lists across all required rules', async t => {
+  const vite = await createServer({
+    root: resolve(import.meta.dirname, '..'), configFile: false,
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  t.after(() => vite.close());
+  const { reviewIssue } = await vite.ssrLoadModule('/src/components/PluginChanges.tsx');
+  const change = { approvalRequired: true, permissions: { tenant: true, required: [
+    { type: 'storage' }, { type: 'network.http', rules: [{}, {}] },
+  ] } };
+  assert.equal(reviewIssue(change, true, '').target, 'server');
+  assert.equal(reviewIssue(change, false, 'https://example.org').target, 'approval');
+  assert.equal(reviewIssue(change, true, 'https://example.org'), undefined);
+  for (const rule of [{profile: {}}, {pairing: {}}]) {
+    change.permissions.required[1].rules[1] = rule;
+    assert.equal(reviewIssue(change, true, ''), undefined);
+    assert.equal(reviewIssue(change, true, 'http://example.org').target, 'server');
+  }
+  change.permissions.required.push({type: 'unknown'});
+  assert.equal(reviewIssue(change, true, '').target, 'plugin');
+});
