@@ -47,7 +47,7 @@ const policy = z.union([
   }),
   transition.extend({linked:sessionPin.omit({bundle:true}).extend({
     provider:z.string().regex(/^[a-z][a-z0-9-]{0,63}$/), providerPath:z.string().min(1),
-    providerDigest:sessionPin.shape.digest, reference:name, pagePath:z.string().min(2).max(512),
+    providerDigest:sessionPin.shape.digest, reference:name, pagePath:z.string().min(2).max(512).optional(),
     access:name, features:z.array(name).max(32),
   })}),
   transition.extend({browser:sessionPin.extend({feature:name.optional()})}),
@@ -191,7 +191,9 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
   if ('linked' in pin) {
     const {digest,method,origin,format,provider,providerPath,providerDigest,reference,pagePath,access,features}=pin.linked;
     check(digest===pkg.digest && row.method_id===method && pkg.dependencies.length===1 && pkg.dependencies[0]===provider);
-    check(pkg.declaration.tenantPage && pkg.tenants?.includes(origin+pagePath) && new URL(origin).origin===origin);
+    const endpoint=origin+(pagePath??'');
+    check(pkg.declaration.tenant && !!pkg.declaration.tenantPage===(pagePath!==undefined) &&
+      pkg.tenants?.includes(endpoint) && new URL(origin).origin===origin);
     const previous=decrypt(row.credentials_enc);
     const cfg=decrypt(row.config_enc);
     const subject=previous?.user?.id;
@@ -214,7 +216,8 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
     check(siblingManifest.id===provider);
     const auth=isolatedPackage(sibling,siblingManifest,siblingSource);
     check(!auth.review.requiresReview && auth.previous?.digest===providerDigest && providerDigest===auth.digest &&
-      !auth.previous.unrestricted && auth.declaration.tenantPage && auth.tenants?.includes(origin+pagePath));
+      !auth.previous.unrestricted && auth.declaration.tenant && !!auth.declaration.tenantPage===(pagePath!==undefined) &&
+      auth.tenants?.includes(endpoint));
     const values=decrypt(parent.config_enc);
     const session=decrypt(parent.credentials_enc)?.session;
     check(values?.origin===origin && values.sourceBinding===sha256(auth.identity) && session?.subject===subject);

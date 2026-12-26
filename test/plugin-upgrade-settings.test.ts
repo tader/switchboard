@@ -401,8 +401,8 @@ for (const form of [false,true]) test('migration requires the approved optional 
   const formLogin={origin:template,issuer,start:'/login',sessionCookie,sessionCheck,verificationField:'guard',
     challenges:['username','password','code'].map(kind=>({kind,path:'/'+kind,fields:[kind]})),
     returns:{fields:['ticket'],service:['/finish']}};
-  const permissions={version:1,tenant:true,tenantPage:true,required:[
-    {type:'network.http',rules:[{origin:template,path:'/__page__',methods:['GET'],incoming:['GET'],handler:'request',shareWith:'reader'}]},
+  const permissions={version:1,tenant:true,...(form?{tenantPage:true}:{}),required:[
+    {type:'network.http',rules:[{origin:template,path:form?'/__page__':'/catalog',methods:['GET'],incoming:['GET'],handler:'request',shareWith:form?'reader':'viewer'}]},
   ],optional:[
     {feature:'interactive',reason:'Browser',grants:[browser]},
     {feature:'http',reason:'Sign in',grants:[{type:'network.http',rules:[],formLogin}]},
@@ -429,9 +429,9 @@ for (const form of [false,true]) test('migration requires the approved optional 
   const transition={id,repo:source.repo,path:source.path,from:source.commit,to:target.commit,permissions};
   const options={...session,issuer,login:'factors',setupKey:'seed'};
   const pin=form?{...transition,form:options}:{...transition,browser:session};
-  saveDecision(id,approve(pkg,'admin',[form?'interactive':'http'],[origin+'/catalog']));
+  saveDecision(id,approve(pkg,'admin',[form?'interactive':'http'],[form?origin+'/catalog':origin]));
   await assert.rejects(inspectHost(pin,id));
-  saveDecision(id,approve(pkg,'admin',[feature],[origin+'/catalog']));
+  saveDecision(id,approve(pkg,'admin',[feature],[form?origin+'/catalog':origin]));
   if (form) for(const other of [{issuer:'https://another.example.org'},{origin:'https://elsewhere.example.org'},{setupKey:'absent'}])
     await assert.rejects(inspectHost({...transition,form:{...options,...other}},id));
   const preview=await inspectHost(pin,id);
@@ -459,7 +459,7 @@ for (const form of [false,true]) test('migration requires the approved optional 
     db.exec('COMMIT');
   } finally { if(db.isTransaction)db.exec('ROLLBACK'); }
   await assert.rejects(inspectHost(pin,id));
-  if (form) await t.test('linked migration binds the reviewed owner, source, account, page and approved routes',checkLinked);
+  await t.test('linked migration pins the owner, source, account and '+(form?'page':'origin'),()=>checkLinked(form));
 });
 
 test('operation migration verifies the scoped snapshot and resumes after an interrupted commit',async()=>{
@@ -531,7 +531,7 @@ test('operation migration verifies the scoped snapshot and resumes after an inte
   assert.equal(storageFor(root,pkg.identity,original.user_id,original.id)({type:'storage',area:'persistent',op:'get',key:'pending'}),'secret-record');
 });
 
-async function checkLinked(){
+async function checkLinked(form:boolean){
   const {mkdirSync,writeFileSync}=await import('node:fs');
   const {db}=await import('../server/db.ts');
   const {inspectHost}=await import('../server/plugins/migrate-host.ts');
@@ -539,11 +539,11 @@ async function checkLinked(){
   const {approve,isolatedPackage,saveDecision}=await import('../server/plugins/sandbox/approval.ts');
   const {bindTenant}=await import('../server/plugins/sandbox/permissions.ts');
   const {shareField}=await import('../server/plugins/sandbox/session-link.ts');
-  const provider='sample-form',id='reader',dir=join(root,'plugins',id);
-  const target={...source,path:'plugins/reader',commit:'e'.repeat(40)};
-  const origin='https://one.example.org',pagePath='/catalog';
-  const permissions={version:1,tenant:true,tenantPage:true,required:[
-    {type:'network.http',rules:[{origin:'https://tenant.invalid',path:'/__page__',methods:['GET'],
+  const provider=form?'sample-form':'sample-browser',id=form?'reader':'viewer',dir=join(root,'plugins',id);
+  const target={...source,path:'plugins/'+id,commit:'e'.repeat(40)};
+  const origin='https://one.example.org',pagePath=form?'/catalog':undefined;
+  const permissions={version:1,tenant:true,...(form?{tenantPage:true}:{}),required:[
+    {type:'network.http',rules:[{origin:'https://tenant.invalid',path:form?'/__page__':'/catalog',methods:['GET'],
       incoming:['GET'],handler:'request',sessionFrom:provider}]},
   ],optional:[]};
   const next={id,name:'Reader',version:'2.0.0',permissions,dependencies:[provider],dependencyVersions:{[provider]:'^2.0.0'}} as PluginManifest;
@@ -551,7 +551,7 @@ async function checkLinked(){
   writeFileSync(join(dir,'plugin.json'),JSON.stringify(next));
   writeFileSync(join(dir,'index.ts'),"export default ()=>({name:'Reader'})");
   const pkg=isolatedPackage(dir,next,target);
-  saveDecision(id,approve(pkg,'admin',[],[origin+pagePath]));
+  saveDecision(id,approve(pkg,'admin',[],[origin+(pagePath??'')]));
   const read=(key:string)=>one('SELECT * FROM connections WHERE id=?',key);
   const parent=read(provider);
   const config={access:'read',pagePath,ref:provider};
@@ -572,7 +572,7 @@ async function checkLinked(){
   assert(http.type==='network.http');
   const share=shareField(http.rules[0]);
   run('UPDATE connections SET config_enc=? WHERE id=?',encrypt({...decrypt(parent.config_enc) as Record<string,unknown>,[share]:true}),provider);
-  for(const other of [{providerPath:'plugins/other'},{access:'edit'},{features:['edit']},{pagePath:'/other'},{providerDigest:'b'.repeat(64)}])
+  for(const other of [{providerPath:'plugins/other'},{access:'edit'},{features:['edit']},{pagePath:'/other'},{pagePath:form?undefined:'/catalog'},{providerDigest:'b'.repeat(64)}])
     await assert.rejects(inspectHost({...pin,linked:{...linked,...other}},id));
   const preview=await inspectHost(pin,id);
   assert(!JSON.stringify(preview).includes('old-value'));
