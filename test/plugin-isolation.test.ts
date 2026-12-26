@@ -119,3 +119,16 @@ test('multi-file execution reads only declared modules, including during evaluat
   await assert.rejects(run("export default ()=>Deno.writeTextFile(new URL('./lib/a.ts',import.meta.url),'changed')"))
   await assert.rejects(runIsolated({source:'',bundle:{entry:'../other.ts',files:new Map([['../other.ts',Buffer.from('')]])}}))
 })
+
+test('opted-in handler errors expose status without provider response content',async()=>{
+  const source=`export default async ctx=>{
+    try {
+      const response=await ctx.http.fetch('https://example.org/items')
+      return [response.status,await response.text()]
+    } catch {return 'denied'}
+  }`
+  const handlerRequest=async()=>new Response(null,{status:404})
+  assert.deepEqual(await runIsolated({source,handlerRequest,handlerStatus:true}),[404,''])
+  assert.equal(await runIsolated({source,handlerRequest}),'denied')
+  assert.equal(await runIsolated({source,handlerStatus:true,handlerRequest:async()=>new Response('private',{status:404})}),'denied')
+})

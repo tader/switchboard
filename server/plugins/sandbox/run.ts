@@ -31,6 +31,7 @@ export interface SandboxRequest {
   args?: unknown
   signal?: AbortSignal
   timeoutMs?: number
+  handlerStatus?:boolean
   handlerRequest?: (message:unknown,signal:AbortSignal)=>Promise<Response>
   helper?: (dependency:string,operation:string,input:unknown,signal:AbortSignal)=>Promise<unknown>
   denied?: (kind:'helper'|'network'|'storage'|'secret'|'file'|'program')=>void
@@ -201,7 +202,8 @@ async function execute(request: SandboxRequest): Promise<unknown> {
           if (request.handlerRequest) {
             signal.throwIfAborted()
             const response = await Promise.race([
-              request.handlerRequest(msg,signal).then(bufferedReply),aborted,
+              request.handlerRequest(msg,signal).then(response=>
+                request.handlerStatus && response.status>=400 && !response.body ? {status:response.status,body:null} : bufferedReply(response)),aborted,
             ]).catch(()=>{
               request.denied?.('network')
               return {error:'request_rejected'}

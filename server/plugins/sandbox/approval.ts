@@ -49,8 +49,8 @@ export function saveDecision(id:string, decision?:Decision, database=db) {
   } finally { rmSync(tmp,{force:true}) }
 }
 
-// Project only simple GET operation metadata. Do not follow references or
-// accept servers, credentials, callbacks or nested schemas from the document.
+// Project bounded operation metadata. Never follow references or accept
+// servers, credentials, callbacks or arbitrary recursive schemas.
 const parameter=z.object({
   name:z.string().regex(/^[A-Za-z0-9_-]{1,80}$/), in:z.enum(['path','query']),
   required:z.boolean().optional(), description:z.string().max(2048).optional(),
@@ -61,14 +61,36 @@ const parameter=z.object({
     default:z.union([z.string().max(256),z.number(),z.boolean()]).optional(),
   }),
 })
-const reference=z.object({
+const propertyName=z.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,79}$/)
+  .refine(name=>name!=='constructor' && name!=='prototype')
+const scalar=parameter.shape.schema.extend({nullable:z.boolean().optional()})
+const objectShape=z.object({
+  type:z.literal('object'),properties:z.record(propertyName,scalar),
+  required:z.array(propertyName).max(64).optional(),additionalProperties:z.literal(false).optional(),
+})
+const bodyShape=objectShape.extend({
+  properties:z.record(propertyName,z.union([scalar,z.object({
+    type:z.literal('array'),maxItems:z.number().int().min(1).max(1000).optional(),
+    items:z.union([scalar,objectShape]),
+  })])),
+})
+const operation=z.object({
+  operationId:z.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,95}$/),
+  summary:z.string().max(512).optional(),description:z.string().max(4096).optional(),
+  parameters:z.array(parameter).max(64).optional(),
+})
+const mutation=operation.extend({
+  requestBody:z.object({
+    required:z.boolean().optional(),
+    content:z.object({'application/json':z.object({schema:bodyShape})}),
+  }).optional(),
+})
+export const isolatedReference=z.object({
   openapi:z.string().regex(/^3[.]\d+[.]\d+$/),
   info:z.object({title:z.string().max(256),version:z.string().max(64)}),
   paths:z.record(z.string().max(512).regex(/^\/[A-Za-z0-9_{}\/-]*$/),z.strictObject({
-    get:z.object({operationId:z.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,95}$/),
-      summary:z.string().max(512).optional(),description:z.string().max(4096).optional(),
-      parameters:z.array(parameter).max(64).optional()}),
-  })),
+    get:operation.optional(),post:mutation.optional(),put:mutation.optional(),patch:mutation.optional(),delete:mutation.optional(),
+  }).refine(path=>Object.keys(path).length>0)),
 })
 
 // Keep reviewed bytes in memory so execution never reopens installed code.
@@ -113,7 +135,7 @@ export function isolatedPackage(dir:string, manifest:PluginManifest, source?:Sou
     const file=z.literal('openapi.json').parse(manifest.apiReference)
     const data=read(file)
     hash.update(JSON.stringify([file,data.length])).update(data)
-    apiReference=reference.parse(JSON.parse(data.toString()))
+    apiReference=isolatedReference.parse(JSON.parse(data.toString()))
   }
   const digest=hash.digest('hex')
   const bundle=extras.length ? {entry:name,files} : undefined

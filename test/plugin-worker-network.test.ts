@@ -18,7 +18,7 @@ test('worker rules restrict complete destinations and headers before transport',
   const url=origin+'/items/12/a-b_3'
   const send=(other:object)=>run({type:'request',method:'GET',url,headers:{'x-example':'ok'},...other},new AbortController().signal)
   await send({})
-  for (const bad of ['/items/ab/a','/items/1/..','/items/1/a%2Fb','/items/1/a?','/items/1/a/b','/items/1/a#','/items/1/'+ 'b'.repeat(97)]) await assert.rejects(send({url:origin+bad}))
+  for (const bad of ['/items/ab/a','/items/1/..','/items/1/a%2Fb','/items/1/a?','/items/1/a?&&','/items/1/a/b','/items/1/a#','/items/1/'+ 'b'.repeat(97)]) await assert.rejects(send({url:origin+bad}))
   for (const change of [{method:'POST'},{url:'https://other.invalid/items/12/a'},{body:'{}'},{headers:{authorization:'a'}},{headers:{'x-example':'a\r\nb'}}]) await assert.rejects(send(change))
   assert.deepEqual(seen,[url])
 })
@@ -40,4 +40,50 @@ test('worker writes enforce encoding, single dispatch and fresh consent',async (
     assert.equal(reviewUpdate(first,'source',declaration(rule)).requiresReview,true)
   for (const change of [{headers:['host']},{headers:['x-forwarded-host']},{handler:'watch'},{local:true},{query:['q']},{path:'/a/{any}'}])
     assert.throws(()=>declaration({...read,...change}))
+})
+
+test('incoming methods and query fields are bound to one rule and expansions need review',async()=>{
+  const readPage={...read,path:'/v1/(default)/items/{slug}',incoming:['GET','PUT'],query:['page']}
+  const write={...post,path:'/v1/items:save',incoming:['PUT']}
+  const grants=declaration(readPage,write).required
+  const received:string[]=[]
+  const transport:NonNullable<Parameters<typeof workerNetwork>[1]>=async(_g,url)=>{
+    received.push(url)
+    return new Response('private failure details',{status:404})
+  }
+  const get=workerNetwork(grants,transport)!
+  const put=workerNetwork(grants,transport,'PUT')!
+  assert.equal(workerNetwork(grants,transport,'POST'),undefined)
+  const signal=new AbortController().signal
+  const page={type:'request',method:'GET',url:origin+'/v1/(default)/items/a?page=b%2Bc'}
+  const save={type:'request',method:'POST',url:origin+'/v1/items:save',body:'{}'}
+  const response=await get(page,signal)
+  assert.equal(response.status,404)
+  assert.equal(response.body,null)
+  for(const suffix of ['&page=2','&extra=1','#x']) await assert.rejects(get({...page,url:page.url+suffix},signal))
+  await assert.rejects(get(save,signal))
+  await put(save,signal)
+  await assert.rejects(put(save,signal))
+  assert.deepEqual(received,[page.url,save.url])
+  const prior=reviewUpdate(undefined,'source',declaration(readPage,write)).candidate
+  for(const expanded of [{...write,incoming:['PUT','GET']},{...readPage,query:['page','filter']}])
+    assert.equal(reviewUpdate(prior,'source',declaration(expanded)).requiresReview,true)
+  assert.throws(()=>declaration({...readPage,handler:undefined}))
+})
+
+test('static write references project bounded fields without following external schemas',async()=>{
+  const {isolatedReference}=await import('../server/plugins/sandbox/approval.ts')
+  const parse=(property:unknown)=>isolatedReference.parse({
+    openapi:'3.0.3',info:{title:'Example',version:'1'},servers:[{url:origin}],
+    paths:{'/items':{post:{operationId:'createItem',servers:[{url:origin}],requestBody:{
+      content:{'application/json':{schema:{type:'object',properties:{title:property}}}}
+    }}}}
+  })
+  const doc=parse({type:'string',example:'discarded'})
+  assert(!JSON.stringify(doc).includes(origin))
+  assert(!JSON.stringify(doc).includes('discarded'))
+  assert.throws(()=>parse({$ref:origin}))
+  assert.throws(()=>parse({type:'array',items:{type:'array'}}))
+  assert.equal(parse({type:'array',items:{type:'object',properties:{label:{type:'string'}}}})
+    .paths['/items'].post?.operationId,'createItem')
 })

@@ -11,15 +11,15 @@ const request=z.strictObject({
 
 // The host selects one complete rule. Never combine header permissions across
 // destinations or use broad transport grants to satisfy a worker request.
-export function workerNetwork(grants:Grant[], send=approvedRequest) {
-  const rules=grants.flatMap(g=>g.type==='network.http'?g.rules.filter(r=>r.handler==='request'):[])
+export function workerNetwork(grants:Grant[], send=approvedRequest, incoming='GET') {
+  const rules=grants.flatMap(g=>g.type==='network.http'?g.rules.filter(r=>r.handler==='request' && (r.incoming??['GET']).some(m=>m===incoming)):[])
   if (!rules.length) return
   const sent=new Set<string>()
   return async (message:unknown,signal:AbortSignal)=>{
     const {url,method,body,headers}=request.parse(message)
     const matching=rules.filter(rule=>matchesHttp([{type:'network.http',rules:[rule]}],url,method,false) &&
       Object.keys(headers).every(name=>rule.headers?.includes(name)))
-    if (matching.length!==1 || url.includes('?')) throw forbidden('Worker destination denied')
+    if (matching.length!==1 || (url.includes('?') && !new URL(url).searchParams.size)) throw forbidden('Worker destination denied')
     const [rule]=matching
     if (method==='GET') {
       if (body!==undefined) throw forbidden('Unexpected body')
@@ -30,8 +30,15 @@ export function workerNetwork(grants:Grant[], send=approvedRequest) {
       sent.add(key)
     }
     const payload=body && rule.form ? new URLSearchParams(body) : body
-    return send([{type:'network.http',rules:[rule]}],url,signal,method,payload,
+    const response=await send([{type:'network.http',rules:[rule]}],url,signal,method,payload,
       undefined,undefined,false,undefined,undefined,
-      {...headers,...(body && !rule.form ? {'content-type':'application/json'}:{})})
+      {...headers,...(body && !rule.form ? {'content-type':'application/json'}:{})},!!rule.incoming)
+    if (rule.incoming && !response.ok) {
+      await response.body?.cancel()
+      if (response.status < 400 || response.status > 599) throw forbidden('Redirect denied')
+      // Return the status only. Error bodies may echo submitted secrets.
+      return new Response(null,{status:response.status})
+    }
+    return response
   }
 }

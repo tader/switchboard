@@ -78,7 +78,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
   const describe = {action:'describe'}
   const invoke = (args:object, signal?:AbortSignal, target?:string, scope?:Scope, method='GET', features:string[]=[], grants:Grant[]=[]) => runIsolated({
     // The first worker after unpacking a runtime can incur native translation costs.
-    timeoutMs:args===describe ? 15000 : undefined,
+    timeoutMs:args===describe ? 15000 : grants.some(g=>g.type==='network.http' && g.rules.some(r=>r.incoming)) ? 30000 : undefined,
     denied,
     helper:async (id,operation,input,signal)=>{
       if (!p.manifest.dependencies?.includes(id)) throw forbidden('Undeclared dependency')
@@ -95,7 +95,8 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
       const value = browserSecret(grants,scope.session,name) ?? scope.values?.['secret_'+name]
       return typeof value === 'string' ? [[name,value]] : []
     })) : undefined,
-    handlerRequest:scope && !target && method==='GET' ? workerNetwork(grants) : undefined,
+    handlerStatus:grants.some(g=>g.type==='network.http' && g.rules.some(r=>r.incoming)),
+    handlerRequest:scope && !target ? workerNetwork(grants,undefined,method) : undefined,
     upload:!!target && !!scope?.upload,
     get:target && !scope?.upload ? {url:target, method, execute:signal => approvedRequest(grants,target,signal,method,scope?.body,scope?.linked?.cookie ?? sessionHeader(grants,scope?.session,target,method),scope?.values,false,undefined,scope?.linked?.beforeSend)} : undefined,
     signal:signal ? AbortSignal.any([signal,lifetime.signal]) : lifetime.signal,
@@ -362,7 +363,16 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     const effective = selectedGrants(pkg.declaration,activeFeatures)
     const server = selected(scope?.origin,effective)
     const worker=rules.some(r=>r.handler==='request')
-    if (worker && (method!=='GET' || scope?.upload)) throw forbidden('Only buffered reads are supported')
+    let body:unknown
+    if (worker && scope?.upload) throw forbidden('Only buffered requests are supported')
+    if (worker && method!=='GET') {
+      if (!workerNetwork(effective,undefined,method)) throw forbidden('Incoming method denied')
+      if (scope?.body!=null) {
+        if (Buffer.byteLength(scope.body)>65536) throw forbidden('Request too large')
+        try { body=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.from(scope.body))) }
+        catch { throw forbidden('Expected JSON') }
+      }
+    }
     const allowed = forHandler(effective,worker?'request':undefined)
     const allPaths = allowed.some(g=>g.type==='network.connect'||g.type==='network.local')
     const rule = allowed.flatMap(g=>g.type==='network.http'?g.rules:[]).find(r => r.origin === server && r.path === url.pathname && r.methods.some(m=>m===method))
@@ -376,7 +386,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     const release=()=>{off();offAccess()}
     try {
       const active = AbortSignal.any([binding.signal,lifetime.signal,...(scope?.linked?[scope.linked.lifetime]:[]),...(signal?[signal]:[])])
-      const result = await invoke({ action:'request', uploadLength:scope?.upload?.length, method, path:url.pathname, query:[...url.searchParams] },active,target,scope,method,activeFeatures,allowed)
+      const result = await invoke({ action:'request', uploadLength:scope?.upload?.length, method, body, path:url.pathname, query:[...url.searchParams] },active,target,scope,method,activeFeatures,allowed)
       lifetime.signal.throwIfAborted()
       active.throwIfAborted()
       if (result===streamResult && target) {
@@ -387,6 +397,13 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
         return response
       }
       if (scope?.upload) throw forbidden('Plugin did not accept the upload')
+      if (worker && result && typeof result==='object' && 'workerError' in result) {
+        const err=z.strictObject({workerError:z.object({
+          status:z.union([z.literal(400),z.literal(403),z.literal(404),z.literal(409),z.literal(413),z.literal(422),z.literal(502)]),
+          message:z.string().min(1).max(512),
+        })}).parse(result).workerError
+        return Response.json({error:err.message},{status:err.status})
+      }
       return Response.json(result)
     } finally { if (!handedOff) release() }
   })
