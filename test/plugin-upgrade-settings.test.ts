@@ -384,3 +384,79 @@ test('browser migration retains only reviewed cookies for the original account a
   } finally { if(db.isTransaction)db.exec('ROLLBACK'); }
   await assert.rejects(inspectHost(pin,original.id));
 });
+
+for (const form of [false,true]) test('migration requires the approved optional '+(form?'form':'browser')+' method and keeps sharing off',async()=>{
+  const {mkdirSync,writeFileSync}=await import('node:fs');
+  const {Secret}=await import('otpauth');
+  const {db}=await import('../server/db.ts');
+  const {inspectHost}=await import('../server/plugins/migrate-host.ts');
+  const {connectionStamp}=await import('../server/plugins/upgrade-settings.ts');
+  const {approve,isolatedPackage,saveDecision}=await import('../server/plugins/sandbox/approval.ts');
+  const {featureField}=await import('../server/plugins/sandbox/permissions.ts');
+  const id=form?'sample-form':'sample-browser',dir=join(root,'plugins',id);
+  const target={...source,commit:'e'.repeat(40)};
+  const origin='https://one.example.org',template='https://tenant.invalid',issuer='https://login.example.org';
+  const sessionCheck={path:'/me',cookiePath:'/'},sessionCookie='session';
+  const browser={type:'browser',mode:'interactive',start:template+'/start',complete:'/done',sessionCookie,sessionCheck};
+  const formLogin={origin:template,issuer,start:'/login',sessionCookie,sessionCheck,verificationField:'guard',
+    challenges:['username','password','code'].map(kind=>({kind,path:'/'+kind,fields:[kind]})),
+    returns:{fields:['ticket'],service:['/finish']}};
+  const permissions={version:1,tenant:true,tenantPage:true,required:[
+    {type:'network.http',rules:[{origin:template,path:'/__page__',methods:['GET'],incoming:['GET'],handler:'request',shareWith:'reader'}]},
+  ],optional:[
+    {feature:'interactive',reason:'Browser',grants:[browser]},
+    {feature:'http',reason:'Sign in',grants:[{type:'network.http',rules:[],formLogin}]},
+  ]};
+  const next={id,name:'Sample',version:'2.0.0',permissions} as PluginManifest;
+  mkdirSync(dir,{recursive:true});
+  writeFileSync(join(dir,'plugin.json'),JSON.stringify(next));
+  writeFileSync(join(dir,'index.ts'),"export default ()=>({name:'Sample'})");
+  const pkg=isolatedPackage(dir,next,target);
+  const factors={username:'reader',password:'fixture-password',seed:new Secret().base32};
+  const credentials={...(form?{factors}:{}),bundle:{origin,format:'sample/v1',user:{id:'person'},cookies:[
+    {name:sessionCookie,value:'first-value'},{name:'another',value:'unused-value'}]}};
+  const originalConfig=form?{origin,username:factors.username}:{origin};
+  run('INSERT INTO users(id,username,created_at) VALUES(?,?,1)',id,id);
+  if (!form) run('INSERT INTO browser_profiles(id,user_id,created_at) VALUES(?,?,1)',id,id);
+  run(`INSERT INTO connections(id,user_id,service_id,method_id,name,account_id,config_enc,credentials_enc,browser_profile_id,created_at,updated_at)
+    VALUES(?,?,?,'login','example','one.example.org:person',?,?,?,1,1)`,id,id,id,encrypt(originalConfig),encrypt(credentials),form?null:id);
+  const read=()=>one('SELECT * FROM connections WHERE id=?',id);
+  const original=read();
+  const settings=protectSettings({...before,manifest:{...manifest,id}},{manifest:next,source:target},null,[connectionStamp(original)]);
+  run('INSERT INTO plugins(id,source,settings_enc) VALUES(?,?,?)',id,JSON.stringify(target),settings);
+  const feature=form?'http':'interactive';
+  const session={digest:pkg.digest,method:'login',origin,bundle:'bundle',format:'sample/v1',feature};
+  const transition={id,repo:source.repo,path:source.path,from:source.commit,to:target.commit,permissions};
+  const options={...session,issuer,login:'factors',setupKey:'seed'};
+  const pin=form?{...transition,form:options}:{...transition,browser:session};
+  saveDecision(id,approve(pkg,'admin',[form?'interactive':'http'],[origin+'/catalog']));
+  await assert.rejects(inspectHost(pin,id));
+  saveDecision(id,approve(pkg,'admin',[feature],[origin+'/catalog']));
+  if (form) for(const other of [{issuer:'https://another.example.org'},{origin:'https://elsewhere.example.org'},{setupKey:'absent'}])
+    await assert.rejects(inspectHost({...transition,form:{...options,...other}},id));
+  const preview=await inspectHost(pin,id);
+  assert(!JSON.stringify(preview).includes(factors.seed));
+  assert(!JSON.stringify(preview).includes(factors.password));
+  assert(!JSON.stringify(preview).includes('first-value'));
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    await inspectHost(pin,id,preview.review);
+    const row=read(),config=decrypt(row.config_enc),active=decrypt(row.credentials_enc);
+    const key=featureField(pkg.identity,pkg.declaration.optional.find(o=>o.feature===feature)!);
+    assert.equal(config[key],true);
+    assert(!Object.keys(config).some(k=>k.startsWith('share_') || k.startsWith('renew')));
+    assert(!JSON.stringify(config).includes(factors.seed));
+    assert.equal(active.session.value,'first-value');
+    assert.equal(active.session.subject,'person');
+    assert(!JSON.stringify(active).includes('unused-value'));
+    assert.equal(row.binding_revision,original.binding_revision);
+    assert.equal(row.browser_profile_id,original.browser_profile_id);
+    assert.equal(row.account_id,original.account_id);
+    assert.equal(row.method_id.startsWith(form?'form-':'login-'),true);
+    assert.deepEqual(active.login,form?{username:factors.username,password:factors.password,setupKey:factors.seed}:undefined);
+    assert.deepEqual(decrypt(active.recovery.credentials),credentials);
+    assert.deepEqual(decrypt(active.recovery.config),originalConfig);
+    db.exec('COMMIT');
+  } finally { if(db.isTransaction)db.exec('ROLLBACK'); }
+  await assert.rejects(inspectHost(pin,id));
+});
