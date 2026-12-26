@@ -225,7 +225,7 @@ test('independently detached programs can outlive host revocation',async t=>{
   const {startProgram,stopProgram}=await import('../server/plugins/sandbox/program-process.ts')
   const {setTimeout:delay}=await import('node:timers/promises')
   const root=mkdtempSync(join(tmpdir(),'program-independent-'))
-  t.after(()=>rmSync(root,{recursive:true,force:true}))
+  t.after(()=>rmSync(root,{recursive:true,force:true,maxRetries:5,retryDelay:100}))
   // The independent fixture self-terminates even if the test is interrupted.
   const independent=`
     const fs=require('node:fs')
@@ -236,7 +236,10 @@ test('independently detached programs can outlive host revocation',async t=>{
     }
     const timer=setInterval(()=>{
       if(fs.existsSync('released')){
-        publish('done','finished')
+        // Release the working directory before signalling that cleanup can start.
+        const done=require('node:path').resolve('done')
+        process.chdir('..')
+        publish(done,'finished')
         clearInterval(timer)
       }
     },25)
