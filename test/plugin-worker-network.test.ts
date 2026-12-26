@@ -160,3 +160,48 @@ test('linked worker sends only matching owner-approved requests, including each 
   await assert.rejects(get('/data'),/changed/)
   assert.equal(seen.length,7)
 })
+
+test('linked renewal checks incoming methods, consent and concurrent session changes before saving',async()=>{
+  const {registerSessionLinks,shareField,bindSessionLink,renewLinkedSession}=await import('../server/plugins/sandbox/session-link.ts')
+  const {browserBinding}=await import('../server/plugins/sandbox/browser.ts')
+  const login={type:'browser' as const,mode:'interactive' as const,start:origin+'/login',sessionCookie:'sample',
+    complete:'/done',sessionCheck:{cookiePath:'/',path:'/account'}}
+  const rule={origin,handler:'request',path:'/start',methods:['GET'],incoming:['GET']}
+  const source={id:'source'} as any, reader={id:'reader'} as any
+  const lifetime=new AbortController()
+  const provider=permissionSchema.parse({version:1,required:[login,{type:'network.http',rules:[{...rule,shareWith:'reader'}]}]})
+  const consumer=declaration({...rule,sessionFrom:'source'})
+  const config:Record<string,unknown>={sourceBinding:'source-key',origin}
+  let renewals=0, saves=0
+  let change=()=>{}
+  for(const [target,permissions] of [[source,provider],[reader,consumer]] as const) {
+    const rules=permissions.required.flatMap(g=>g.type==='network.http'?g.rules:[])
+    registerSessionLinks(target,rules,'source-key',lifetime.signal,()=>permissions.required,async conn=>{
+      renewals++
+      change()
+      return {...conn.credentials.session,value:'replacement'}
+    })
+    if(target===source)config[shareField(rules[0])]=true
+  }
+  const credentials={session:{binding:browserBinding(login),value:'original',subject:'one',expires:Date.now()+10000}}
+  const load=()=>({service:source,row:{status:'ok'},conn:{id:'browser',serviceId:source.id,config,bindingRevision:'rev',
+    credentials:structuredClone(credentials),account:{id:'example.org:one',label:'Example'}} as any})
+  const input={browserConnection:'browser'}
+  bindSessionLink('owner',reader,input,load)
+  const run=(method='GET')=>renewLinkedSession('owner',reader,{config:input} as any,load,method,lifetime.signal,(id,value:any)=>{
+    assert.equal(id,'browser')
+    assert.equal(value.session.value,'replacement')
+    saves++
+  })
+  await run('POST')
+  assert.equal(renewals,0)
+  change=()=>{credentials.session.value='rotated'}
+  await assert.rejects(run(),/changed during renewal/)
+  assert.equal(saves,0)
+  change=()=>{}
+  await run()
+  assert.equal(saves,1)
+  change=()=>lifetime.abort()
+  await assert.rejects(run())
+  assert.equal(saves,1)
+})

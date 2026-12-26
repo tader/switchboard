@@ -174,9 +174,10 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
       description:'Requires file creation. Existing contents may be permanently lost.'})
   if (broad) fields.push({key:'origin',type:'text',label:'Server origin including protocol and port'})
   else if (origins.length > 1) fields.push({key:'origin',type:'select',label:'Server',options:origins.map(value=>({value,label:value}))})
-  const attempts = browserAttempts(lifetime.signal,(page,signal)=>runIsolated({
+  const identify=(page:string,signal:AbortSignal)=>runIsolated({
     source:pkg.code,bundle:pkg.bundle,args:{action:'identify',page},signal
-  }))
+  })
+  const attempts = browserAttempts(lifetime.signal,identify)
   const logins = grants.filter(g=>g.type==='browser')
   const browserOptions = options.filter(o=>o.grants.some(g=>g.type==='browser'))
   if (pkg.declaration.required.filter(g=>g.type==='browser').length>1 ||
@@ -186,6 +187,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
   const methods:AuthMethod[] = []
   const requiredLogin = pkg.declaration.required.some(g=>g.type==='browser')
   for (const login of [...(requiredLogin ? [] : [undefined]), ...logins]) {
+    if (login?.sessionCheck && login.mode==='background') continue
     if (login?.oidc && !secretNames.includes(login.oidc.secret)) continue
     const option = browserOptions.find(o=>login && o.grants.includes(login))
     const methodFields = fields.filter(f=>!browserOptions.some(o=>o.field===f.key) &&
@@ -236,6 +238,10 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
         }
         const bound:Record<string,any> = {...config,sourceBinding,origin:selected(config.origin,allowed)}
         if (login && rules.some(r=>r.handler==='request' && r.shareWith)) bound.origin=new URL(login.start).origin
+        if (login?.sessionCheck && refresh && config[refresh.field]===true) {
+          const background=refresh.grants[0]
+          if(background.type==='browser') bound.renewalBinding=browserBinding(background)
+        }
         if (needsBoundary(allowed))
           bound.workerBoundary=workerBoundary(pkg.identity,allowed)
         if (watch && config[watchField(watch)]===true && (watch.origin!==bound.origin ||
@@ -364,7 +370,21 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     service.contracts=other ? {...other,operations:{...other.operations,...folders.operations},
       available:async conn=>[...await other.available(conn),...await folders.available(conn)]} : folders
   }
-  registerSessionLinks(service,rules,sourceBinding,lifetime.signal,values=>selectedGrants(pkg.declaration,enabled(values)))
+  registerSessionLinks(service,rules,sourceBinding,lifetime.signal,values=>selectedGrants(pkg.declaration,enabled(values)),
+    async (conn,allowed,rule,signal)=>{
+      const login=allowed.find(g=>g.type==='browser' && g.mode==='interactive' && g.sessionCheck &&
+        browserBinding(g)===conn.credentials.session?.binding)
+      if (!login || login.type!=='browser' || !allowed.some(g=>compatibleRefresh(login,g) &&
+          browserBinding(g)===conn.config.renewalBinding)) return
+      const changed=new AbortController()
+      const off=onConnectionChange(id=>{ if (!id || id===conn.id) changed.abort() })
+      const offAccess=onAccessChange(()=>changed.abort())
+      try {
+        return await renewSession(login,allowed,conn.credentials.session,rule.origin+rule.path,rule.methods[0],
+          ()=>pluginBrowserProfiles(p.id).forConnection(conn),
+          AbortSignal.any([signal,changed.signal,lifetime.signal]),identify)
+      } finally {off();offAccess()}
+    })
   if (duplex.length) bindRelay(service,lifetime.signal,sourceBinding,values=>selectedGrants(pkg.declaration,enabled(values)))
   if (grants.some(g=>g.type==='program' && g.background)) manager=backgroundPrograms()
   localDispatch.set(service,async (url,method,signal,scope) => {

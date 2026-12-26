@@ -209,3 +209,36 @@ test('account checks bind secure scoped cookies to a reviewed page and a linked 
     await assert.rejects(identifySession(checked,session,async()=>assert.fail(),signal,async()=>response))
   await assert.rejects(identifySession({...checked,sessionCheck:{...sessionCheck,path:'/app/new'}},session,parse,signal,async()=>assert.fail()))
 })
+
+test('checked renewal verifies the original subject and refuses a different account page',async()=>{
+  const {renewSession,browserBinding}=await import('../server/plugins/sandbox/browser.ts')
+  const interactive={...login,sessionCheck:{cookiePath:'/',path:'/account'}}
+  const refresh={...interactive,mode:'background' as const,start:origin+'/renew'}
+  const expired={binding:browserBinding(interactive),value:'previous',expires:1,subject:'one'}
+  let visits=0
+  const profile:AuthenticationProfile={id:'fixture',async run(options,operation){
+    visits++
+    assert.equal(options.headless,true)
+    return operation({page:async()=>({sessionId:'s',targetId:'t',call:async method=>method==='Page.getFrameTree'?
+      {frameTree:{frame:{url:origin+'/done'}}}:{cookies:[cookie]}}),
+      call:async()=>assert.fail(),subscribe:()=>()=>{},exit:Promise.resolve()},options.signal!)
+  }}
+  const check=(id:string,grant:Grant=refresh)=>renewSession(interactive,[interactive,api,grant],expired,
+    origin+'/me','GET',()=>profile,AbortSignal.timeout(2000),async page=>{
+      assert.equal(page,'profile')
+      return {id,label:'Example'}
+    },async(_,url,_signal,method,_body,cookie)=>{
+      assert.equal(url,origin+'/account')
+      assert.equal(method,'GET')
+      assert.equal(cookie,'session=synthetic')
+      return new Response('profile')
+    })
+  assert.equal(await check('one',{...refresh,sessionCheck:{cookiePath:'/',path:'/other'}}),undefined)
+  assert.equal(visits,0)
+  await assert.rejects(check('two'),/account changed/)
+  assert.equal(expired.value,'previous')
+  const session=await check('one')
+  assert.equal(session?.subject,'one')
+  assert.equal(session?.binding,expired.binding)
+  assert.equal(session?.value,'synthetic')
+})

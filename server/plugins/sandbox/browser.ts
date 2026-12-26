@@ -176,19 +176,26 @@ export function browserAttempts(lifetime:AbortSignal,identify?:Identify) {
 // to the same cookie and HTTPS origin before reusing a connection's profile.
 export function compatibleRefresh(login:Login, other:Grant):other is Login {
   return login.mode==='interactive' && !!login.sessionCookie && other.type==='browser' &&
-    other.mode==='background' && other.sessionCookie===login.sessionCookie && !login.sessionCheck && !other.sessionCheck &&
+    other.mode==='background' && other.sessionCookie===login.sessionCookie && JSON.stringify(login.sessionCheck)===JSON.stringify(other.sessionCheck) &&
     new URL(other.start).origin===new URL(login.start).origin
 }
 
 export async function renewSession(login:Login,allowed:Grant[],session:Session|undefined,target:string,method:string,
-  profile:()=>AuthenticationProfile,signal:AbortSignal) {
+  profile:()=>AuthenticationProfile,signal:AbortSignal,identify?:Identify,send=approvedRequest) {
   if (!session?.value || session.binding!==browserBinding(login) || session.expires===undefined ||
       session.expires>Date.now()+30_000 || new URL(login.start).origin!==new URL(target).origin ||
       (!matchesHttp(allowed,target,method,false) && !matchesHttp(allowed,target,method,true))) return
   const candidates=allowed.filter(g=>compatibleRefresh(login,g))
   if (candidates.length!==1) return
   signal.throwIfAborted()
-  const fresh=await signIn(profile(),candidates[0],AbortSignal.any([signal,AbortSignal.timeout(30_000)]))
+  if (login.sessionCheck && (!identify || !session.subject)) throw forbidden('Missing browser account binding')
+  const active=AbortSignal.any([signal,AbortSignal.timeout(30_000)])
+  const fresh=await signIn(profile(),candidates[0],active)
+  if (login.sessionCheck) {
+    const checked=await identifySession(candidates[0],fresh,identify!,active,send)
+    if (checked.subject!==session.subject) throw forbidden('Browser account changed. Reconnect to continue.')
+    fresh.subject=checked.subject
+  }
   signal.throwIfAborted()
   return {...fresh,binding:session.binding}
 }
