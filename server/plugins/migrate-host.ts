@@ -8,16 +8,28 @@ import { db, one, openCurrentDb, run } from '../db.ts';
 import { initKey, encrypt, decrypt, sha256 } from '../crypto.ts';
 import { lockInstance } from '../updates/instance-lock.ts';
 import { isolatedPackage } from './sandbox/approval.ts';
-import { hostFields, hostService } from './sandbox/host-api.ts';
+import { featureField, selectedGrants, workerBoundary } from './sandbox/permissions.ts';
+import { hostFields, hostService, serviceKey } from './sandbox/host-api.ts';
 import { validateManifest } from './manager.ts';
 import { connectionStamp, recoveryKey } from './upgrade-settings.ts';
 
 const commit = z.string().regex(/^[0-9a-f]{40}$/);
-const policy = z.strictObject({
+const transition = z.strictObject({
   id: z.string().regex(/^[a-z][a-z0-9-]{0,63}$/), repo: z.string(), path: z.string(),
   from: commit, to: commit, permissions: z.unknown(),
-  methods: z.array(z.enum(['token', 'oauth', 'device', 'app'])).min(1),
 });
+const name = z.string().regex(/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/);
+const policy = z.union([
+  transition.extend({ methods: z.array(z.enum(['token', 'oauth', 'device', 'app', 'service-account'])).min(1) }),
+  transition.extend({
+    worker: z.strictObject({
+      digest: z.string().regex(/^[a-f0-9]{64}$/),
+      method: name,
+      // Absent for a guest connection. Never import an entire credential object.
+      transfer: z.strictObject({ feature: name, secret: name, field: name }).optional(),
+    }),
+  }),
+]);
 function check(condition: unknown): asserts condition {
   if (!condition) throw Error('Incompatible migration');
 }
@@ -34,20 +46,80 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
   check(manifest.id === pin.id && JSON.stringify(manifest.permissions) === JSON.stringify(pin.permissions));
   const pkg = isolatedPackage(dir, manifest, source);
   check(!pkg.review.requiresReview && pkg.previous?.digest === pkg.digest && !pkg.previous.unrestricted);
-  const grant = pkg.declaration.required[0];
-  check(grant.type === 'network.http' && grant.rules.length === 1);
-  const rule = grant.rules[0];
-  check(rule.hostApi && !rule.hostApi.signIn?.access);
   const row = one(`SELECT * FROM connections WHERE id=? AND service_id=? AND status='ok'
     AND peer_id IS NULL AND credential_id IS NULL AND browser_profile_id IS NULL AND kind='http'`, id, pin.id);
-  check(row?.account_id && row.binding_revision && pin.methods.includes(row.method_id));
+  check(row?.binding_revision);
   check(!one('SELECT 1 FROM connection_policies WHERE connection_id=?', id));
   check(!one('SELECT 1 FROM connect_flows WHERE connection_id=?', id));
   const settings = decrypt(installed.settings_enc);
   const stamp = connectionStamp(row);
   const entry = settings[recoveryKey].at(-1);
   check(entry.source.repo.toLowerCase() === pin.repo && entry.source.path === pin.path && entry.source.commit === pin.from &&
+    entry.destination.repo.toLowerCase() === pin.repo && entry.destination.path === pin.path &&
     entry.destination.commit === pin.to && entry.connections.includes(stamp));
+  if ('worker' in pin) {
+    const {digest,method,transfer} = pin.worker;
+    check(digest === pkg.digest && row.method_id === method && method !== 'isolated');
+    check(!pkg.dependencies.length && !Object.keys(decrypt(row.config_enc) ?? {}).length);
+    const features = transfer ? [transfer.feature] : [];
+    const grants = selectedGrants(pkg.declaration, features);
+    check(grants.some(g=>g.type==='network.http') && grants.every(g=>
+      g.type==='storage' || g.type==='secrets.read' ||
+      (g.type==='network.http' && g.rules.every(r=>r.handler==='request' && r.incoming))));
+    const secrets = grants.filter(g=>g.type==='secrets.read');
+    const credentials = decrypt(row.credentials_enc) ?? {};
+    const configValues: Record<string,unknown> = {sourceBinding:sha256(pkg.identity)};
+    if (transfer) {
+      const option = pkg.declaration.optional.find(o=>o.feature===transfer.feature);
+      check(option && pkg.previous.features.includes(option.feature) && row.account_id);
+      check(secrets.length===1 && secrets[0].name===transfer.secret && option.grants.includes(secrets[0]));
+      check(Object.hasOwn(credentials,transfer.field));
+      const value = credentials[transfer.field];
+      check(typeof value==='string' && value.length>0 && value.length<=32768);
+      configValues[featureField(pkg.identity,option)] = true;
+      configValues['secret_'+transfer.secret] = JSON.stringify({accountId:row.account_id,value});
+      configValues.workerBoundary = workerBoundary(pkg.identity,grants);
+    } else {
+      check(!row.account_id && !secrets.length && !Object.keys(credentials).length);
+    }
+    const review = sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc]));
+    if (apply !== undefined) {
+      check(db.isTransaction && apply===review);
+      check(run(`UPDATE connections SET method_id='isolated',config_enc=?,policy_identity_enc=NULL,updated_at=?
+        WHERE id=? AND binding_revision=? AND method_id=?`,
+        encrypt(configValues),Date.now(),id,row.binding_revision,method).changes===1);
+    }
+    return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,transfer,grants,review};
+  }
+  check(row.account_id && pin.methods.includes(row.method_id));
+  const grant = pkg.declaration.required[0];
+  check(grant.type === 'network.http' && grant.rules.length === 1);
+  const rule = grant.rules[0];
+  check(rule.hostApi && !rule.hostApi.signIn?.access);
+  const delegated = rule.hostApi.serviceAccount;
+  if (delegated) {
+    check(row.method_id === 'service-account' && pin.methods.length === 1);
+    const cfg = decrypt(row.config_enc);
+    check(cfg && Object.keys(cfg).every(key => ['subject','access'].includes(key)));
+    check(cfg.access === 'readonly' || cfg.access === 'full');
+    const choices = delegated.access.filter(a => !!a.readOnly === (cfg.access === 'readonly'));
+    check(choices.length === 1);
+    const index = delegated.access.indexOf(choices[0]);
+    const credentials = decrypt(row.credentials_enc);
+    const {issuer} = serviceKey(credentials.key,cfg.subject,delegated.tokenUrl);
+    check(row.account_id === issuer + ':' + cfg.subject);
+    const {service} = await hostService(pin.id,manifest.name,rule,sha256(pkg.identity),new AbortController().signal);
+    const method = service.authMethods.find(m => m.id.startsWith('service-account-'+index+'-'));
+    check(method);
+    const review = sha256(JSON.stringify([pin,pkg.digest,pkg.previous,stamp,installed.settings_enc,method.id]));
+    if (apply !== undefined) {
+      check(db.isTransaction && apply === review);
+      check(run(`UPDATE connections SET method_id=?,config_enc=?,policy_identity_enc=NULL,updated_at=?
+        WHERE id=? AND binding_revision=? AND method_id=?`,
+        method.id,encrypt({subject:cfg.subject}),Date.now(),id,row.binding_revision,row.method_id).changes===1);
+    }
+    return {plugin:pin.id,method:row.method_id,from:pin.from,to:pin.to,access:choices[0],permissions:pin.permissions,review};
+  }
   const {clientId, clientSecret} = entry.values;
   const fields = hostFields({id:pin.id, manifest, source});
   const personal = row.method_id === 'token';

@@ -12,7 +12,8 @@ export interface ContractRequirement {
 }
 
 export interface HostApi {
-  identityPath:string
+  identityPath?:string
+  serviceAccount?:{tokenUrl:string;access:{scope:string;readOnly?:true}[]}
   identityOrigin?:string
   absolutePaths?:true
   personalToken?:true

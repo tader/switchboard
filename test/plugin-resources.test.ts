@@ -181,17 +181,30 @@ test('removing the host entry interrupts foreground work before returning output
   const access=resources(data,'sample','manual',[
     {type:'program',name:'tool',repository:'example/tool',actions:['inspect'],background:false},
   ],'one',{})
-  const pending=assert.rejects(access({type:'program',name:'tool',action:'inspect'},AbortSignal.timeout(6000),work),{name:'AbortError'})
-  let processId=0
-  for(let i=0;i<100 && !processId;i++) {
-    await delay(15)
-    try { processId=Number(readFileSync(pid,'utf8')) } catch {}
+  // Staging a verified executable can take several seconds on Windows.
+  // Only the policy change should abort the running process, never a test timer.
+  const cleanup=new AbortController()
+  const pending=access({type:'program',name:'tool',action:'inspect'},cleanup.signal,work)
+    .then(()=>({name:'UnexpectedSuccess'}),error=>error)
+  try {
+    const deadline=Date.now()+15000
+    let processId=0
+    while(Date.now()<deadline && !processId) {
+      const early=await Promise.race([pending,delay(20)])
+      if (early) assert.fail('Program exited before policy removal: '+early.name)
+      try { processId=Number(readFileSync(pid,'utf8')) } catch {}
+    }
+    assert.ok(processId>0)
+    process.kill(processId,0)
+    writeFileSync(policy,'{}')
+    const result=await pending
+    assert.equal(result.name,'AbortError')
+    await delay(50)
+    assert.throws(()=>process.kill(processId,0),{code:'ESRCH'})
+  } finally {
+    cleanup.abort()
+    await pending
   }
-  assert.ok(processId>0)
-  writeFileSync(policy,'{}')
-  await pending
-  await delay(50)
-  assert.throws(()=>process.kill(processId,0),{code:'ESRCH'})
 })
 
 test('program revocation stops same-group companions and closes inherited pipes',{skip:process.platform==='win32'},async t=>{

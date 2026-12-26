@@ -10,7 +10,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { onAccessChange } from '../../access-events.ts'
 import { workerNetwork } from './worker-network.ts'
 import { handlerNetwork } from './handler-network.ts'
-import { executable, forHandler, selectedGrants, type Grant } from './permissions.ts'
+import { executable, featureField, workerBoundary, forHandler, selectedGrants, type Grant } from './permissions.ts'
 import { backgroundPrograms } from './background.ts'
 import { resources } from './resources.ts'
 import { config } from '../../config.ts'
@@ -57,9 +57,16 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     throw forbidden('Unsupported permission')
   }
   const options = pkg.declaration.optional.filter(o=>features.includes(o.feature)).map(o=>({
-    ...o, field:'feature_'+createHash('sha256').update(JSON.stringify([pkg.identity,o.feature,o.grants])).digest('hex'),
+    ...o, field:featureField(pkg.identity,o),
   }))
   const enabled = (values?:Record<string,unknown>)=>options.filter(o=>values?.[o.field]===true).map(o=>o.feature)
+  const needsBoundary=(allowed:Grant[])=>allowed.some(g=>g.type==='secrets.read') &&
+    allowed.some(g=>g.type==='network.http' && g.rules.some(r=>r.incoming))
+  const workerBound=(values:Record<string,unknown>)=>{
+    const allowed=selectedGrants(pkg.declaration,enabled(values))
+    return values.workerBoundary===undefined ? !needsBoundary(allowed) :
+      values.workerBoundary===workerBoundary(pkg.identity,allowed)
+  }
   const secretNames = [...new Set(grants.flatMap(g=>g.type==='secrets.read' ? [g.name] : []))]
   const rules = grants.flatMap(g => g.type === 'network.http' ? g.rules : [])
   const origins = [...new Set(rules.filter(r=>r.handler!=='request').map(r => r.origin))]
@@ -220,7 +227,9 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
               !allowed.some(g=>g.type==='filesystem' && g.root===root && g.clientCreate)))
             throw forbidden('Enable folder listing and the approved creation feature first')
         }
-        const bound = {...config,sourceBinding,origin:selected(config.origin,allowed)}
+        const bound:Record<string,any> = {...config,sourceBinding,origin:selected(config.origin,allowed)}
+        if (needsBoundary(allowed))
+          bound.workerBoundary=workerBoundary(pkg.identity,allowed)
         if (watch && config[watchField(watch)]===true && (watch.origin!==bound.origin ||
             !allowed.some(g=>g.type==='network.http' && g.rules.includes(watch))))
           throw forbidden('Enable live updates on the selected server first')
@@ -313,7 +322,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     id:p.id, name:info.name, baseUrl:origin, allowedHosts:['isolated.invalid'],authMethods:methods,
   }
   connectionBindings.set(service, conn => methods.some(method => method.id === conn.methodId) &&
-    (conn.methodId === reusable?.id || conn.config.sourceBinding === sourceBinding))
+    (conn.methodId === reusable?.id || (conn.config.sourceBinding === sourceBinding && workerBound(conn.config))))
   bindLocal(service,info.localOperations,(args,ctx,readOnly)=>
     localHandler('local',args,readOnly,ctx.user,ctx.conn.id,ctx.conn.methodId,ctx.conn.config,undefined,ctx.signal,ctx.checkAccess))
   if (info.initializeStorage) localInitializers.set(service,async (user,id,storageKey)=>{
@@ -359,6 +368,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
       if (!tokenRule) throw forbidden('Credential destination denied')
       scope={...scope,values:{[bearerKey(tokenRule)]:scope.sharedToken}}
     }
+    if (scope?.values && !workerBound(scope.values)) throw forbidden('Review changed permissions before using this connection')
     const activeFeatures = enabled(scope?.values)
     const effective = selectedGrants(pkg.declaration,activeFeatures)
     const server = selected(scope?.origin,effective)
