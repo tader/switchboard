@@ -112,7 +112,7 @@ const policy = z.union([
     }).optional(),
     digest:sessionPin.shape.digest, access:name, scope:z.string().min(1).max(128),
     retained:z.array(z.string().regex(/^[A-Za-z0-9._:/-]{1,128}$/)).min(1).max(64),
-    application:z.union([z.literal('personal'),z.strictObject({id:name,path:z.string().min(1),commit})]),
+    application:z.union([z.literal('personal'),z.strictObject({id:name,path:z.string().min(1),commit,archivedBy:commit.optional()})]),
   })}),
   transition.extend({ methods: z.array(z.enum(['token', 'oauth', 'device', 'app', 'service-account'])).min(1) }),
   transition.extend({
@@ -765,9 +765,20 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
       check(!cfg.clientId && !cfg.clientSecret && application.id!==pin.id);
       provider=one('SELECT source,settings_enc FROM plugins WHERE id=? AND enabled=1',application.id);
       const ref=JSON.parse(provider.source);
-      check(ref.type==='github' && ref.repo.toLowerCase()===pin.repo && ref.path===application.path &&
-        ref.commit===application.commit);
-      client=decrypt(provider.settings_enc);
+      const matches=(value:any,sha:string)=>value?.type==='github' && value.repo.toLowerCase()===pin.repo &&
+        value.path===application.path && value.commit===sha;
+      const stored=decrypt(provider.settings_enc);
+      if(application.archivedBy) {
+        check(application.archivedBy!==application.commit && matches(ref,application.archivedBy));
+        const history=stored?.[recoveryKey];
+        check(Array.isArray(history));
+        const archived=history.at(-1);
+        check(matches(archived?.source,application.commit) && matches(archived?.destination,application.archivedBy));
+        client=archived.values;
+      } else {
+        check(matches(ref,application.commit));
+        client=stored;
+      }
     }
     const {clientId,clientSecret}=client;
     check(typeof clientId==='string' && /^[a-zA-Z0-9._~-]{1,256}$/.test(clientId) &&

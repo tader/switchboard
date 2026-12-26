@@ -798,6 +798,24 @@ test('fixed OAuth upgrades require an unchanged application, exact grants and th
   for(const other of [{access:'edit'},{retained:['identity']},{scope:'write'},{application:'personal'},
     {application:{...app,path:'elsewhere'}},{application:{...app,commit:target.commit}}])
     await assert.rejects(inspectHost({...pin,fixedAccess:{...fixedAccess,...other}},'fixed'));
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const successor={...source,commit:target.commit};
+    const old={...manifest,id:app.id,settings:[{key:'clientId',label:'ID'},{key:'clientSecret',label:'Secret',type:'secret' as const}]};
+    const retired=protectSettings({manifest:old,source},{manifest:{...next,id:app.id},source:successor},encrypt(client));
+    run('UPDATE plugins SET source=?,settings_enc=? WHERE id=?',JSON.stringify(successor),retired,app.id);
+    await assert.rejects(inspectHost(pin,'fixed'));
+    const archived={...app,archivedBy:successor.commit};
+    const use=(application:typeof archived)=>({...pin,fixedAccess:{...fixedAccess,application}});
+    for(const change of [{commit:'c'.repeat(40)},{archivedBy:source.commit},{path:'other'}])
+      await assert.rejects(inspectHost(use({...archived,...change}),'fixed'));
+    const review=await inspectHost(use(archived),'fixed');
+    assert(!JSON.stringify(review).includes('fixture-'));
+    await inspectHost(use(archived),'fixed',review.review);
+    const fields=hostFields({id,source:target,manifest:next});
+    const stored=decrypt(one('SELECT settings_enc FROM plugins WHERE id=?',id).settings_enc);
+    assert.deepEqual(fields.map(f=>stored[f.key]),[client.clientId,client.clientSecret]);
+  } finally {db.exec('ROLLBACK');}
   const preview=await inspectHost(pin,'fixed');
   assert(!JSON.stringify(preview).includes('fixture-'));
   db.exec('BEGIN IMMEDIATE');
