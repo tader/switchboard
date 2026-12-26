@@ -35,7 +35,12 @@ const publicOrigin=origin.refine(s=>s.startsWith('https://'))
 const hostScope=z.string().regex(/^[A-Za-z0-9._:/-]{1,128}$/)
 const hostApi=z.strictObject({
   identityOrigin:publicOrigin.optional(),
-  identityPath:exactPath,
+  identityPath:exactPath.optional(),
+  serviceAccount:z.strictObject({
+    tokenUrl:endpoint,
+    access:z.array(z.strictObject({scope:hostScope,readOnly:z.literal(true).optional()})).min(1).max(16)
+      .refine(items=>new Set(items.map(item=>item.scope)).size===items.length),
+  }).optional(),
   absolutePaths:z.literal(true).optional(),
   personalToken:z.literal(true).optional(),
   uploadOrigin:publicOrigin.optional(),
@@ -55,7 +60,9 @@ const hostApi=z.strictObject({
       new Set(o.access.map(a=>a.scope)).size===o.access.length && o.access.every(a=>!o.scopes.includes(a.scope)))) &&
     new Set([o.authorizeUrl,o.tokenUrl,o.deviceUrl]).size===3 &&
     (!o.defaults || o.defaults.every(scope=>o.scopes.includes(scope)))).optional(),
-}).refine(a=>a.personalToken || a.signIn)
+}).refine(a=>a.serviceAccount
+  ? !a.personalToken && !a.signIn && !a.identityPath && !a.identityOrigin && !a.uploadOrigin
+  : !!a.identityPath && !!(a.personalToken || a.signIn))
 const httpRule = z.strictObject({
   hostApi:hostApi.optional(),
   origin,
@@ -75,7 +82,8 @@ const httpRule = z.strictObject({
 })
   .refine(r=>!r.hostApi || (r.origin.startsWith('https://') && !r.local && !r.handler && !r.oauth && !r.bearer &&
     !r.sessionFrom && !r.shareWith && !r.query.length && r.methods.includes('GET') &&
-    (r.path==='/' || (!r.path.endsWith('/') && ((r.hostApi.identityOrigin && r.hostApi.identityOrigin!==r.origin) || r.hostApi.identityPath.startsWith(r.path+'/')))) &&
+    (r.path==='/' || (!r.path.endsWith('/') && (r.hostApi.serviceAccount || (r.hostApi.identityOrigin && r.hostApi.identityOrigin!==r.origin) || r.hostApi.identityPath?.startsWith(r.path+'/')))) &&
+    (!r.hostApi.serviceAccount || URL.parse(r.hostApi.serviceAccount.tokenUrl)?.origin!==r.origin) &&
     (!r.hostApi.signIn || ![r.origin,r.hostApi.uploadOrigin].includes(URL.parse(r.hostApi.signIn.tokenUrl)?.origin))))
   .refine(r=>r.handler==='request'
     ? r.origin.startsWith('https://') && !r.local && !r.bearer && !r.oauth && !r.sessionFrom && !r.shareWith &&

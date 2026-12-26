@@ -1,4 +1,4 @@
-import {createHash} from 'node:crypto'
+import {createHash, createPrivateKey, sign} from 'node:crypto'
 import YAML from 'yaml'
 import type {AuthMethod,ServiceDefinition,Field} from '../api.ts'
 import type {PluginRecord} from '../manager.ts'
@@ -15,6 +15,18 @@ import {onConnectionChange} from '../../connection-events.ts'
 type Rule=Extract<Grant,{type:'network.http'}>['rules'][number]
 const digest=(data:unknown)=>createHash('sha256').update(JSON.stringify(data)).digest('hex')
 const validToken=(s:unknown):s is string=>typeof s==='string' && /^[a-zA-Z0-9._~+/-]{1,16384}=*$/.test(s) && s.length<=16384
+
+export function serviceKey(key:Record<string,unknown>,subject:string,tokenUrl:string) {
+  const email=(value:unknown):value is string=>typeof value==='string' && /^[a-zA-Z0-9._+-]{1,128}@[a-zA-Z0-9.-]{1,128}$/.test(value)
+  if (!key || !email(key.client_email) || !email(subject) || (key.token_uri!==undefined && key.token_uri!==tokenUrl) ||
+      typeof key.private_key!=='string' || key.private_key.length>16384) throw forbidden('Invalid service account or token endpoint')
+  try {
+    const privateKey=createPrivateKey(key.private_key)
+    if (privateKey.asymmetricKeyType==='rsa' && (privateKey.asymmetricKeyDetails?.modulusLength??0)>=2048)
+      return {issuer:key.client_email,privateKey}
+  } catch { /* Do not expose key parser diagnostics. */ }
+  throw forbidden('Invalid RSA service account key')
+}
 
 export function hostFields(p:Pick<PluginRecord,'id'|'source'|'manifest'>):Field[] {
   const parsed=permissionSchema.safeParse(p.manifest.permissions)
@@ -34,6 +46,7 @@ export function hostFields(p:Pick<PluginRecord,'id'|'source'|'manifest'>):Field[
 export function checkApiTarget(rule:Rule,url:URL,method:string) {
   const api=rule.hostApi
   if (!api || url.username || url.password || url.href.includes('#') || url.protocol!=='https:' ||
+      [...url.searchParams.keys()].some(key=>/^(?:\$httpmethod|_method)$/i.test(key)) ||
       !rule.methods.some(m=>m===method) ||
       !(url.origin===rule.origin || (url.origin===api.uploadOrigin && method==='POST')) ||
       (rule.path!=='/' && (url.pathname!==rule.path && !url.pathname.startsWith(rule.path+'/') ||
@@ -69,7 +82,7 @@ export async function hostService(id:string,name:string,rule:Rule,source:string,
   const request=(url:string,method:string,signal:AbortSignal,extra:Record<string,string>,body?:string|Uint8Array|URLSearchParams|null,upload?:Upload)=>
     send([{type:'network.connect'}],url,signal,method,body,undefined,undefined,!!upload,upload,undefined,{...headers,...extra},true)
   const account=async(token:string)=>{
-    if (!validToken(token)) throw forbidden('Invalid API credential')
+    if (!api.identityPath || !validToken(token)) throw forbidden('Invalid API credential')
     const response=await request((api.identityOrigin??rule.origin)+api.identityPath,'GET',deadline(),{authorization:'Bearer '+token})
     if (!response.ok) {await response.body?.cancel();throw forbidden('Account check rejected')}
     const text=await limitedText(response,256*1024)
@@ -109,6 +122,52 @@ export async function hostService(id:string,name:string,rule:Rule,source:string,
       req.headers.set('authorization','Bearer '+conn.credentials.token)
     },
   })
+  const delegated=api.serviceAccount
+  if (delegated) for (const [index,option] of delegated.access.entries()) {
+    const exchange=async(key:Record<string,unknown>,subject:string)=>{
+      lifetime.throwIfAborted()
+      const {issuer,privateKey}=serviceKey(key,subject,delegated.tokenUrl)
+      const now=Math.floor(Date.now()/1000)
+      const encode=(data:object)=>Buffer.from(JSON.stringify(data)).toString('base64url')
+      const claims={iss:issuer,sub:subject,scope:option.scope,aud:delegated.tokenUrl,iat:now,exp:now+3600}
+      const content=encode({alg:'RS256',typ:'JWT'})+'.'+encode(claims)
+      const assertion=content+'.'+sign('RSA-SHA256',Buffer.from(content),privateKey).toString('base64url')
+      const response=await request(delegated.tokenUrl,'POST',deadline(),{'content-type':'application/x-www-form-urlencoded'},
+        new URLSearchParams({grant_type:'urn:ietf:params:oauth:grant-type:jwt-bearer',assertion}))
+      if (!response.ok) {await response.body?.cancel();throw forbidden('Service account delegation rejected')}
+      let data
+      try {data=JSON.parse(await limitedText(response,65536))} catch {throw forbidden('Invalid service token response')}
+      lifetime.throwIfAborted()
+      if (!validToken(data?.access_token) || data.access_token===assertion ||
+          (data.scope!==undefined && data.scope!==option.scope) ||
+          (data.token_type!==undefined && String(data.token_type).toLowerCase()!=='bearer') ||
+          !Number.isSafeInteger(data.expires_in) || data.expires_in<=0) throw forbidden('Invalid service token')
+      return {key,accessToken:data.access_token,expiresAt:(now+Math.min(3600,data.expires_in))*1000}
+    }
+    add({
+      id:'service-account-'+index,name:(option.readOnly?'Read only · ':'Service account · ')+option.scope,
+      fields:[{key:'key',label:'Service account JSON key',type:'secret',required:true},
+        {key:'subject',label:'Act as',required:true}],
+      async connect({config}) {
+        let input
+        try {input=JSON.parse(config.key)} catch {throw forbidden('Invalid service account key')}
+        if (input?.type!=='service_account') throw forbidden('Invalid service account key')
+        const {client_email,private_key,token_uri}=input
+        const subject=config.subject
+        const credentials=await exchange({client_email,private_key,token_uri},subject)
+        return {credentials,config:{subject},account:{id:client_email+':'+subject,label:subject}}
+      },
+      async authorize(req,conn,opts) {
+        const {subject}=conn.config
+        const {key,expiresAt,accessToken}=conn.credentials
+        if (!key || conn.account?.id!==key.client_email+':'+subject) throw forbidden('Reconnect this account')
+        const credentials=opts.force || !validToken(accessToken) || !(expiresAt>Date.now()+60000)
+          ? await exchange(key,subject) : undefined
+        req.headers.set('authorization','Bearer '+(credentials?.accessToken ?? accessToken))
+        return credentials ? {credentials} : undefined
+      }
+    },option.readOnly)
+  }
   const auth=api.signIn
   if (auth) {
     const {authorizationCode,clientCredentials,deviceCode}=await import('../../../plugins/oauth2/index.ts')

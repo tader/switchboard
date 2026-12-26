@@ -29,7 +29,7 @@ test('host API rules require dedicated grants, reviewed endpoints and matching p
   const d=declaration()
   assert.equal(permissionSchema.safeParse({...d,required:[...d.required,{type:'network.connect'}]}).success,false)
   const r=rule()
-  for(const url of [origin+'/v11',origin+'/v1/%252f',origin+'/v1/../admin',origin+'/v1#x',issuer+'/v1',uploadOrigin+'/v1','https://user@api.example.org/v1'])
+  for(const url of [origin+'/v1?%24httpMethod=POST',origin+'/v1?_METHOD=DELETE',origin+'/v11',origin+'/v1/%252f',origin+'/v1/../admin',origin+'/v1#x',issuer+'/v1',uploadOrigin+'/v1','https://user@api.example.org/v1'])
     assert.throws(()=>checkApiTarget(r,new URL(url),'GET'))
   checkApiTarget(r,new URL(uploadOrigin+'/v1/file'),'POST')
   assert.throws(()=>checkApiTarget(r,new URL(origin+'/v1'),'DELETE'))
@@ -154,4 +154,54 @@ test('fixed access choices bind account lookup, returned scopes, refresh and wri
   await read.authorize(request,conn,{force:true})
   assert.equal(request.headers.get('authorization'),'Bearer access')
   assert.throws(()=>checkApiTarget(r,new URL(identityOrigin+'/subject'),'GET'))
+})
+
+test('delegated sign-in pins issuer, subject, scope and endpoint and keeps signing material in the host',async()=>{
+  const {generateKeyPairSync,verify}=await import('node:crypto')
+  const {privateKey,publicKey}=generateKeyPairSync('rsa',{modulusLength:2048})
+  const key={type:'service_account',client_email:'app@example.org',private_key:privateKey.export({format:'pem',type:'pkcs8'}),token_uri:issuer+'/token'}
+  const subject='user@example.org'
+  const serviceAccount={tokenUrl:key.token_uri,access:[{scope:'read',readOnly:true},{scope:'write'}]}
+  for(const invalid of [{...api,serviceAccount},{serviceAccount:{...serviceAccount,tokenUrl:origin+'/token'}},
+    {serviceAccount:{...serviceAccount,access:[{scope:'one'},{scope:'one'}]}},{}])
+    assert.equal(permissionSchema.safeParse(declaration({hostApi:invalid})).success,false)
+  let calls=0
+  let scope='read'
+  const send:typeof approvedRequest=async(_,url,_signal,method,body)=>{
+    calls++
+    assert.equal(url,key.token_uri)
+    assert.equal(method,'POST')
+    assert(body instanceof URLSearchParams)
+    assert.equal(body.get('grant_type'),'urn:ietf:params:oauth:grant-type:jwt-bearer')
+    const [header,data,sig]=body.get('assertion')!.split('.')
+    assert(verify('RSA-SHA256',Buffer.from(header+'.'+data),publicKey,Buffer.from(sig,'base64url')))
+    const claims=JSON.parse(Buffer.from(data,'base64url').toString())
+    assert.deepEqual(claims,{iss:key.client_email,sub:subject,scope:'read',aud:url,iat:claims.iat,exp:claims.iat+3600})
+    return Response.json({access_token:'sample-'+calls,expires_in:3600,scope})
+  }
+  const {service}=await hostService('demo','Demo',rule({hostApi:{serviceAccount}}),'source',signal,undefined,undefined,send)
+  const [read,write]=service.authMethods
+  const connect=(input:object)=>read.connect({config:{key:JSON.stringify(input),subject}} as any)
+  for(const invalid of [{...key,token_uri:'https://other.example.org/token'},{...key,private_key:'invalid'}])
+    await assert.rejects(async()=>connect(invalid))
+  assert.equal(calls,0)
+  const result=await connect(key) as any
+  assert.deepEqual(result.config,{subject})
+  assert.equal(read.token,undefined)
+  const conn={...result,methodId:read.id}
+  const headers=new Headers()
+  const request={url:new URL(origin+'/v1/items'),method:'GET',headers}
+  const use=async(method=read,connection=conn,force=false)=>method.authorize(request as any,connection,{force} as any)
+  await use()
+  assert.equal(headers.get('authorization'),'Bearer sample-1')
+  await assert.rejects(use(write))
+  await assert.rejects(use(read,{...conn,config:{subject:'other@example.org'}}))
+  request.method='POST'
+  await assert.rejects(use(),/Read-only/)
+  assert.equal(calls,1)
+  request.method='GET'
+  await use(read,conn,true)
+  assert.equal(headers.get('authorization'),'Bearer sample-2')
+  scope='write'
+  await assert.rejects(use(read,conn,true),/Invalid service token/)
 })

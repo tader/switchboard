@@ -401,7 +401,8 @@ export interface CommunityPlugin {
 }
 export interface PluginCatalog { schemaVersion: 1; plugins: CommunityPlugin[]; sources?: CatalogSource[]; warnings?: string[] }
 export interface HostApi {
-  identityPath:string
+  identityPath?:string
+  serviceAccount?:{tokenUrl:string;access:{scope:string;readOnly?:true}[]}
   identityOrigin?:string
   absolutePaths?:true
   personalToken?:true

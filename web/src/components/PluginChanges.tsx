@@ -118,7 +118,12 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
         {rule.hostApi && <div className="mt-2 space-y-3">
           <div className="space-y-1">Switchboard sends credentials to this path and all paths below it, with any query. The plugin cannot read credentials or responses.</div>
           <div className="space-y-1">
-            <p><strong>Account check</strong> <code className="block">{rule.hostApi.identityOrigin ?? rule.origin}{rule.hostApi.identityPath}</code></p>
+            {rule.hostApi.identityPath && <p><strong>Account check</strong> <code className="block">{rule.hostApi.identityOrigin ?? rule.origin}{rule.hostApi.identityPath}</code></p>}
+            {rule.hostApi.serviceAccount && <>
+              <p><strong>Delegated service account</strong> Switchboard signs requests for the selected user with your private key. The key stays on this instance.</p>
+              <p>Signed assertions go to <code className="block">{rule.hostApi.serviceAccount.tokenUrl}</code></p>
+              {rule.hostApi.serviceAccount.access.map(a=><p key={a.scope}>{a.readOnly?'Read only':'Read and write'} · <code>{a.scope}</code></p>)}
+            </>}
             {rule.hostApi.personalToken && <p>Accept personal API tokens for this service.</p>}
             {rule.hostApi.uploadOrigin && <p><strong>Authenticated POST uploads</strong> <code className="block">{rule.hostApi.uploadOrigin}{rule.path}</code></p>}
             {rule.hostApi.reference && <p><strong>API reference without credentials</strong> <code className="block">{rule.hostApi.reference.url}</code></p>}

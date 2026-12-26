@@ -144,7 +144,9 @@ Use a single required `network.http` rule with `hostApi` when clients need many 
 
 Approval covers the listed methods on that exact path and all descendants, with any query. A path of `/` covers the entire API. Switchboard rejects local destinations and returns redirects to the caller. An optional `uploadOrigin` enables authenticated POST requests on the same path range at a second HTTPS origin. A `reference` with a fixed HTTPS `url` and `format` of `json`, `yaml` or `redoc` loads public API documentation without credentials. If client paths and operation paths already include the approved prefix, set `absolutePaths` to true.
 
-Use `personalToken`, `signIn` or both. The account GET must return a stable `id` or `sub`. For OAuth, configure the client ID in plugin settings and register the displayed callback URL. Confidential clients also require a client secret. Authorization code sign-in uses PKCE unless the reviewed manifest explicitly disables it. Browser navigation is outside the network filter. A device endpoint enables code entry and `clientCredentials` enables application access with a client secret. Only choose scopes shown during review.
+For delegated service accounts, set `hostApi.serviceAccount` to an object containing an exact HTTPS `tokenUrl` on a separate origin and an `access` list such as `[{"scope":"notes.read","readOnly":true},{"scope":"notes.edit"}]`. Omit the identity endpoint and other authentication options. Switchboard signs an RS256 assertion for the selected subject and scope. The JSON key must contain `type` set to `service_account`, `client_email` and an RSA `private_key` of at least 2048 bits. If supplied, `token_uri` must match the reviewed endpoint. Verify the destination before pasting a key. The server stores the key encrypted and sends only the signed assertion to the token endpoint.
+
+For interactive access, use `personalToken`, `signIn` or both. The account GET must return a stable `id` or `sub`. For OAuth, configure the client ID in plugin settings and register the displayed callback URL. Confidential clients also require a client secret. Authorization code sign-in uses PKCE unless the reviewed manifest explicitly disables it. Browser navigation is outside the network filter. A device endpoint enables code entry and `clientCredentials` enables application access with a client secret. Only choose scopes shown during review.
 
 To check the account on a separate server, declare an exact HTTPS `identityOrigin`. The host sends the bearer token there only for the account GET. This does not grant clients access to that origin. Verify both the login and token origins before entering client settings.
 
@@ -490,6 +492,8 @@ For an independent HTTP connection moving to host-managed authentication, use an
 4. Restart the instance. Check a read-only request and any saved calls using the connection. A provider can still require a fresh sign-in if a token expired or was revoked.
 
 The command keeps the connection ID and stored tokens. Shared credentials, browser profiles, active sign-in flows and connections with separate policy grants need individual review. If the check fails, keep the backup and old connection. Do not edit the database to force a match.
+
+For delegated connections use `"methods":["service-account"]` only after verifying that each previous access level corresponds to the same scope in the new declaration. The tool matches `readonly` or `full` to one unambiguous choice and verifies the stored subject and issuer. It cannot infer previous scopes from a private key. Compare the selected scope and token URL in the preview with the previous configuration.
 
 #### Transfer a sign-in to an isolated worker
 

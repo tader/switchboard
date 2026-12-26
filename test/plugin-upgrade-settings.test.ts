@@ -205,3 +205,66 @@ test('worker migration binds a single approved secret, preserves guests and leav
       {user:'u2',connection:'member',values}),/Review changed permissions/);
   } finally {await replacement.dispose?.();}
 });
+
+test('delegated account migration keeps the original key, identity and access level', async () => {
+  const { mkdirSync,writeFileSync }=await import('node:fs');
+  const { generateKeyPairSync }=await import('node:crypto');
+  const { db }=await import('../server/db.ts');
+  const { inspectHost }=await import('../server/plugins/migrate-host.ts');
+  const { connectionStamp }=await import('../server/plugins/upgrade-settings.ts');
+  const { approve,isolatedPackage,saveDecision }=await import('../server/plugins/sandbox/approval.ts');
+  const { isolatedInstance }=await import('../server/plugins/sandbox/instance.ts');
+  const id='delegation', dir=join(root,'plugins',id);
+  mkdirSync(dir,{recursive:true});
+  const tokenUrl='https://auth.example.org/token';
+  const access=[{scope:'read',readOnly:true},{scope:'edit'}];
+  const permissions={version:1,required:[{type:'network.http',rules:[{
+    origin:'https://api.example.org',path:'/v1',methods:['GET','POST'],hostApi:{serviceAccount:{tokenUrl,access}}
+  }]}]};
+  const next={id,name:'Delegation',version:'2.0.0',permissions} as PluginManifest;
+  const target={...source,commit:'b'.repeat(40)};
+  writeFileSync(join(dir,'plugin.json'),JSON.stringify(next));
+  writeFileSync(join(dir,'index.ts'),"export default ()=>({name:'Delegation'})");
+  const pin={id,repo:source.repo,path:source.path,from:source.commit,to:target.commit,methods:['service-account'],permissions};
+  run("INSERT INTO users(id,username,created_at) VALUES('delegator','delegator',1)");
+  const subject='user@example.org';
+  const key={client_email:'app@example.org',private_key:generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({format:'pem',type:'pkcs8'}),token_uri:tokenUrl};
+  const get=(cid:string)=>one('SELECT * FROM connections WHERE id=?',cid);
+  const levels=['readonly','full','unknown','wrong-issuer','wrong-endpoint'];
+  for(const level of levels){
+    const credentials=encrypt({key:{...key,token_uri:level==='wrong-endpoint'?'https://other.example.org/token':tokenUrl},
+      accessToken:'example-access',expiresAt:Date.now()+3600000});
+    run(`INSERT INTO connections(id,user_id,service_id,method_id,name,account_id,account_label,config_enc,credentials_enc,created_at,updated_at)
+      VALUES(?,'delegator',?,'service-account',?,?,?,?,?,1,1)`,level,id,level,
+      level==='wrong-issuer'?'other':key.client_email+':'+subject,subject,
+      encrypt({subject,access:level.startsWith('wrong')?'full':level}),credentials);
+  }
+  const settings=protectSettings({...before,manifest:{...manifest,id}},{manifest:next,source:target},null,
+    levels.map(level=>connectionStamp(get(level))));
+  run('INSERT INTO plugins(id,source,settings_enc) VALUES(?,?,?)',id,JSON.stringify(target),settings);
+  saveDecision(id,approve(isolatedPackage(dir,next,target),'admin',[]));
+  for (const level of levels.slice(2)) await assert.rejects(inspectHost(pin,level));
+  const instance=await isolatedInstance({id,manifest:next,source:target,dir,enabled:true,
+    origin:'installed',overridesBuiltin:false,services:[],logs:[],status:'active'});
+  try {
+    for(const level of levels.slice(0,2)){
+      const old=get(level);
+      const review=await inspectHost(pin,level);
+      assert.doesNotMatch(JSON.stringify(review),/PRIVATE KEY|example-access/);
+      db.exec('BEGIN IMMEDIATE');
+      try {await inspectHost(pin,level,review.review);db.exec('COMMIT');}
+      finally {if(db.isTransaction)db.exec('ROLLBACK');}
+      const row=get(level);
+      assert.equal(row.credentials_enc,old.credentials_enc);
+      assert.equal(row.binding_revision,old.binding_revision);
+      const method=instance.services![0].authMethods.find(m=>m.id===row.method_id)!;
+      const conn={methodId:row.method_id,config:decrypt(row.config_enc),credentials:decrypt(row.credentials_enc),account:{id:row.account_id}};
+      const headers=new Headers();
+      const use=async (verb:string)=>method.authorize({url:new URL('https://api.example.org/v1/items'),headers,method:verb} as any,conn as any,{force:false} as any);
+      await use('GET');
+      assert.equal(headers.get('authorization'),'Bearer example-access');
+      if(level==='readonly')await assert.rejects(use('POST'),/Read-only/);
+      else await use('POST');
+    }
+  } finally {await instance.dispose?.();}
+});
