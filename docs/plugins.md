@@ -397,6 +397,15 @@ Use only same-origin `network.http` request rules with `incoming` and `viaBrowse
 
 The worker receives `linked.origin`, `linked.account.id` and `linked.operation.page` and uses relative paths in `ctx.http.fetch`. It cannot set headers, follow redirects or control the browser. Review endpoints carefully because the plugin can read successful responses. A change to the operation settings or effective routes invalidates the old connection boundary.
 
+#### Administrator-installed page projections
+
+An operation browser can declare one optional `projection` inside its operation settings with a `name`, a pinned `sha256`, a `query` object containing one literal `{id}` placeholder and an `assets` array of exact local script paths and hashes. The host opens the same operation page with these query parameters and verifies the account again. Extra scripts can only come from independently installed files. They are never downloaded by the page.
+
+Use only code you trust to see the page data. Review the projection function and every script separately before placing them under `isolated-private/projection-<key>/` as `<sha256>.js`, one regular file per hash. Compute the key using `projectionKey(origin, operation)` in `server/plugins/sandbox/projection.ts` with the exact approved operation settings. Changes to the origin or operation require new provisioning.
+
+The worker uses a local GET to `/.projection/<name>/<id>` to read a model. The projection function receives `{stage, id, origin, payload}`. The read stage returns an object. For changes, add `projectForm: true` to an approved `viaBrowser` form POST with a specific incoming POST path. A single local POST with `{values}` to the same projection invokes the build stage. Its result has a worker-visible `value` object and an ordered `forms` array. The host checks each subsequent POST against the exact `path` and URL-encoded `body` from that array. The confirm stage receives the server response text and returns `{confirmed: true}` for a verified response. A failed verification blocks the remaining steps.
+
+
 ### Sharing one browser session endpoint
 
 On the browser service, add `"shareWith": "reader"` to a GET rule on the sign-in origin. On the receiving service, use `"sessionFrom": "login"` on the same rule. Replace `reader` and `login` with the receiving and signing-in plugin IDs. Both rules must use the same HTTPS origin, exact path and network zone. Omit query parameters, bearer tokens and handler scopes. The receiving plugin can declare only this single required rule and no optional features.

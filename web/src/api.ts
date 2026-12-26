@@ -440,6 +440,7 @@ export interface HostApi {
 export type BrowserQuery={cookies:string[];path:string;probe:Record<string,string|number|boolean>;result:string}
 export type QueryFields=Record<string,string|number|boolean|{text:number}|{digits:true;prefix?:string;suffix?:string}>
 export interface BrowserOperation {
+  projection?:{name:string;sha256:string;query:Record<string,string>;assets:{path:string;sha256:string}[]};
   page:string; cookies:string[]; localStorage?:string[]; subject:string[];
   identity:{path:string; id:string; label:string[]; reject?:{field:string; value:string}};
   headers:{name:string; fields:string[]; path?:string}[];
@@ -448,7 +449,7 @@ export interface PluginGrant {
   formLogin?:{origin:string;issuer:string;relay?:string;sessionCookie:string;sessionCheck:{path:string;extraCookies?:string[]}};
   complete?:string; oidc?:{issuer:string;clientIds:string[];secret:string}; sessionQuery?:BrowserQuery; operation?:BrowserOperation; sessionCheck?:{path:string;cookiePath:string;extraCookies?:string[]}; sessionCookie?:string; background?:boolean; workflow?:{base:string}; fixedCommand?:true; bridge?:{account?:true}; name?:string; root?:string; listing?:true; clientCreate?:true; clientModify?:true; contractOnly?:true; mode?:string; repository?:string; start?:string; actions?:string[];
   type: string;
-  rules?: { origin: string; profile?:IsolatedProfile; adapter?:AuthAdapter; adapterRoute?:"exact"|"prefix"; hostApi?:HostApi; headers?:string[]; incoming?:string[]; maxPosts?:number; queryBody?:QueryFields; viaBrowser?:{incomingPath?:string;singleItem?:{key:string;value:string}}; form?:true; xml?:true; navigation?:unknown[]; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; sessionFrom?: string; shareWith?: string; duplex?: true; handler?: string; bearer?: string; path: string; methods: string[]; query: string[]; local: boolean }[];
+  rules?: { origin: string; profile?:IsolatedProfile; adapter?:AuthAdapter; adapterRoute?:"exact"|"prefix"; hostApi?:HostApi; headers?:string[]; incoming?:string[]; maxPosts?:number; queryBody?:QueryFields; viaBrowser?:{projectForm?:true;incomingPath?:string;singleItem?:{key:string;value:string}}; form?:true; xml?:true; navigation?:unknown[]; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; sessionFrom?: string; shareWith?: string; duplex?: true; handler?: string; bearer?: string; path: string; methods: string[]; query: string[]; local: boolean }[];
 }
 export interface PluginPlan {
   planId: string;

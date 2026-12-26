@@ -18,10 +18,10 @@ test('review renders distinct browser, program, API and unrestricted warnings', 
   assert.match(browser, /Redirects and page resources.*local network.*localhost/);
   assert.doesNotMatch(browser, /server account/);
   const operation = render({ type:'browser', mode:'interactive', start:'https://example.invalid/login',
-    operation:{ page:'/dashboard', cookies:['sid'], localStorage:['selection'], subject:['viewer.id'],
+    operation:{ projection:{name:'example',query:{record:'{id}'},sha256:'b'.repeat(64),assets:[{path:'/asset.js',sha256:'c'.repeat(64)}]},page:'/dashboard', cookies:['sid'], localStorage:['selection'], subject:['viewer.id'],
       identity:{path:'/members/{subject}',id:'member.id',label:['member.name']},
       headers:[{name:'x-check',fields:['request.check']}] } });
-  for (const phrase of ['temporary browser','/dashboard','sid','selection','viewer.id','/members/{subject}','x-check','request.check'])
+  for (const phrase of ['Read form example','separate page script','/asset.js','temporary browser','/dashboard','sid','selection','viewer.id','/members/{subject}','x-check','request.check'])
     assert.ok(operation.includes(phrase),phrase);
   const route=render({type:'network.http',rules:[{origin:'https://example.invalid',path:'/change',
     incoming:['POST'],handler:'request',methods:['PATCH'],query:[],viaBrowser:{incomingPath:'/commit/{uuid}'}}]});

@@ -22,7 +22,18 @@ const checkPath=z.string().max(2048).refine(raw=>{
 })
 const names=z.array(z.string().regex(/^[A-Za-z0-9_.-]{1,128}$/)).min(1).max(24)
   .refine(names=>new Set(names).size===names.length)
+const digest=z.string().regex(/^[a-f0-9]{64}$/)
+const projection=z.strictObject({
+  name:z.string().regex(/^[a-z][a-z0-9-]{0,40}$/),
+  sha256:digest,
+  query:z.record(key,z.string().regex(/^(?:[a-zA-Z0-9_-]{1,128}|\{id\})$/))
+    .refine(fields=>Object.keys(fields).length<=8 && Object.keys(fields).every(k=>k.toLowerCase()!=='_method') &&
+      Object.values(fields).filter(v=>v==='{id}').length===1),
+  assets:z.array(z.strictObject({path:exact,sha256:digest})).max(12)
+    .refine(items=>new Set(items.map(item=>item.path)).size===items.length),
+})
 export const operationPolicy=z.strictObject({
+  projection:projection.optional(),
   page:exact, cookies:names, localStorage:names.optional(),
   subject:fields,
   identity:z.strictObject({
@@ -37,6 +48,7 @@ export const operationPolicy=z.strictObject({
 export type BrowserOperation=z.output<typeof operationPolicy>
 
 export const viaBrowser=z.strictObject({
+  projectForm:z.literal(true).optional(),
   incomingPath:z.string().max(1024).refine(path=>exact.safeParse(path.replace('{uuid}','id')).success &&
     (!path.includes('{') || path.split('/').includes('{uuid}'))).optional(),
   singleItem:z.strictObject({key,value:z.string().regex(/^[A-Za-z0-9_-]{1,128}$/)}).optional(),

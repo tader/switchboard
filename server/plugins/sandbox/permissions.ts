@@ -129,6 +129,8 @@ const httpRule = z.strictObject({
   .refine(r=>!r.queryBody || (r.handler==='request' && !!r.incoming && !r.headers && !r.viaBrowser &&
     !r.shareWith && !r.sessionFrom && !r.query.length && !r.form &&
     r.methods.length===1 && r.methods[0]==='POST' && r.incoming.every(m=>m==='GET'||m==='POST')))
+  .refine(r=>!r.viaBrowser?.projectForm || (r.form && r.methods.length===1 && r.methods[0]==='POST' &&
+    r.incoming?.length===1 && r.incoming[0]==='POST' && !!r.viaBrowser.incomingPath))
   .refine(r=>!r.viaBrowser || (r.handler==='request' && !!r.incoming && !r.headers && !r.shareWith &&
     !r.sessionFrom && !r.query.some(k=>k.toLowerCase()==='_method') &&
     (r.methods.every(m=>m==='GET') || (!!r.viaBrowser.incomingPath &&
@@ -289,7 +291,7 @@ export const permissionSchema = z.strictObject({
       if (!operation || operation.type!=='browser' || operation.mode!=='interactive' ||
           !value.required.some(g=>g.type==='network.http')) return false
       return all.every(g=>g.type==='storage'||g.type==='network.http'||g===operation) &&
-        rules.every(r=>!!r.viaBrowser && r.origin===new URL(operation.start).origin)
+        rules.every(r=>!!r.viaBrowser && (!r.viaBrowser.projectForm || !!operation.operation?.projection) && r.origin===new URL(operation.start).origin)
     }
     if (all.some(g=>g.type==='browser' && g.sessionCheck && (!rules.length ||
       rules.some(r=>!r.shareWith || r.handler!=='request' || r.origin!==new URL(g.start).origin ||
