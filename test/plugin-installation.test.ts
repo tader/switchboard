@@ -15,7 +15,7 @@ process.env.SWITCHBOARD_WATCH_PLUGINS = 'false';
 fs.mkdirSync(process.env.SWITCHBOARD_DATA_DIR, { recursive: true });
 const realFetch = globalThis.fetch;
 const catalogUrl = 'https://api.github.com/repos/tader/switchboard-plugins/contents/plugins.json?ref=main';
-interface Fixture { id: string; version?: string; dependencies?: string[]; dependencyVersions?: Record<string, string>; broken?: boolean; atRoot?: boolean; connectionPolicyUpgrade?: PluginManifest['connectionPolicyUpgrade'] }
+interface Fixture { id: string; settings?: PluginManifest['settings']; version?: string; dependencies?: string[]; dependencyVersions?: Record<string, string>; broken?: boolean; atRoot?: boolean; connectionPolicyUpgrade?: PluginManifest['connectionPolicyUpgrade'] }
 interface Release { tag_name: string; published_at: string; draft?: boolean; prerelease?: boolean }
 interface Repo { latest?: string; releases: Release[]; refs: Map<string, string>; files: Map<string, Buffer>; allowed?: string[]; redirect?: string }
 const repos = new Map<string, Repo>();
@@ -36,7 +36,7 @@ async function fixture(repo: string, fixtures: Fixture[], ref = 'HEAD', allowed?
   for (const p of fixtures) {
     const dir = p.atRoot ? root : path.join(root, 'plugins', p.id);
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, 'plugin.json'), JSON.stringify({ id: p.id, name: p.id, version: p.version ?? '1.0.0', dependencies: p.dependencies, dependencyVersions: p.dependencyVersions, connectionPolicyUpgrade: p.connectionPolicyUpgrade }));
+    fs.writeFileSync(path.join(dir, 'plugin.json'), JSON.stringify({ id: p.id, name: p.id, settings: p.settings, version: p.version ?? '1.0.0', dependencies: p.dependencies, dependencyVersions: p.dependencyVersions, connectionPolicyUpgrade: p.connectionPolicyUpgrade }));
     fs.writeFileSync(path.join(dir, 'index.ts'), p.broken ? 'export default () => { throw new Error("fixture activation failure"); };' : 'export default () => ({ exports: { value: 1 } });');
   }
   const out = path.join(tmp, `${sha}.tgz`);
@@ -806,4 +806,35 @@ test('one update check shares release pages and stops retrying exhausted credent
     catalogResponse = undefined;
     assert.equal((await gh.checkUpdates({ user: bob })).find(r => r.id === 'page-one')?.latest, sha);
   } finally { catalogResponse = undefined; }
+});
+
+test('settings changes require a preview, isolate retired secrets and roll back failed activation', async () => {
+  const gh = await import('../server/plugins/github.ts');
+  const { plugins } = await import('../server/plugins/manager.ts');
+  const { one } = await import('../server/db.ts');
+  const { decrypt } = await import('../server/crypto.ts');
+  const { recoveryKey } = await import('../server/plugins/upgrade-settings.ts');
+  const id = 'upgrade-settings';
+  const repo = 'owner/' + id;
+  const field = { key: 'secretValue', label: 'Value' };
+  const ctx = { user: alice };
+  await fixture(repo, [{ id, settings: [{ ...field, type: 'secret' }] }]);
+  await installReviewed({repo}, ctx);
+  await plugins.saveSettings(id, { secretValue: 'sample-private' });
+  const read = () => one('SELECT settings_enc FROM plugins WHERE id=?', id).settings_enc;
+  const initial = read();
+  for (const broken of [true, false]) {
+    await fixture(repo, [{ id, settings: [field], broken, version: '2.0.0' }]);
+    const preview = await gh.previewUpdates([{id}], ctx);
+    assert.equal(preview.requiresReview, true);
+    assert.match(preview.changes[0].upgradeNotice!, /sign-ins/);
+    assert(!JSON.stringify(preview).includes('sample-private'));
+    await assert.rejects(gh.update(id, {}, ctx), /Review/);
+    if (broken) {
+      await assert.rejects(gh.applyPlan(preview.planId, ctx), /activation failure/);
+      assert.equal(read(), initial);
+    } else await gh.applyPlan(preview.planId, ctx);
+  }
+  assert.deepEqual(plugins.settingsForAdmin(id).values, {});
+  assert.equal(decrypt(read())[recoveryKey][0].values.secretValue, 'sample-private');
 });

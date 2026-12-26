@@ -94,7 +94,10 @@ test('background programs require both approvals and stop on connection change o
   const entry={plugin:'sample',source:'manual',user:'one',name:'worker',repository:'example/tool',action:'listen',args,path,
     sha256:createHash('sha256').update(readFileSync(path)).digest('hex'),allowUnrestrictedProcess:true}
   const configure=(background:boolean)=>writeFileSync(join(data,'isolated-private','plugin-resources.json'),JSON.stringify({programs:[{...entry,background}]}))
-  const invoke=(op:string,background=true,connection='a')=>runIsolated({source:"export default ctx=>ctx.program."+op+"('worker','listen')",
+  const invoke=(op:string,background=true,connection='a',denied?:(kind:string)=>void)=>runIsolated({denied,source:"export default ctx=>ctx.program."+op+"('worker','listen')",
+    // Windows verifies and copies the full Node executable before spawning it.
+    // Keep the separate deadlines for observing startup and revocation below.
+    timeoutMs:process.platform==='win32'?15000:undefined,
     resources:resources(data,'sample','manual',[{type:'program',name:'worker',repository:'example/tool',actions:['listen'],background}],'one',{},{manager,connection})})
   async function pid() {
     for(let i=0;i<100;i++){
@@ -103,11 +106,16 @@ test('background programs require both approvals and stop on connection change o
     }
     throw Error('Program did not start')
   }
+  const denied=async(op:string,background=true)=>{
+    const events:string[]=[]
+    await assert.rejects(invoke(op,background,'a',kind=>events.push(kind)),error=>error instanceof Error && error.name!=='TimeoutError')
+    assert.deepEqual(events,['program'])
+  }
   configure(false)
-  await assert.rejects(invoke('start'))
+  await denied('start')
   configure(true)
-  await assert.rejects(invoke('start',false))
-  await assert.rejects(invoke('run'))
+  await denied('start',false)
+  await denied('run')
   await invoke('start')
   const first=await pid()
   await invoke('start')
@@ -131,7 +139,7 @@ test('background programs require both approvals and stop on connection change o
   const second=await pid()
   await manager.dispose()
   assert.throws(()=>process.kill(second,0),{code:'ESRCH'})
-  await assert.rejects(invoke('start'))
+  await denied('start')
 })
 
 test('file mutation binds directory and original file even with concurrent writers',{skip:process.platform==='win32'},async t=>{
@@ -217,18 +225,26 @@ test('independently detached programs can outlive host revocation',async t=>{
   const {startProgram,stopProgram}=await import('../server/plugins/sandbox/program-process.ts')
   const {setTimeout:delay}=await import('node:timers/promises')
   const root=mkdtempSync(join(tmpdir(),'program-independent-'))
-  t.after(()=>rmSync(root,{recursive:true,force:true}))
+  t.after(()=>rmSync(root,{recursive:true,force:true,maxRetries:5,retryDelay:100}))
   // The independent fixture self-terminates even if the test is interrupted.
   const independent=`
     const fs=require('node:fs')
+    // Publish only complete markers, even when the reader runs between open and write.
+    function publish(name,value){
+      fs.writeFileSync(name+'.tmp',value)
+      fs.renameSync(name+'.tmp',name)
+    }
     const timer=setInterval(()=>{
       if(fs.existsSync('released')){
-        fs.writeFileSync('done','finished')
+        // Release the working directory before signalling that cleanup can start.
+        const done=require('node:path').resolve('done')
+        process.chdir('..')
+        publish(done,'finished')
         clearInterval(timer)
       }
     },25)
     setTimeout(()=>clearInterval(timer),5000).unref()
-    fs.writeFileSync('ready','waiting')
+    publish('ready','waiting')
   `
   const parent=`
     require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(independent)}],

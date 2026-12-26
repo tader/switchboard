@@ -286,6 +286,7 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
               if (v) next.set(c.id, []); else next.delete(c.id);
               setChoices(next);
             }}/>Allow unrestricted access for {c.name}</label>}</Alert>}
+          {c.upgradeNotice && <p className="mt-3 text-sm font-medium">{c.upgradeNotice}</p>}
           {c.connectionPolicyAdvisory && <Alert tone="amber" className="mt-3">{c.connectionPolicyAdvisory}</Alert>}
         </div>)}</div>
         {plan.affectedDependents.length > 0 && <p className="text-[13px] text-zinc-500">Also reloads: {plan.affectedDependents.join(', ')}.</p>}

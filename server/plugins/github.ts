@@ -1,3 +1,4 @@
+import { connectionStamp, protectSettings, upgradeNotice } from './upgrade-settings.ts';
 import { legacyPackage, unrestrictedDecision, approvals, approve, isolatedPackage, saveDecision, readDecision, type Decision } from './sandbox/approval.ts';
 import fs from 'node:fs';
 import { connectionPolicyAdvisory } from '../connection-policy-upgrades.ts';
@@ -5,7 +6,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { lt, rcompare, satisfies, valid } from 'semver';
 import { randomToken } from '../crypto.ts';
-import { now, one, run } from '../db.ts';
+import { all, now, one, run } from '../db.ts';
 import type { ContractSelector } from '../contracts/registry.ts';
 import { HttpError, badRequest } from '../http.ts';
 import type { ContractRequirement, PluginManifest } from './api.ts';
@@ -26,6 +27,7 @@ export interface PlanChange {
   approvalRequired?: boolean;
   features?: string[];
   connectionPolicyAdvisory?: string;
+  upgradeNotice?: string;
   contract?: { selector: ContractSelector; requires: ContractRequirement[] };
   id: string; name: string; fromVersion: string | null; version: string;
   action: 'install' | 'update'; dependency: boolean; source: GithubSource;
@@ -385,13 +387,14 @@ async function buildPlanNow(installations: { input: RepoRef; expectedId?: string
         }} : {}),
         ...(legacy ? {dependencies:legacy.dependencies,approvalRequired:!legacy.approved} : {}),
         ...(pkg ? { dependencies:pkg.dependencies, permissions:pkg.declaration, approvalRequired:pkg.review.requiresReview, features:pkg.review.candidate.features } : {}),
+        upgradeNotice: upgradeNotice(previous, c),
         source: c.source, connectionPolicyAdvisory: connectionPolicyAdvisory(previous?.manifest.version ?? null, c.manifest),
         ...(c.manifest.kind === 'contract' && selector ? { contract: {
           selector, requires: c.manifest.contractDependencies ?? [],
         } } : {}),
       };
     });
-    const view: PluginPlan = { planId: randomToken(24), expiresAt: now() + 10 * 60_000, changes, affectedDependents: [...affected].sort(), requiresReview: changes.some((c) => c.approvalRequired || (c.dependency && c.action === 'update') || c.connectionPolicyAdvisory) };
+    const view: PluginPlan = { planId: randomToken(24), expiresAt: now() + 10 * 60_000, changes, affectedDependents: [...affected].sort(), requiresReview: changes.some((c) => c.approvalRequired || (c.dependency && c.action === 'update') || c.connectionPolicyAdvisory || c.upgradeNotice) };
     // Bound retained previews; another tab can simply request a new one.
     for (const p of [...plans.values()].filter((p) => p.owner === owner(ctx)).slice(0, -9)) cleanup(p);
     if (plans.size >= 100) cleanup(plans.values().next().value!);
@@ -418,7 +421,15 @@ function place(c: Candidate) {
     fs.renameSync(staging, dest);
   } finally { fs.rmSync(staging, { recursive: true, force: true }); }
   upsertRow(id);
-  run('UPDATE plugins SET source = ?, installed_at = COALESCE(installed_at, ?), updated_at = ? WHERE id = ?', JSON.stringify(c.source), now(), now(), id);
+  const previous = plugins.plugins.get(id);
+  const settings = one('SELECT settings_enc FROM plugins WHERE id = ?', id).settings_enc;
+  const connections = previous && !previous.manifest.permissions && c.manifest.permissions && previous.source &&
+    previous.source.repo.toLowerCase() === c.source.repo.toLowerCase() && previous.source.path === c.source.path
+    ? all("SELECT * FROM connections WHERE service_id=? AND peer_id IS NULL AND credential_id IS NULL AND browser_profile_id IS NULL", id).map(connectionStamp)
+    : [];
+  const protectedSettings = previous ? protectSettings(previous, c, settings, connections)
+    : protectSettings({manifest: {id, name: id, version: 'unknown'}}, c, settings);
+  run('UPDATE plugins SET settings_enc = ?, source = ?, installed_at = COALESCE(installed_at, ?), updated_at = ? WHERE id = ?', protectedSettings, JSON.stringify(c.source), now(), now(), id);
 }
 
 async function applyPlanNow(planId: string, ctx: GithubContext, reload: (ids: string[]) => Promise<void>, decisions:unknown = []) {

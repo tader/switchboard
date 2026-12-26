@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { WebSocketServer } from 'ws';
-import type { AddressInfo } from 'node:net';
+import { createServer, type AddressInfo } from 'node:net';
+import { once } from 'node:events';
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'switchboard-ws-peer-'));
 const processes: ChildProcess[] = [];
@@ -29,7 +30,12 @@ async function waitFor(fn: () => any | Promise<any>) {
   while (Date.now() < deadline) { if (await fn()) return; await new Promise(resolve => setTimeout(resolve, 50)); }
   throw new Error('Timed out waiting for WebSocket peer');
 }
-async function launch(name: string, port: number) {
+async function launch(name: string, attempt = 1): Promise<Peer> {
+  const probe = createServer();
+  probe.listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const port = (probe.address() as AddressInfo).port;
+  await new Promise<void>(resolve => probe.close(() => resolve()));
   const dir = path.join(scratch, name);
   fs.mkdirSync(path.join(dir, 'plugins'), { recursive: true });
   fs.cpSync(path.join(import.meta.dirname, 'fixtures/websocket-plugin'), path.join(dir, 'plugins/websocket-test'), { recursive: true });
@@ -37,7 +43,19 @@ async function launch(name: string, port: number) {
   const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'test/support/fixture-main.ts'], { cwd: path.resolve(import.meta.dirname, '..'), env: { ...process.env,
     SWITCHBOARD_PORT: String(port), SWITCHBOARD_HOST: '127.0.0.1', SWITCHBOARD_PUBLIC_URL: `http://127.0.0.1:${port}`, SWITCHBOARD_DATA_DIR: dir, SWITCHBOARD_WATCH_PLUGINS: 'false' }, stdio: ['ignore', 'pipe', 'pipe'] });
   processes.push(child); child.stdout?.on('data', chunk => { output += chunk; }); child.stderr?.on('data', chunk => { output += chunk; });
-  await waitFor(() => output.includes('Switchboard listening'));
+  let closed = false;
+  child.once('close', () => { closed = true; });
+  await waitFor(() => closed || output.includes('Switchboard listening'));
+  if (closed) {
+    // A competing listener can still win the race between the probe and bind.
+    // Retry with fresh invitation state and never include the setup URL in errors.
+    if (attempt < 3 && output.includes('EADDRINUSE')) return launch(name + '-retry', attempt + 1);
+    throw Error('WebSocket peer exited during startup: ' + (child.signalCode ?? child.exitCode));
+  }
+  return connect(child, port, dir, output);
+}
+type Peer = Awaited<ReturnType<typeof connect>>;
+async function connect(child: ChildProcess, port: number, dir: string, output: string) {
   let cookie = '';
   const url = `http://127.0.0.1:${port}`;
   const request = async (method: string, pathname: string, body?: unknown, secret?: string) => {
@@ -45,17 +63,16 @@ async function launch(name: string, port: number) {
     if (response.headers.get('set-cookie')) cookie = response.headers.get('set-cookie')!.split(';')[0];
     return { status: response.status, data: await response.json() as any };
   };
-  const invitation = output.match(/\/invite#(\S+)/)?.[1]; assert.ok(invitation, output);
+  const invitation = output.match(/\/invite#(\S+)/)?.[1]; assert.ok(invitation);
   assert.equal((await request('POST', '/api/auth/invite', { token: invitation, password: 'test-password' })).status, 200);
   const user = (await request('GET', '/api/me')).data;
   return { request, user, url, dir, child };
 }
 test('WebSocket commands and leases forward across multiple peers; revocation and link loss release resources', async () => {
   await waitFor(() => upstream.address());
-  const port = 46000 + Math.floor(Math.random() * 900);
-  const origin = await launch('origin', port);
-  const middle = await launch('middle', port + 1000);
-  const gateway = await launch('gateway', port + 2000);
+  const origin = await launch('origin');
+  const middle = await launch('middle');
+  const gateway = await launch('gateway');
   async function pair(receiver: typeof origin, sender: typeof origin) {
     const accepted = await receiver.request('POST', '/api/admin/peers', { name: `Peer ${sender.url}`, ownerUserId: receiver.user.id });
     assert.equal(accepted.status, 201, JSON.stringify(accepted.data));
