@@ -173,7 +173,8 @@ async function openOperation(login:Login,raw:OperationState,signal:AbortSignal,e
     throw forbidden('Browser document rejected')
   }
   const html=await limitedText(doc,2*1024*1024)
-  const executable=await findBrowser()
+  // Use the system Chrome sandbox profile for disposable Linux sessions.
+  const executable=await findBrowser(undefined,process.platform==='linux'?'chrome':undefined)
   signal.throwIfAborted()
   const directory=await mkdtemp(join(tmpdir(),'operation-browser-'))
   let browser:CDP|undefined
