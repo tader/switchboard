@@ -28,7 +28,7 @@ test('profile bridge requires independent program, endpoint and owner approval a
   const program={type:'program',name:'local',actions:['read'],repository:source.repo,background:true,bridge:{gateway}}
   const write={...program,actions:['write']}
   const permissions={version:1,required:[program],optional:[{feature:'edit',reason:'Change records',grants:[write]}]}
-  for(const other of [{bridge:{account:true,gateway}},{bridge:{gateway:{...gateway,write:gateway.read}}},{background:false}])
+  for(const other of [{bridge:{pairing:['qr'],gateway}},{bridge:{account:true,gateway}},{bridge:{gateway:{...gateway,write:gateway.read}}},{background:false}])
     assert(!permissionSchema.safeParse({version:1,required:[{...program,...other}]}).success)
   const manifest={id,name:'Sample',version:'2.0.0',permissions} as PluginManifest
   mkdirSync(dir,{recursive:true})
@@ -39,8 +39,8 @@ test('profile bridge requires independent program, endpoint and owner approval a
   const user='u',tokens={one:'secret-key-for-tests'},profiles=[{id:'one',baseUrl:'https://example.invalid'}]
   const subject=sha256(JSON.stringify(profiles))
   run('INSERT INTO users(id,username,created_at) VALUES(?,?,1)',user,user)
-  run(`INSERT INTO connections(id,user_id,service_id,method_id,name,account_id,config_enc,credentials_enc,created_at,updated_at)
-    VALUES(?,?,'demo-service','old','example',?,?,?,1,1)`,id,user,subject,encrypt({profiles}),encrypt({tokens}))
+  run(`INSERT INTO connections(id,user_id,service_id,method_id,name,account_id,account_label,config_enc,credentials_enc,created_at,updated_at)
+    VALUES(?,?,'demo-service','old','example',?,'Example',?,?,1,1)`,id,user,subject,encrypt({profiles}),encrypt({tokens}))
   const read=()=>one('SELECT * FROM connections WHERE id=?',id)
   const original=read()
   const settings=protectSettings({source,manifest:{id,name:'Sample',version:'1.0.0'}},{manifest,source:target},null,[connectionStamp(original)])
@@ -91,6 +91,10 @@ test('profile bridge requires independent program, endpoint and owner approval a
   const service=instance.services![0],method=service.authMethods[0]
   assert.equal(service.id,'demo-service')
   assert.equal(row.method_id,method.id)
+  const {gatewayUpload}=await import('../server/plugins/sandbox/gateway-service.ts')
+  assert(gatewayUpload(service,'/records.edit'))
+  assert(!gatewayUpload(service,'/records.read'))
+  assert(!gatewayUpload(service,'/records.edit/other'))
   const dispatch=localDispatch.get(service)!
   const values=decrypt(row.config_enc)
   const invoke=(path='/records.read',body='{}',owner=user)=>dispatch(new URL('https://isolated.invalid'+path),
@@ -101,6 +105,7 @@ test('profile bridge requires independent program, endpoint and owner approval a
   bridgeOwners.set(args,user)
   const result=await method.connect(args)
   assert('credentials' in result)
+  assert.deepEqual(result.credentials.recovery,saved.recovery)
   Object.assign(values,result.config)
   await assert.rejects(invoke('/records.read','{}','other'))
   await assert.rejects(invoke('/other'))

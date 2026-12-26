@@ -1,3 +1,7 @@
+import { inspectWebApi, webTransition } from './migrate-web-api.ts';
+import { webBinding } from './sandbox/web-account.ts';
+import {peerConnection} from '../peers.ts';
+import {authorityBinding} from './sandbox/authority.ts';
 import { passwordLogin } from './sandbox/browser-password.ts';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
@@ -21,7 +25,7 @@ import { initKey, encrypt, decrypt, sha256 } from '../crypto.ts';
 import { lockInstance } from '../updates/instance-lock.ts';
 import { isolatedPackage } from './sandbox/approval.ts';
 import { browserBinding, formBinding, validCookie } from './sandbox/browser.ts';
-import { bindTenant, featureField, selectedGrants, workerBoundary } from './sandbox/permissions.ts';
+import { writeRoutes, bindTenant, featureField, selectedGrants, workerBoundary } from './sandbox/permissions.ts';
 import { hostFields, hostService, sameScopes, serviceKey } from './sandbox/host-api.ts';
 import { validateManifest } from './manager.ts';
 import { validateOperationState } from './sandbox/operation-browser.ts';
@@ -42,6 +46,11 @@ const sessionPin = z.strictObject({
   format: z.string().min(1).max(128),
 });
 const policy = z.union([
+  transition.extend({webApi:webTransition}),
+  transition.extend({webAccount:z.strictObject({
+    digest:sessionPin.shape.digest,method:name,format:sessionPin.shape.format,
+    identity:z.string().url(),issuer:z.string().url(),background:z.boolean(),
+  })}),
   transition.extend({operation:z.strictObject({
     digest:z.string().regex(/^[a-f0-9]{64}$/),method:name,origin:z.string().max(512),
     pageField:name,scopeField:name,subjectField:name,snapshot:z.string().regex(/^[a-f0-9]{64}$/),
@@ -72,6 +81,10 @@ const policy = z.union([
     providerDigest:sessionPin.shape.digest, reference:name, pagePath:z.string().min(2).max(512).optional(),
     access:name, features:z.array(name).max(32),
   })}),
+  transition.extend({authority:z.strictObject({
+    digest:sessionPin.shape.digest,sha256:sessionPin.shape.digest,method:name,
+    mode:z.enum(['desktop','browser','oauth','source']),reference:name.optional(),access:z.enum(['read','write']).optional(),
+  })}),
   transition.extend({device:z.strictObject({
     digest:sessionPin.shape.digest, method:name, sha256:sessionPin.shape.digest,
     mode:z.enum(['qr','phone']),access:z.enum(['read','write']),
@@ -92,9 +105,14 @@ const policy = z.union([
     login:name, setupKey:name,
   })}),
   transition.extend({fixedAccess:z.strictObject({
+    shared:z.strictObject({
+      id:name,service:name,baseUrl:z.string().url(),hosts:z.array(z.string()).min(1),
+      scopes:z.array(z.string()).min(1),path:z.string().regex(/^\/[a-zA-Z0-9._/-]+$/),
+      methods:z.array(z.string()).min(1),readOnly:z.boolean(),writes:writeRoutes.optional(),
+    }).optional(),
     digest:sessionPin.shape.digest, access:name, scope:z.string().min(1).max(128),
     retained:z.array(z.string().regex(/^[A-Za-z0-9._:/-]{1,128}$/)).min(1).max(64),
-    application:z.union([z.literal('personal'),z.strictObject({id:name,path:z.string().min(1),commit})]),
+    application:z.union([z.literal('personal'),z.strictObject({id:name,path:z.string().min(1),commit,archivedBy:commit.optional()})]),
   })}),
   transition.extend({ methods: z.array(z.enum(['token', 'oauth', 'device', 'app', 'service-account'])).min(1) }),
   transition.extend({
@@ -123,9 +141,9 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
   const pkg = isolatedPackage(dir, manifest, source);
   check(!pkg.review.requiresReview && pkg.previous?.digest === pkg.digest && !pkg.previous.unrestricted);
   const row = one(`SELECT * FROM connections WHERE id=? AND service_id=? AND status='ok'
-    AND peer_id IS NULL AND kind='http'`, id, 'profile' in pin?pin.profile.service:'gateway' in pin?pin.gateway.service:pin.id);
-  check((row?.credential_id??undefined)===('profile' in pin?pin.profile.shared:undefined));
-  check(row?.binding_revision && (!!row.browser_profile_id === ('browser' in pin || 'operation' in pin)));
+    AND peer_id IS NULL AND kind='http'`, id, 'webApi' in pin?pin.webApi.service:'profile' in pin?pin.profile.service:'gateway' in pin?pin.gateway.service:pin.id);
+  check((row?.credential_id??undefined)===('webApi' in pin?pin.webApi.shared:'profile' in pin?pin.profile.shared:'fixedAccess' in pin?pin.fixedAccess.shared?.id:undefined));
+  check(row?.binding_revision && (!!row.browser_profile_id === ('webAccount' in pin || 'browser' in pin || 'operation' in pin)));
   check(!one('SELECT 1 FROM connection_policies WHERE connection_id=?', id));
   check(!one('SELECT 1 FROM connect_flows WHERE connection_id=?', id));
   const settings = decrypt(installed.settings_enc);
@@ -134,6 +152,26 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
   check(entry.source.repo.toLowerCase() === pin.repo && entry.source.path === pin.path && entry.source.commit === pin.from &&
     entry.destination.repo.toLowerCase() === pin.repo && entry.destination.path === pin.path &&
     entry.destination.commit === pin.to && entry.connections.includes(stamp));
+  if ('webApi' in pin) return inspectWebApi(pin,pkg,row,installed.settings_enc,apply);
+  if ('webAccount' in pin) {
+    const {digest,method,format,identity,issuer,background}=pin.webAccount;
+    check(digest===pkg.digest && row.method_id===method && !pkg.dependencies.length);
+    const target=webBinding(pkg);
+    check(format===target.policy.format && identity===target.rule.origin+target.rule.path &&
+      issuer===target.policy.issuer && (!background || target.background));
+    const profile=one('SELECT * FROM browser_profiles WHERE id=? AND user_id=?',row.browser_profile_id,row.user_id);
+    check(profile && (!profile.legacy_plugin || profile.legacy_plugin===pin.id));
+    const saved=target.validate(decrypt(row.credentials_enc),row.account_id);
+    check(saved.coreProfile || profile.legacy_plugin===pin.id);
+    check(!Object.keys(decrypt(row.config_enc)??{}).length);
+    const review=sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc,profile]));
+    if (apply!==undefined) {
+      check(db.isTransaction && apply===review);
+      check(run('UPDATE connections SET method_id=?,config_enc=?,policy_identity_enc=NULL,updated_at=? WHERE id=? AND binding_revision=?',
+        target.method,encrypt({background}),Date.now(),id,row.binding_revision).changes===1);
+    }
+    return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,format,identity,issuer,background,review};
+  }
   if ('operation' in pin) {
     const {digest,method,origin,pageField,scopeField,subjectField,snapshot}=pin.operation;
     check(digest===pkg.digest && row.method_id===method && !pkg.dependencies.length);
@@ -390,6 +428,72 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
     return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,origin,pagePath,
       provider,providerConnection:parent.id,access,features,rules,review};
   }
+  if ('authority' in pin) {
+    const {digest,method,sha256:hash,mode,access,reference}=pin.authority;
+    const [grant]=pkg.declaration.required;
+    check(grant.type==='program' && grant.authority && !pkg.dependencies.length &&
+      digest===pkg.digest && row.method_id===method && row.account_id &&
+      method===(mode==='source'?'authentication-source':mode) && pin.repo===grant.repository &&
+      pin.path==='plugins/'+pin.id);
+    const credentials=decrypt(row.credentials_enc);
+    const values=decrypt(row.config_enc);
+    const next=authorityBinding(pkg,mode);
+    const program=devicePrograms(config.dataDir,pin.id,pin.repo+'/'+pin.path,grant,new AbortController().signal,true);
+    const local=program.decision(row.user_id);
+    check(local.sha256===hash && bridgeDigest(local.directory)===hash && local.actions.some(v=>v===mode));
+    const a=grant.authority;
+    let sourceStamp:string|undefined,verifySource=false;
+    if(a.client){
+      check(pin.id===a.consumer && (mode==='oauth'||mode==='source') && access && values.access===access &&
+        Object.keys(values).every(key=>key==='access'||key==='authenticationSource'));
+      if(access==='write') check(local.actions.includes('write') &&
+        pkg.review.candidate.grants.some(g=>g.type==='program' && g.actions[0]==='write'));
+      if(mode==='source'){
+        check(reference==='authenticationSource' && credentials.kind==='web' && values.authenticationSource);
+        const parent=one('SELECT * FROM connections WHERE id=? AND user_id=? AND status=?',values.authenticationSource,row.user_id,'ok');
+        check(parent && parent.id===values.authenticationSource);
+        if(parent.peer_id){
+          const remote=peerConnection(row.user_id,parent.peer_id,parent.remote_connection_id);
+          check(remote.route.length===1 && remote.status==='ok' && remote.serviceId===a.provider &&
+            remote.credentialProvider?.format===next.format);
+          sourceStamp=sha256(JSON.stringify([connectionStamp(parent),parent.peer_id,parent.remote_connection_id,remote]));
+          // No local account metadata is available on direct peer descriptors.
+          verifySource=true;
+        }else{
+          check(parent.service_id===a.provider && parent.account_id===row.account_id &&
+            decrypt(parent.credentials_enc)?.session?.owner===row.user_id);
+          sourceStamp=connectionStamp(parent);
+        }
+      }else check(!reference && !values.authenticationSource && credentials.clientId && credentials.clientId===entry.values.clientId);
+      const fields=hostFields({id:pin.id,manifest,source});
+      check(fields.length===5);
+      for (const [index,key] of ['clientId','clientSecret','socketMode','socketAppId','socketAppToken'].entries()){
+        const value=entry.values[key],dest=fields[index].key;
+        if(value===undefined) continue;
+        check((settings[dest]===undefined || settings[dest]===value) &&
+          (index===2?typeof value==='boolean':typeof value==='string' && value.length<=8192));
+        settings[dest]=value;
+      }
+    }else{
+      check(pin.id===a.provider && !access && !reference && (mode==='browser'||mode==='desktop') &&
+        credentials.bundle?.kind==='web' && credentials.selected?.url===values.workspaceUrl &&
+        new URL(values.workspaceUrl).protocol==='https:' && new URL(values.workspaceUrl).hostname.endsWith('.'+new URL(a.origin).hostname) &&
+        Object.keys(values).length===1 && z.string().uuid().safeParse(credentials.profile).success);
+    }
+    const current=a.client?credentials:credentials.bundle;
+    check(current.teamId+':'+current.userId===row.account_id && current.accessToken);
+    const review=sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc,next.method,local,values.authenticationSource,sourceStamp]));
+    if (apply!==undefined) {
+      check(db.isTransaction && apply===review);
+      if(a.client) run('UPDATE plugins SET settings_enc=? WHERE id=?',encrypt(settings),pin.id);
+      const recovery={config:row.config_enc,credentials:row.credentials_enc};
+      const session={owner:row.user_id,mode,binding:next.binding,credentials,account:row.account_id,ref:values.authenticationSource,verifySource};
+      check(run(`UPDATE connections SET method_id=?,credentials_enc=?,policy_identity_enc=NULL,updated_at=?
+        WHERE id=? AND binding_revision=? AND method_id=?`,
+        next.method,encrypt({session,recovery}),Date.now(),id,row.binding_revision,method).changes===1);
+    }
+    return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,hash,review,mode,access,origin:a.origin};
+  }
   if ('device' in pin) {
     const {digest,method,sha256:hash,mode,access}=pin.device;
     const [grant]=pkg.declaration.required;
@@ -420,6 +524,7 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
     const [grant]=pkg.declaration.required
     check(grant.type==='program' && grant.bridge?.gateway && !pkg.dependencies.length &&
       digest===pkg.digest && row.method_id===method && row.account_id)
+    check(row.account_label)
     const dir=join(config.dataDir,'plugin-data',pin.id)
     check(lstatSync(join(config.dataDir,'plugin-data')).isDirectory() && lstatSync(dir).isDirectory())
     const file=join(dir,pin.gateway.ledger.file)
@@ -611,16 +716,47 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
     return {plugin:pin.id,connection:id,method,from:pin.from,to:pin.to,digest,transfer,grants,review};
   }
   if ('fixedAccess' in pin) {
-    const {digest,access,scope,retained,application}=pin.fixedAccess;
+    const {digest,access,scope,retained,application,shared}=pin.fixedAccess;
     check(row.account_id && row.method_id==='oauth' && digest===pkg.digest && !pkg.dependencies.length);
     const grant=pkg.declaration.required[0];
     check(grant.type==='network.http' && grant.rules.length===1);
     const rule=grant.rules[0],auth=rule.hostApi?.signIn;
     check(auth?.access && auth.confidential && !auth.basic);
     const index=auth.access.findIndex(option=>option.scope===scope);
-    check(index>=0 && [scope,...auth.scopes].every(s=>retained.includes(s)) &&
-      auth.access.every(option=>option.scope===scope || !retained.includes(option.scope)));
-    const credentials=decrypt(row.credentials_enc),cfg=decrypt(row.config_enc);
+    check(index>=0 && (!auth.access[index].level || auth.access[index].level===access));
+    const selected=auth.access[index],fixed=[...auth.scopes,scope,...(selected.additional??[])];
+    check(fixed.every(s=>retained.includes(s)) &&
+      auth.access.every(option=>fixed.includes(option.scope) || !retained.includes(option.scope)));
+    const cfg=decrypt(row.config_enc);
+    let credentials=decrypt(row.credentials_enc),linked;
+    if (shared) {
+      check(!row.credentials_enc && row.account_label && !rule.hostApi?.uploadOrigin);
+      linked=one('SELECT * FROM credentials WHERE id=? AND user_id=?',shared.id,row.user_id);
+      check(linked?.service_id===shared.service && linked.method_id==='oauth' && linked.status==='ok' &&
+        linked.account_id===row.account_id && linked.kind==='oauth' && linked.format==='oauth2/bearer/v1' &&
+        linked.config_keys==='["clientId","clientSecret"]');
+      const base=new URL(shared.baseUrl);
+      check(base.origin===rule.origin && !base.username && !base.password && !base.search && !base.hash &&
+        shared.hosts.includes(base.host) && fixed.every(s=>shared.scopes.includes(s)) &&
+        (base.pathname==='/' || shared.path===base.pathname || shared.path.startsWith(base.pathname+'/')) &&
+        (rule.path===shared.path || rule.path.startsWith(shared.path+'/')) &&
+        (!shared.readOnly || selected.readOnly) &&
+        (!shared.writes || selected.readOnly || (selected.writes && selected.writes.every(w=>
+          shared.writes!.some(old=>old.method===w.method && old.path===w.path)))) &&
+        rule.methods.every(m=>(selected.readOnly || (selected.writes && !selected.writes.some(w=>w.method===m))) &&
+          !['GET','HEAD'].includes(m) || shared.methods.includes(m)));
+      const lifecycle=decrypt(linked.config_enc);
+      for(const field of ['clientId','clientSecret']) {
+        check(!Object.hasOwn(cfg,field) || cfg[field]===lifecycle[field]);
+        cfg[field]=lifecycle[field];
+      }
+      if (Object.hasOwn(cfg,'__credentialScopes')) {
+        check(Array.isArray(cfg.__credentialScopes) && cfg.__credentialScopes.every((s:unknown)=>
+          typeof s==='string' && (retained.includes(s) || shared.scopes.includes(s))));
+        delete cfg.__credentialScopes;
+      }
+      credentials=decrypt(linked.credentials_enc);
+    }
     check(typeof credentials?.accessToken==='string' && credentials.accessToken && sameScopes(credentials.scope,retained));
     check(cfg?.access===access && Object.keys(cfg).every(key=>['access','clientId','clientSecret'].includes(key)));
     const personal=application==='personal';
@@ -629,9 +765,20 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
       check(!cfg.clientId && !cfg.clientSecret && application.id!==pin.id);
       provider=one('SELECT source,settings_enc FROM plugins WHERE id=? AND enabled=1',application.id);
       const ref=JSON.parse(provider.source);
-      check(ref.type==='github' && ref.repo.toLowerCase()===pin.repo && ref.path===application.path &&
-        ref.commit===application.commit);
-      client=decrypt(provider.settings_enc);
+      const matches=(value:any,sha:string)=>value?.type==='github' && value.repo.toLowerCase()===pin.repo &&
+        value.path===application.path && value.commit===sha;
+      const stored=decrypt(provider.settings_enc);
+      if(application.archivedBy) {
+        check(application.archivedBy!==application.commit && matches(ref,application.archivedBy));
+        const history=stored?.[recoveryKey];
+        check(Array.isArray(history));
+        const archived=history.at(-1);
+        check(matches(archived?.source,application.commit) && matches(archived?.destination,application.archivedBy));
+        client=archived.values;
+      } else {
+        check(matches(ref,application.commit));
+        client=stored;
+      }
     }
     const {clientId,clientSecret}=client;
     check(typeof clientId==='string' && /^[a-zA-Z0-9._~-]{1,256}$/.test(clientId) &&
@@ -647,18 +794,28 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
     }
     const {service}=await hostService(pin.id,manifest.name,rule,sha256(pkg.identity),new AbortController().signal,
       personal?undefined:clientId,personal?undefined:clientSecret);
-    const method=service.authMethods.find(m=>m.id.startsWith((personal?'personal-':'oauth-')+index+'-') && !m.unavailable);
+    const prefix=(shared?'linked-':'')+(personal?'personal-':'oauth-')+index+'-';
+    const method=service.authMethods.find(m=>m.id.startsWith(prefix) && !m.unavailable);
     check(method);
-    const review=sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc,provider,method.id]));
+    let binding;
+    if(shared) {
+      const context=method.reusable!.context(cfg);
+      const original={context,baseUrl:shared.baseUrl,hosts:shared.hosts,scopes:shared.scopes};
+      check(context===decrypt(linked.context_enc) &&
+        JSON.stringify(original)===JSON.stringify(decrypt(row.credential_binding_enc)));
+      binding={context,baseUrl:service.baseUrl,hosts:[new URL(rule.origin).host],scopes:fixed};
+    }
+    const review=sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc,provider,method.id,linked]));
     if (apply!==undefined) {
       check(db.isTransaction && apply===review);
       if (!personal) run('UPDATE plugins SET settings_enc=? WHERE id=?',encrypt(settings),pin.id);
-      const values={retainedScopes:retained,...(personal?{clientId,clientSecret}:{})};
-      check(run(`UPDATE connections SET method_id=?,config_enc=?,policy_identity_enc=NULL,updated_at=?
+      const values={retainedScopes:retained,...(shared?{fixedLink:{id:shared.id,service:shared.service,account:row.account_id}}:
+        personal?{clientId,clientSecret}:{})};
+      check(run(`UPDATE connections SET method_id=?,config_enc=?,credential_binding_enc=?,policy_identity_enc=NULL,updated_at=?
         WHERE id=? AND binding_revision=? AND method_id='oauth'`,
-        method.id,encrypt(values),Date.now(),id,row.binding_revision).changes===1);
+        method.id,encrypt(values),binding?encrypt(binding):null,Date.now(),id,row.binding_revision).changes===1);
     }
-    return {plugin:pin.id,connection:id,from:pin.from,to:pin.to,application,access,scope,retained,rule,review};
+    return {plugin:pin.id,connection:id,from:pin.from,to:pin.to,application,access,scope,retained,shared,rule,review};
   }
   check(row.account_id && pin.methods.includes(row.method_id));
   const grant = pkg.declaration.required[0];

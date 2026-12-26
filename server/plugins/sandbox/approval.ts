@@ -137,11 +137,11 @@ function dependencyIds(manifest:PluginManifest) {
 
 export function isolatedPackage(dir:string, manifest:PluginManifest, source?:Source, prior=readDecision) {
   const name = manifest.main ?? ['index.ts','index.js','index.mjs'].find(n => lstatSync(join(dir,n), {throwIfNoEntry:false})?.isFile())
-  if (!name || !modulePath(name) || name.includes('/')) throw badRequest('Invalid plugin entry file')
+  if (!name || !modulePath(name) || name.endsWith('.json') || name.includes('/')) throw badRequest('Invalid plugin entry file')
   const extras=z.array(z.string().refine(modulePath)).max(128).default([]).parse(manifest.modules)
   const names=[name,...extras]
   if (new Set(names.map(n=>n.toLowerCase())).size!==names.length) throw badRequest('Duplicate plugin module')
-  function read(file:string) {
+  function read(file:string,limit=700_000) {
     let parent=dir
     for (const part of file.split('/').slice(0,-1)) {
       parent=join(parent,part)
@@ -149,7 +149,7 @@ export function isolatedPackage(dir:string, manifest:PluginManifest, source?:Sou
     }
     const path = join(dir,file)
     const stat = lstatSync(path)
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 700_000) throw badRequest('Unsupported plugin file')
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > limit) throw badRequest('Unsupported plugin file')
     return readFileSync(path)
   }
   const bytes = read('plugin.json')
@@ -172,7 +172,7 @@ export function isolatedPackage(dir:string, manifest:PluginManifest, source?:Sou
     const file=z.literal('openapi.json').parse(manifest.apiReference)
     const data=read(file)
     hash.update(JSON.stringify([file,data.length])).update(data)
-    const schema=manifest.permissions?.required?.some(g=>(g.type==='network.http' && g.rules.some(r=>r.adapter || r.profile)) || (g.type==='program' && g.bridge))
+    const schema=manifest.permissions?.required?.some(g=>(g.type==='network.http' && g.rules.some(r=>r.adapter || r.profile)) || (g.type==='program' && (g.bridge||g.authority)))
       ? manifest.permissions.required.some(g=>g.type==='program' && g.bridge?.gateway)?gatewayReference:adapterReference:isolatedReference
     const parsed=JSON.parse(data.toString())
     if (manifest.permissions?.required?.some(g=>g.type==='network.http' && g.rules.some(r=>r.profile))) {
@@ -197,6 +197,25 @@ export function isolatedPackage(dir:string, manifest:PluginManifest, source?:Sou
     }
     apiReference=schema.parse(parsed)
   }
+  const references=new Map<string,object>()
+  const webGrant=manifest.permissions?.required?.[0]
+  if(webGrant?.type==='network.http' && webGrant.rules[0]?.webApi) {
+    const parsed=permissionSchema.parse(manifest.permissions).required[0]
+    if(parsed.type!=='network.http') throw badRequest('Invalid API reference')
+    const web=parsed.rules[0].webApi!
+    let budget=5*1024*1024
+    for(const id of [...(web.reference && !manifest.dependencies?.length?[web.reference]:[]),...web.alternatives??[]]) {
+      const file='openapi/'+id+'.json'
+      const bytes=read(file,Math.min(budget,2*1024*1024))
+      budget-=bytes.length
+      hash.update(JSON.stringify([file,bytes.length])).update(bytes)
+      const doc=JSON.parse(bytes.toString())
+      if(!doc?.paths || typeof doc.paths!=='object' || Object.keys(doc.paths).length>4096 ||
+        !Object.keys(doc.paths).every(p=>p.startsWith('/') && !p.includes('//') && p.length<=1024))
+        throw badRequest('Invalid API reference')
+      references.set(id,{openapi:doc.openapi,info:doc.info,paths:doc.paths})
+    }
+  }
   const digest=hash.digest('hex')
   const bundle=extras.length ? {entry:name,files} : undefined
   const identity = JSON.stringify([manifest.id,source?.repo.toLowerCase(),source?.path])
@@ -208,7 +227,7 @@ export function isolatedPackage(dir:string, manifest:PluginManifest, source?:Sou
     review.requiresReview=true
   const dependencies=dependencyIds(manifest)
   if (dependencies.some(id=>!previous?.dependencies?.includes(id))) review.requiresReview=true
-  return {digest, identity, tenants, dependencies, apiReference, bundle, code:code.toString(), declaration, previous, review}
+  return {digest, identity, tenants, dependencies, references, apiReference, bundle, code:code.toString(), declaration, previous, review}
 }
 
 export const approvals = z.array(z.strictObject({id:z.string(), tenants:z.union([tenantOrigins,tenantPages,z.tuple([])]).optional(), unrestricted:z.literal(true).optional(), features:z.array(z.string()).max(64)})).max(256)

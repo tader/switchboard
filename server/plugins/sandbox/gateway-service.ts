@@ -13,6 +13,8 @@ import {onConnectionChange,onCredentialsChange} from '../../connection-events.ts
 
 function check(value:unknown):asserts value {if(!value)throw forbidden('Profile or operation not approved')}
 const origin='https://isolated.invalid'
+const writes=new WeakMap<ServiceDefinition,Set<string>>()
+export function gatewayUpload(service:ServiceDefinition,path:string){return writes.get(service)?.has(path)===true}
 const result=z.strictObject({status:z.number().int().min(200).max(599),body:z.record(z.string(),z.unknown())})
 function decode(value:unknown){
   try {return typeof value==='string'?JSON.parse(value):value}
@@ -43,7 +45,7 @@ export function gatewayService(data:string,id:string,name:string,source:string,p
   function prepare(owner:string,profiles:unknown,tokens:unknown,write:boolean){
     lifetime.throwIfAborted()
     const entry=programs.decision(owner)
-    check(entry.gateway && (!write||entry.actions.includes('write')))
+    check('gateway' in entry && entry.gateway && (!write||entry.actions.includes('write')))
     check(bridgeDigest(entry.directory)===entry.sha256)
     const accepted=endpoints.safeParse(profiles),secrets=profileKeys.safeParse(tokens)
     check(accepted.success && secrets.success)
@@ -68,7 +70,7 @@ export function gatewayService(data:string,id:string,name:string,source:string,p
         const {session}=prepare(owner,decode(args.config.profiles),args.config.tokens?decode(args.config.tokens):previous?.tokens,enabled(args.config))
         check(args.config.tokens || previous?.stamp===session.stamp)
         check(!args.connection || session.subject===args.connection.account?.id)
-        return {credentials:{session},config:{acceptProgram:true,profiles:JSON.stringify(session.profiles),...(writeKey?{[writeKey]:enabled(args.config)}:{})},
+        return {credentials:{session,...(args.connection?.credentials?.recovery?{recovery:args.connection.credentials.recovery}:{})},config:{acceptProgram:true,profiles:JSON.stringify(session.profiles),...(writeKey?{[writeKey]:enabled(args.config)}:{})},
           account:{id:session.subject,label:name+' ('+session.profiles.map(p=>p.id).join(', ')+')'}}
       },
       authorize(_req,conn){check(bound(conn))},
@@ -95,5 +97,6 @@ export function gatewayService(data:string,id:string,name:string,source:string,p
     check(!Object.values(saved.tokens).some(key=>JSON.stringify(reply).includes(JSON.stringify(key).slice(1,-1))))
     return Response.json(reply,{status,headers:{'cache-control':'no-store'}})
   }
+  if(writeKey)writes.set(service,new Set(gateway.write))
   return {service,bound,dispatch,prepare,binding,method}
 }

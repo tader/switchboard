@@ -160,6 +160,24 @@ export function sessionHeader(grants:Grant[],session:Session|undefined,target:st
 }
 
 export function browserAttempts(lifetime:AbortSignal,identify?:Identify) {
+  const attempts=managedAttempts(lifetime)
+  return {
+    ...attempts,
+    begin(id:string, profile:AuthenticationProfile, login:Login, config:Record<string,unknown>,password?:PasswordLogin):ConnectStep {
+      return attempts.begin(id,login.mode,signal=>signIn(profile,login,signal,password).then(async session=>{
+        if (login.sessionCheck && !identify) throw forbidden('No account check available')
+        if (login.sessionQuery)
+          await checkQuery(new URL(login.start).origin,login.sessionQuery,session.queryValues!,signal)
+        const checked=login.operation ? await checkOperation(login,session.operation!,signal)
+          : login.sessionCheck ? await identifySession(login,session,identify!,signal) : undefined
+        if (checked) session.subject=checked.subject
+        return {credentials:{session,...(password?{passwordLogin:password}:{})},config,...(checked?{account:checked.account}:{})}
+      }))
+    },
+  }
+}
+
+export function managedAttempts(lifetime:AbortSignal) {
   const attempts = new Map<string,Attempt>()
   function cancel(id:string) {
     const attempt = attempts.get(id)
@@ -170,22 +188,16 @@ export function browserAttempts(lifetime:AbortSignal,identify?:Identify) {
   }
   lifetime.addEventListener('abort',()=>{ for (const id of attempts.keys()) cancel(id) },{once:true})
   return {
-    begin(id:string, profile:AuthenticationProfile, login:Login, config:Record<string,unknown>,password?:PasswordLogin):ConnectStep {
+    begin(id:string, mode:Login['mode'], start:(signal:AbortSignal)=>Promise<Connected>):ConnectStep {
       lifetime.throwIfAborted()
       if (attempts.size>=8 || attempts.has(id)) throw forbidden('Too many browser sign-ins')
       const attempt:Attempt = {controller:new AbortController(),timer:setTimeout(()=>cancel(id),300_000).unref()}
       attempts.set(id,attempt)
       const signal=attempt.controller.signal
-      void signIn(profile,login,signal,password).then(async session=>{
-        if (login.sessionCheck && !identify) throw forbidden('No account check available')
-        if (login.sessionQuery)
-          await checkQuery(new URL(login.start).origin,login.sessionQuery,session.queryValues!,signal)
-        const checked=login.operation ? await checkOperation(login,session.operation!,signal)
-          : login.sessionCheck ? await identifySession(login,session,identify!,signal) : undefined
-        if (checked) session.subject=checked.subject
-        if (!signal.aborted) attempt.result={credentials:{session,...(password?{passwordLogin:password}:{})},config,...(checked?{account:checked.account}:{})}
+      void start(signal).then(result=>{
+        if (!signal.aborted) attempt.result=result
       }).catch(()=>{attempt.failed=true})
-      return {device:{browser:true,instructions:login.mode==='interactive'?'Complete sign-in using the browser on this device.':'Waiting for the managed browser to finish signing in.',expiresIn:300,interval:1},pending:{id}}
+      return {device:{browser:true,instructions:mode==='interactive'?'Complete sign-in using the browser on this device.':'Waiting for the managed browser to finish signing in.',expiresIn:300,interval:1},pending:{id}}
     },
     poll(id:string):PollResult {
       lifetime.throwIfAborted()

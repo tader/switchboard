@@ -32,8 +32,8 @@ export async function sendUpload(upload:Upload,request:ClientRequest,signal:Abor
 
 // Apply the buffered transport limit before allocating an entire client body,
 // including on chunked requests with no declared size.
-export async function bufferedBody(request:Request) {
-  const limit=256*1024
+export async function bufferedBody(request:Request,largeGatewayWrite=false) {
+  const limit=largeGatewayWrite?6*1024*1024:256*1024
   const reader=request.body?.getReader()
   if (!reader) return new Uint8Array()
   const chunks:Uint8Array[]=[]

@@ -1,0 +1,122 @@
+import {test} from 'node:test'
+import assert from 'node:assert/strict'
+import {randomUUID} from 'node:crypto'
+import {permissionSchema,matchesHttp,reviewUpdate} from '../server/plugins/sandbox/permissions.ts'
+import {webApiService} from '../server/plugins/sandbox/web-api.ts'
+import type {isolatedPackage} from '../server/plugins/sandbox/approval.ts'
+import type {Connection,ConnectArgs} from '../server/plugins/api.ts'
+
+const origin='https://api.example.org',issuer='https://login.example.org'
+const resource={backend:'alternate',origin:'https://other.example.org',scopes:['extra']}
+const account={
+  format:'web/v1',issuer,tokenPath:'/token',capturePaths:['/token'],
+  clients:[{id:'sample',origins:['https://app.example.org']}],
+  tenantClaim:'realm',subjectClaim:'user',identity:{id:'subject',labels:['name']},
+  scopes:['profile','offline'],audiences:[resource],
+}
+const routes=[{prefixes:['/notes'],read:['Read','Edit'],write:['Edit']}]
+const webApi={service:'sample',backend:'primary',identityPath:'/v1/self',identityScope:'Profile',account,
+  app:{owner:'sample',authorizePath:'/authorize',devicePath:'/code',verification:[issuer],tenant:'general',
+    scopes:['Profile'],products:['child']},
+  access:[{value:'read',label:'Read',scopes:['Read']},{value:'edit',label:'Edit',scopes:['Edit']}],
+  implications:{Edit:['Read']},routes,fallback:{...resource,path:'/v2',routes}}
+function make(api=webApi) {
+  return {version:1,required:[{type:'network.http',rules:[{origin,path:'/v1',methods:['GET','POST','DELETE'],webApi:api}]}]}
+}
+function setup(api=webApi,repo='test/sample') {
+  const declaration=permissionSchema.parse(make(api))
+  const identity=JSON.stringify([api.service,repo,'plugins/'+api.service])
+  const review=reviewUpdate(undefined,identity,declaration)
+  return {identity,declaration,review,dependencies:api.service===api.app.owner?[]:[api.app.owner]} as unknown as ReturnType<typeof isolatedPackage>
+}
+const req=(url:string,method='GET')=>({url:new URL(url),method,headers:new Headers()})
+const args:ConnectArgs={config:{access:'read'},callbackUrl:'https://local.example.org/callback',state:'test'}
+const app={clientId:'client',secret:'private'}
+test('application reuse requires matching authority, product and repository',async()=>{
+  assert.equal(matchesHttp(setup().declaration.required,origin+'/v1','GET',false),false)
+  const controller=new AbortController()
+  const main=await webApiService('sample','Sample',setup(),controller.signal,app)
+  const child={...webApi,service:'child'}
+  const add=(p:ReturnType<typeof setup>)=>webApiService('child','Child',p,controller.signal,{},()=>({services:[main.service]}))
+  const result=await add(setup(child))
+  const step=await result.service.authMethods[1].connect(args)
+  assert.ok('redirect' in step && step.redirect.startsWith(issuer+'/general/authorize?'))
+  assert.doesNotMatch(JSON.stringify(step),/private/)
+  await assert.rejects(add(setup(child,'another/repo')))
+  await assert.rejects(add(setup({...child,service:'other'})))
+  await assert.rejects(add(setup({...child,account:{...account,issuer:'https://other-login.example.org'}})))
+  assert.equal(permissionSchema.safeParse(make({...webApi,fallback:{...webApi.fallback,scopes:['broad']}})).success,false)
+  controller.abort()
+  await assert.rejects(async()=>result.service.authMethods[1].connect(args))
+})
+
+test('personal and default apps use the correct tenant and never expose the app secret to a device',async()=>{
+  const controller=new AbortController()
+  let expectedSecret:string|undefined,clientId='client',tenant='general'
+  const {service}=await webApiService('sample','Sample',setup(),controller.signal,app,undefined,
+    async(_grants,url,signal,method,body)=>{
+      signal.throwIfAborted()
+      if(method==='POST') {
+        assert.ok(body instanceof URLSearchParams)
+        assert.equal(body.get('client_secret'),expectedSecret??null)
+        assert.equal(body.get('client_id'),clientId)
+        if(url===issuer+'/'+tenant+'/code')
+          return Response.json({device_code:'temporary',user_code:'sample',verification_uri:issuer+'/verify'})
+        assert.equal(url,issuer+'/'+tenant+'/token')
+        return Response.json({access_token:'access',refresh_token:'refresh',scope:'Profile Read',expires_in:3600,token_type:'Bearer'})
+      }
+      assert.equal(url,origin+'/v1/self')
+      return Response.json({subject:'account'})
+    })
+  for(const auth of service.authMethods.slice(1)) {
+    const device=!!auth.deviceVerification
+    for(const personal of [false,true]) {
+      clientId=personal?'personal':'client'
+      tenant=personal?'unit.example.org':'general'
+      expectedSecret=device?undefined:personal?'personal-secret':'private'
+      const input={...args,config:{...args.config,...personal?{tenant,clientId,clientSecret:expectedSecret}:{}}}
+      const step=await auth.connect(input)
+      assert.ok('pending' in step)
+      const result=device?await auth.poll!({...input,pending:step.pending}):
+        await auth.callback!({...input,pending:step.pending,params:{code:'temporary'}})
+      assert.ok('credentials' in result)
+      const conn={...result,serviceId:service.id,methodId:auth.id} as Connection
+      await auth.authorize(req(origin+'/v1/notes'),conn,{force:true})
+      for(const path of ['/v1/notes/%252e%252e','/v1/notes?$httpMethod=POST','/v1/other','/v1/notes/$batch'])
+        await assert.rejects(async()=>auth.authorize(req(origin+path),conn,{}))
+      await assert.rejects(async()=>auth.authorize(req(origin+'/v1/notes','POST'),conn,{}))
+      await assert.rejects(async()=>auth.connect({...args,config:{...args.config,tenant:'..'}}))
+    }
+  }
+})
+
+test('an alternate audience receives only its own resource token and read limits survive refresh',async()=>{
+  const controller=new AbortController()
+  const identity={tenant:randomUUID(),oid:randomUUID()},id=identity.tenant+':'+identity.oid
+  const bundle={identity,clientId:'sample',origin:account.clients[0].origins[0],format:account.format,
+    accessToken:'primary',refreshToken:'renew',scope:'Profile',generation:randomUUID(),expiresAt:Date.now()+3600000}
+  const {service}=await webApiService('sample','Sample',setup(),controller.signal,app,undefined,
+    async(_grants,url,_signal,verb,body,_cookies,_values,_stream,_upload,_check,headers)=>{
+      if(verb==='POST') {
+        assert.equal(url,issuer+'/'+identity.tenant+'/token')
+        assert.ok(body instanceof URLSearchParams)
+        assert.equal(body.get('scope'),'extra')
+        return Response.json({access_token:'separate',expires_in:3600,scope:'Edit',token_type:'Bearer'})
+      }
+      assert.equal(url,origin+'/v1/self')
+      assert.equal(headers?.authorization,'Bearer primary')
+      return Response.json({subject:identity.oid})
+    }, async(ref,{format})=>{
+      assert.equal(ref,'ref')
+      return {format,bundle,account:{id,label:'Test'}}
+    })
+  const auth=service.authMethods[0]
+  const result=await auth.connect({...args,config:{...args.config,authenticationSource:'ref'}})
+  assert.ok('credentials' in result)
+  const conn={...result,serviceId:service.id,methodId:auth.id} as Connection
+  const target=req(resource.origin+'/v2/notes')
+  await auth.authorize(target,conn,{force:true})
+  assert.equal(target.headers.get('authorization'),'Bearer separate')
+  await assert.rejects(async()=>auth.authorize(req(origin+'/v1/notes'),conn,{}))
+  await assert.rejects(async()=>auth.authorize(req(resource.origin+'/v2/notes','DELETE'),conn,{}))
+})

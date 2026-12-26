@@ -144,6 +144,24 @@ Use a single required `network.http` rule with `hostApi` when clients need many 
 
 Approval covers the listed methods on that exact path and all descendants, with any query. A path of `/` covers the entire API. Switchboard rejects local destinations and returns redirects to the caller. An optional `uploadOrigin` enables authenticated POST requests on the same path range at a second HTTPS origin. A `reference` with a fixed HTTPS `url` and `format` of `json`, `yaml` or `redoc` loads public API documentation without credentials. If client paths and operation paths already include the approved prefix, set `absolutePaths` to true.
 
+For shared contracts, give each sign-in access option a unique `level` and declare
+`hostApi.contracts.operations`. Each entry specifies its registered operation
+`name`, eligible `access` levels and allowed `routes`. Use the same HTTPS
+`origin` as the API rule, a `path` with optional single-segment `{id}`
+placeholders, explicit `methods` and lists of allowed `headers` and `query`
+keys. Use `fixed` for query parameters that must appear exactly once with the
+declared value. Read operations and `collect` cannot write. Declare the entry
+point's supporting modules and return the operation names as `contracts` from
+`describe`, plus `collect: true` for an event collector. The host checks these
+against its own registry and the reviewed permission.
+
+The worker receives an opaque connection binding, access level and selected
+scopes in `args.account`. Use `ctx.http.fetch` for the declared routes. The host
+adds credentials and withholds response cookies and upstream error bodies.
+Return a standard contract result or a bounded failure such as
+`{contractError: "rate_limited", retryAfterMs: 30000}`. Do not include
+provider messages or account data in failures.
+
 For delegated service accounts, set `hostApi.serviceAccount` to an object containing an exact HTTPS `tokenUrl` on a separate origin and an `access` list such as `[{"scope":"notes.read","readOnly":true},{"scope":"notes.edit"}]`. Omit the identity endpoint and other authentication options. Switchboard signs an RS256 assertion for the selected subject and scope. The JSON key must contain `type` set to `service_account`, `client_email` and an RSA `private_key` of at least 2048 bits. If supplied, `token_uri` must match the reviewed endpoint. Verify the destination before pasting a key. The server stores the key encrypted and sends only the signed assertion to the token endpoint.
 
 For interactive access, use `personalToken`, `signIn` or both. The account GET must return a stable `id` or `sub`. For OAuth, configure the client ID in plugin settings and register the displayed callback URL. Confidential clients also require a client secret. Authorization code sign-in uses PKCE unless the reviewed manifest explicitly disables it. Browser navigation is outside the network filter. A device endpoint enables code entry and `clientCredentials` enables application access with a client secret. Only choose scopes shown during review.
@@ -512,6 +530,16 @@ The host starts one process per approved owner as needed. It passes JSON lines w
 
 For upgrades, independently verify the new program and replace its local approval. Keep the existing session data. The offline transition file for a compatible independent connection uses `device` with the package `digest`, original `method`, approved program `sha256`, matching pairing `mode` and original `access`. The tool verifies the owner, account and previous access level. Existing write access also requires both write approvals. An interrupted or expired session may still need pairing again.
 
+#### Session programs
+
+Use a background `program` with `actions: ["read"]` and an `authority` declaration to separate a trusted sign-in program from a service that uses its session. Both use the same repository with exact `plugins/<id>` paths. The review identifies the provider, consumer, HTTPS origin, identity route, user and tenant fields and cookie name. A consumer can also declare user OAuth, read and write paths, and event endpoints. Each optional action is a separate grant. The owner chooses a sign-in method and whether to allow writes or live events on each connection. Without an approved method the service cannot connect.
+
+**Both external programs run with the full permissions of the server account.** Inspect the entire package before enabling it. For each program and owner add a separate entry under `authorities` in the same resource file, with the bridge fields listed above and no `device` flag. Include `read` and the selected actions. The provider accepts `browser` and `desktop` independently. Browser sign-in and renewal can reach public and local addresses. Desktop import can read local application data and a macOS Keychain item. The provider handles session credentials. Sharing authentication with a direct peer requires separate permission.
+
+The consumer accepts `oauth`, `source`, `write` and `stream`. Switchboard handles OAuth credentials, session headers, the selected API routes and event WebSockets. The consumer program receives account metadata, responses and event payloads. Treat this information as sensitive. The host checks public addresses, pins connections to a checked address and refuses redirects. The external programs can still make independent network requests outside these restrictions.
+
+For offline migration, use an `authority` section with the package `digest`, original `method`, program `sha256` and a matching `mode` of `desktop`, `browser`, `oauth` or `source`. A consumer needs its original `access` and a source-based connection also needs `reference` set to `authenticationSource`. Migrate providers first. A shared direct peer must advertise the matching provider format and supply the same account before the migrated session can be used. The tool preserves the previous encrypted credentials and configuration, restores matching application settings, and leaves live events disabled until explicitly selected.
+
 #### External programs
 
 A profile gateway can run a separately approved background program. **The program receives the selected profile keys and has the server account’s full permissions**, including access to the local network and internet. Only install a program you trust to enforce the exact operation, destination and profile and to protect stored receipts and keys. Use a small, read-only bundle outside the installed plugin folder.
@@ -713,7 +741,7 @@ For a service that uses a temporary browser for operations, the offline migratio
 
 To keep a local linked connection, migrate its sign-in connection first. Have the owner reconnect and explicitly approve each shared route. Stop the instance again. In the linked plugin’s transition file, the `linked` section pins its `digest`, original `method`, session `format`, `origin`, exact `pagePath` (omit it when both plugins use a fixed path), original configuration field for the source ID (`reference`), and the source plugin’s `provider` ID, `providerPath` and `providerDigest`. Both packages must be from the same repository and commit. Check the original `access` level against the reviewed `features` array. Use an empty array for `read`. Other levels require matching feature names in increasing order through the previous level. Use this only when each level grants exactly the same operations as before. Check every route in the preview. Switchboard retains the original connection ID and binds it to the same owner, account and specific source connection. Only the encrypted recovery snapshot retains the old cookie copy.
 
-For a fixed OAuth access choice, use `fixedAccess` with the reviewed package `digest`, original `access` value, matching new `scope`, and the exact list of previously granted scopes in `retained`. Review every retained scope, including identity permissions. A refresh may keep those scopes. A new sign-in requests only the current choice. Use `application: "personal"` for a connection’s own client. To reuse an administrator application from a helper in the same repository, pin its `id`, `path` and `commit` in `application` before updating that helper. This copies its client settings into the destination’s host-managed application settings. Verify the client, issuer and destination before applying. Existing conflicting settings and shared token records stop this conversion.
+For a fixed OAuth access choice, use `fixedAccess` with the reviewed package `digest`, original `access` value, matching new `scope`, and the exact list of previously granted scopes in `retained`. Review every retained scope, including identity permissions. A refresh may keep those scopes. A new sign-in requests only the current choice. Use `application: "personal"` for a connection’s own client. To reuse an administrator application from a helper in the same repository, pin its `id`, `path` and `commit` in `application` before updating that helper. If it has already been updated, also supply `archivedBy` with the exact successor commit. Only the most recent encrypted archive from that same repository and folder is eligible, and its destination must still be installed. This copies its client settings into the destination’s host-managed application settings. Verify the client, issuer and destination before applying. Existing conflicting settings stop this conversion. Shared credentials require a separate `shared` declaration with the original credential ID, service, base URL, hosts, scopes, path, methods and read-only status. Verify these against the previous version. The destination must keep or narrow access.
 
 For delegated connections use `"methods":["service-account"]` only after verifying that each previous access level corresponds to the same scope in the new declaration. The tool matches `readonly` or `full` to one unambiguous choice and verifies the stored subject and issuer. It cannot infer previous scopes from a private key. Compare the selected scope and token URL in the preview with the previous configuration.
 
@@ -1221,3 +1249,19 @@ outbound attempt, including retries. Local event producers
 hold the provider binding through publication, and a rejected batch leaves its
 checkpoint unchanged. Administrators can remove quarantined packages one at a
 time while the corresponding keys remain revoked.
+
+### Browser accounts
+
+Use one `network.http` rule with `webAccount` for a host-managed renewable account. Set the exact GET identity path and list its selected fields, accepted OAuth clients and web origins. Declare the issuer, tenant and subject claim names, token exchange paths beneath the tenant and exact renewal scopes. The first client signs in. Additional clients are for previously issued accounts.
+
+The second required grant must be an interactive browser starting at a first-client origin. Optionally add one background browser grant with the same start URL. The connection owner must accept browser network access on the local device and can enable silent renewal separately. The browser has ordinary access to internet and local addresses.
+
+Switchboard observes the token exchange in a temporary context, renews over HTTPS and verifies the subject with the identity API. The worker only describes the service. It cannot read credentials, cookies, browser commands or API responses. Sharing a connection alone does not grant a peer access to renewable credentials.
+
+### Delegated APIs
+
+A single required `network.http` rule with `webApi` lets Switchboard issue and renew delegated credentials. Choose a browser account with the same authority, client, identity endpoint and scope policy, or sign in with OAuth or a device code. A second API audience is available only if both the browser account and the service approve its exact origin and renewal scopes. The worker receives no credentials.
+
+For an application shared by several services, put the settings on the owner and list the product IDs. Each product must declare its owner as a dependency in the same repository and use the same OAuth configuration. Specify the exact issuer, tenant-relative paths, accepted verification origins and base permissions. The connection owner can instead enter a personal client ID and secret. Device authorization never sends a client secret.
+
+Set `access` to the available permission levels. Routes further restrict access by HTTP method, path and chosen permissions. A service with `custom` permissions accepts owner-selected delegated scopes and permits the full approved API path with OAuth. A browser account still enforces the route list. Use `reference` for the basename of a bundled JSON API description in the owner's `openapi/` directory. Declare additional reference names under `alternatives`.

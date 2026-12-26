@@ -132,3 +132,17 @@ test('opted-in handler errors expose status without provider response content',a
   assert.equal(await runIsolated({source,handlerRequest}),'denied')
   assert.equal(await runIsolated({source,handlerStatus:true,handlerRequest:async()=>new Response('private',{status:404})}),'denied')
 })
+
+test('declared JSON data can be imported without admitting configuration files or JSON entrypoints',async()=>{
+  const code=Buffer.from("import data from './fixtures.json' with {type:'json'}; export default ()=>data.label")
+  const data=Buffer.from('{"label":"fixture"}')
+  const files=new Map([['index.ts',code],['fixtures.json',data]])
+  const run=(entry:string)=>runIsolated({source:'',bundle:{entry,files}})
+  assert.equal(await run('index.ts'),'fixture')
+  await assert.rejects(run('fixtures.json'))
+  for(const name of ['package.json','subdir/deno.json','plugin.json','TSCONFIG.json']) {
+    files.set(name,data)
+    await assert.rejects(run('index.ts'))
+    files.delete(name)
+  }
+})

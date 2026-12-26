@@ -1,3 +1,7 @@
+import {apiContracts} from './api-contracts.ts'
+import {webApiService} from './web-api.ts'
+import {webAccountService} from './web-account.ts'
+import {authorityService} from './authority.ts'
 import { passwordLogin } from './browser-password.ts'
 import {pairingService} from './pairing.ts'
 import {gatewayService} from './gateway-service.ts'
@@ -57,7 +61,7 @@ export function cancelIsolated(instance?:PluginInstance) {
   if (instance) cancellation.get(instance)?.()
 }
 
-export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>void,dependency?:(id:string)=>PluginInstance|undefined,clientSecret?:string,clientId?:string,offlineAccess=false):Promise<PluginInstance> {
+export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>void,dependency?:(id:string)=>PluginInstance|undefined,clientSecret?:string,clientId?:string,offlineAccess=false,tenant?:string,appId?:string,appToken?:string):Promise<PluginInstance> {
   const pkg = isolatedPackage(p.dir,p.manifest,p.source)
   if (pkg.previous?.digest !== pkg.digest || pkg.review.requiresReview) throw forbidden('Permission approval required')
   const lifetime = new AbortController()
@@ -156,11 +160,13 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     contracts:z.array(z.string().max(128)).max(128).default([]),
     helperOnly:z.boolean().default(false),
   }).parse(await invoke(describe))
-  if (grants[0]?.type==='program' && grants[0].bridge) {
+  if (grants[0]?.type==='program' && (grants[0].bridge||grants[0].authority)) {
     if (pkg.dependencies.length) throw forbidden('A local bridge must be independent')
-    const {service,bound,dispatch}=grants[0].bridge.pairing?
+    const {service,bound,dispatch}=grants[0].authority?
+      authorityService(config.dataDir,p.id,info.name,resourceSource,pkg,lifetime.signal,info.contracts,{clientId,clientSecret,events:offlineAccess,appId,appToken}):
+      grants[0].bridge!.pairing?
       deviceService(config.dataDir,p.id,info.name,resourceSource,pkg,lifetime.signal,info.contracts):
-      (grants[0].bridge.gateway?gatewayService:bridgeService)(config.dataDir,p.id,info.name,resourceSource,pkg,lifetime.signal)
+      (grants[0].bridge!.gateway?gatewayService:bridgeService)(config.dataDir,p.id,info.name,resourceSource,pkg,lifetime.signal)
     connectionBindings.set(service,bound)
     localDispatch.set(service,dispatch)
     const cancel=()=>lifetime.abort()
@@ -171,6 +177,27 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
   if (grants[0]?.type==='program' && grants[0].fixedCommand) {
     if (pkg.dependencies.length) throw forbidden('A fixed command must be independent')
     const {service,bound,dispatch}=fixedService(config.dataDir,p.id,info.name,resourceSource,sourceBinding,grants[0],lifetime.signal)
+    connectionBindings.set(service,bound)
+    localDispatch.set(service,dispatch)
+    const cancel=()=>lifetime.abort()
+    const instance={services:[service],dispose:async()=>cancel()}
+    cancellation.set(instance,cancel)
+    return instance
+  }
+  if (rules[0]?.webApi) {
+    const {service,bound,dispatch,resolve}=await webApiService(p.id,info.name,pkg,lifetime.signal,{clientId,secret:clientSecret,tenant},dependency)
+    const contracts=rules[0].webApi.contracts
+    if(contracts) service.contracts=apiContracts(contracts,info,pkg.bundle,pkg.identity,lifetime.signal,resolve)
+    else if(info.collect || info.contracts.length) throw forbidden('Missing contract permission')
+    connectionBindings.set(service,bound)
+    localDispatch.set(service,dispatch)
+    const cancel=()=>lifetime.abort()
+    const instance={services:[service],dispose:async()=>cancel()}
+    cancellation.set(instance,cancel)
+    return instance
+  }
+  if (rules[0]?.webAccount) {
+    const {service,bound,dispatch}=webAccountService(p.id,info.name,pkg,lifetime.signal)
     connectionBindings.set(service,bound)
     localDispatch.set(service,dispatch)
     const cancel=()=>lifetime.abort()
@@ -209,6 +236,18 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
   }
   if (rules[0]?.hostApi) {
     const {service,dispatch}=await hostService(p.id,info.name,rules[0],sourceBinding,lifetime.signal,clientId,clientSecret)
+    const api=rules[0].hostApi
+    if(api.contracts) {
+      service.contracts=apiContracts(api.contracts,info,pkg.bundle,pkg.identity,lifetime.signal,conn=>{
+        const match=/^(?:linked-)?(?:personal|oauth)-(\d+)-/.exec(conn.methodId)
+        const option=match && api.signIn?.access?.[Number(match[1])]
+        if(!option?.level || !service.authMethods.some(m=>m.id===conn.methodId && !m.unavailable)) return
+        const scopes=String(conn.credentials.scope??'').split(/\s+/)
+        const selected=[option.scope,...(option.additional??[])]
+        if(!selected.every(s=>scopes.includes(s))) return
+        return {origin:rules[0].origin,access:option.level,backend:'api',scopes:selected}
+      })
+    } else if(info.collect || info.contracts.length) throw forbidden('Missing contract permission')
     // Host API method IDs already include the source and approved rule.
     connectionBindings.set(service, conn => service.authMethods.some(method => method.id === conn.methodId))
     localDispatch.set(service,dispatch)

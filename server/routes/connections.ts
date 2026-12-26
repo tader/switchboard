@@ -1,3 +1,4 @@
+import { gatewayUpload } from '../plugins/sandbox/gateway-service.ts';
 import { boundAttempt, finishAttempt, outcome, redeem, remember, verifyAttempt } from '../diagnostics.ts';
 import { localRoutes } from './local-operations.ts';
 import { plugins } from '../plugins/manager.ts';
@@ -495,7 +496,7 @@ const proxyHandler = async (c: Context<Env>) => {
   let body: Uint8Array | null = null;
   if (!upload && !['GET', 'HEAD'].includes(c.req.method)) {
     body = service && localDispatch.has(service)
-      ? await bufferedBody(c.req.raw)
+      ? await bufferedBody(c.req.raw,c.req.method==='POST' && gatewayUpload(service,url))
       : new Uint8Array(await c.req.arrayBuffer());
   }
   const ex = await execute(c.get('user'), row.id, { method: c.req.method, url, query, headers, body }, c.req.raw.signal, callerFrom(c, 'proxy'), undefined, undefined, upload);

@@ -798,6 +798,24 @@ test('fixed OAuth upgrades require an unchanged application, exact grants and th
   for(const other of [{access:'edit'},{retained:['identity']},{scope:'write'},{application:'personal'},
     {application:{...app,path:'elsewhere'}},{application:{...app,commit:target.commit}}])
     await assert.rejects(inspectHost({...pin,fixedAccess:{...fixedAccess,...other}},'fixed'));
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const successor={...source,commit:target.commit};
+    const old={...manifest,id:app.id,settings:[{key:'clientId',label:'ID'},{key:'clientSecret',label:'Secret',type:'secret' as const}]};
+    const retired=protectSettings({manifest:old,source},{manifest:{...next,id:app.id},source:successor},encrypt(client));
+    run('UPDATE plugins SET source=?,settings_enc=? WHERE id=?',JSON.stringify(successor),retired,app.id);
+    await assert.rejects(inspectHost(pin,'fixed'));
+    const archived={...app,archivedBy:successor.commit};
+    const use=(application:typeof archived)=>({...pin,fixedAccess:{...fixedAccess,application}});
+    for(const change of [{commit:'c'.repeat(40)},{archivedBy:source.commit},{path:'other'}])
+      await assert.rejects(inspectHost(use({...archived,...change}),'fixed'));
+    const review=await inspectHost(use(archived),'fixed');
+    assert(!JSON.stringify(review).includes('fixture-'));
+    await inspectHost(use(archived),'fixed',review.review);
+    const fields=hostFields({id,source:target,manifest:next});
+    const stored=decrypt(one('SELECT settings_enc FROM plugins WHERE id=?',id).settings_enc);
+    assert.deepEqual(fields.map(f=>stored[f.key]),[client.clientId,client.clientSecret]);
+  } finally {db.exec('ROLLBACK');}
   const preview=await inspectHost(pin,'fixed');
   assert(!JSON.stringify(preview).includes('fixture-'));
   db.exec('BEGIN IMMEDIATE');
@@ -817,4 +835,128 @@ test('fixed OAuth upgrades require an unchanged application, exact grants and th
     const installed=decrypt(one('SELECT settings_enc FROM plugins WHERE id=?',id).settings_enc);
     assert.deepEqual(fields.map(f=>installed[f.key]),[client.clientId,client.clientSecret]);
   } finally {db.exec('ROLLBACK');}
+});
+
+test('shared fixed access checks the original binding and renews only through the approved host',async()=>{
+  const {mkdirSync,writeFileSync}=await import('node:fs');
+  const {db}=await import('../server/db.ts');
+  const {sha256}=await import('../server/crypto.ts');
+  const {inspectHost}=await import('../server/plugins/migrate-host.ts');
+  const {connectionStamp}=await import('../server/plugins/upgrade-settings.ts');
+  const {approve,isolatedPackage,saveDecision}=await import('../server/plugins/sandbox/approval.ts');
+  const {hostService}=await import('../server/plugins/sandbox/host-api.ts');
+  const {plugins}=await import('../server/plugins/manager.ts');
+  const {localDispatch}=await import('../server/plugins/sandbox/instance.ts');
+  const {loadConnection,toView}=await import('../server/connections.ts');
+  const {execute}=await import('../server/proxy.ts');
+  const id='library',dir=join(root,'plugins',id);
+  const target={...source,path:'plugins/library',commit:'b'.repeat(40)};
+  const origin='https://api.example.org';
+  const signIn={authorizeUrl:'https://login.example.org/auth',tokenUrl:'https://login.example.org/token',
+    confidential:true,scopes:['identity'],access:[{scope:'read',readOnly:true},{scope:'write'}]};
+  const permissions={version:1,required:[{type:'network.http',rules:[{
+    origin,path:'/books',methods:['GET','POST'],hostApi:{identityPath:'/books/me',signIn},
+  }]}]};
+  const next={id,name:'Library',version:'2.0.0',permissions} as PluginManifest;
+  mkdirSync(dir,{recursive:true});
+  writeFileSync(join(dir,'plugin.json'),JSON.stringify(next));
+  writeFileSync(join(dir,'index.ts'),'throw Error()');
+  const pkg=isolatedPackage(dir,next,target);
+  saveDecision(id,approve(pkg,'admin',[]));
+  const client={clientId:'client',clientSecret:'fixture-secret'};
+  const context=JSON.stringify([signIn.tokenUrl,client.clientId,'post','delegated-user',null]);
+  const retained=['identity','read','other'];
+  const credentials=encrypt({accessToken:'fixture-token',refreshToken:'fixture-refresh',scope:retained.join(' '),expiresAt:1});
+  const user={id:'viewer',username:'viewer',role:'user' as const,disabled:false,hasPassword:false,createdAt:1};
+  run("INSERT INTO users(id,username,created_at) VALUES('viewer','viewer',1)");
+  const shared={id:'cred_one',service:'other',baseUrl:origin,hosts:['api.example.org','old.example.org'],
+    scopes:['identity','read'],path:'/books',methods:['GET'],readOnly:true};
+  const binding={context,baseUrl:origin,hosts:shared.hosts,scopes:shared.scopes};
+  run(`INSERT INTO credentials(id,user_id,name,service_id,method_id,format,kind,context_enc,config_keys,config_enc,
+    credentials_enc,account_id,account_label,created_at,updated_at) VALUES('cred_one','viewer','shared','other','oauth',
+    'oauth2/bearer/v1','oauth',?,'["clientId","clientSecret"]',?,?,'person','Person',1,1)`,encrypt(context),encrypt(client),credentials);
+  run(`INSERT INTO connections(id,user_id,service_id,method_id,name,account_id,account_label,config_enc,credential_id,
+    credential_binding_enc,created_at,updated_at) VALUES('linked','viewer',?,'oauth','books','person','Person',?,'cred_one',?,1,1)`,
+    id,encrypt({access:'view'}),encrypt(binding));
+  const read=()=>one("SELECT * FROM connections WHERE id='linked'");
+  const grant=()=>one("SELECT * FROM credentials WHERE id='cred_one'");
+  const original=read(),originalGrant=grant();
+  const settings=protectSettings({source:{...source,path:target.path},manifest:{...manifest,id}},
+    {manifest:next,source:target},null,[connectionStamp(original)]);
+  run('INSERT INTO plugins(id,source,settings_enc) VALUES(?,?,?)',id,JSON.stringify(target),settings);
+  const fixedAccess={access:'view',scope:'read',digest:pkg.digest,retained,application:'personal',shared};
+  const pin={id,repo:source.repo,path:target.path,from:source.commit,to:target.commit,permissions,fixedAccess};
+  for (const change of [{id:'different'},{service:id},{baseUrl:origin+'/other'},{scopes:['identity']},
+    {hosts:['api.example.org']},{path:'/books/shelf'},{methods:['POST']}])
+    await assert.rejects(inspectHost({...pin,fixedAccess:{...fixedAccess,shared:{...shared,...change}}},'linked'));
+  const preview=await inspectHost(pin,'linked');
+  assert(!JSON.stringify(preview).includes('fixture-'));
+  for(const [field,value] of [['context_enc',encrypt('other')],['account_id','another'],['status','revoked'],
+    ['credentials_enc',encrypt({accessToken:'fixture-token',scope:'identity read'})],['config_enc',encrypt({...client,clientId:'other'})]]) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      run("UPDATE credentials SET "+field+"=? WHERE id='cred_one'",value);
+      await assert.rejects(inspectHost(pin,'linked'));
+    } finally {db.exec('ROLLBACK');}
+  }
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    run("UPDATE credentials SET version=version+1 WHERE id='cred_one'");
+    await assert.rejects(inspectHost(pin,'linked',preview.review));
+  } finally {db.exec('ROLLBACK');}
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    await inspectHost(pin,'linked',preview.review);
+    const migrated=read();
+    for(const key of ['credential_id','account_id','binding_revision','credentials_enc']) assert.equal(migrated[key],original[key]);
+    assert.deepEqual(grant(),originalGrant);
+    assert.deepEqual(decrypt(migrated.credential_binding_enc),{...binding,baseUrl:origin+'/books',hosts:['api.example.org']});
+    const permission=pkg.declaration.required[0];
+    assert(permission.type==='network.http');
+    let renewals=0,calls=0,expanded=false;
+    const {service,dispatch}=await hostService(id,next.name,permission.rules[0],sha256(pkg.identity),
+      new AbortController().signal,undefined,undefined,async(_,url,_signal,method,body,_cookies,_values,_stream,_upload,_before,h)=>{
+        if(url===signIn.tokenUrl) {
+          renewals++;
+          assert.equal(method,'POST');
+          assert(body instanceof URLSearchParams);
+          assert.equal(body.get('client_secret'),client.clientSecret);
+          assert.equal(body.get('refresh_token'),'fixture-refresh');
+          return Response.json({access_token:'renewed',refresh_token:'rotated',scope:retained.join(' ')+(expanded?' write':''),expires_in:3600});
+        }
+        calls++;
+        assert.equal(url,origin+'/books/one');
+        assert.equal(h?.authorization,'Bearer renewed');
+        return Response.json({ok:true});
+      });
+    localDispatch.set(service,dispatch);
+    plugins.services.set(id,{service,pluginId:id});
+    assert(!JSON.stringify(toView(migrated)).includes('fixture-'));
+    const loaded=loadConnection(user.id,'linked');
+    assert.equal(loaded.method.token,undefined);
+    const hidden=service.authMethods.find(m=>m.id===migrated.method_id);
+    assert(hidden?.hidden && hidden.token);
+    await assert.rejects(async()=>hidden.token!(loaded.conn,{}));
+    await assert.rejects(async()=>hidden.connect({config:loaded.conn.config,callbackUrl:'',state:'test'}));
+    const proxy=(url:string,method='GET')=>execute(user,'linked',{method,url});
+    await assert.rejects(proxy('one','POST'));
+    await assert.rejects(proxy('one?_method=DELETE'));
+    await assert.rejects(proxy(origin+'/elsewhere'));
+    await assert.rejects(proxy('https://old.example.org/books/one'));
+    assert.equal(renewals,0);
+    expanded=true;
+    await assert.rejects(proxy('one'));
+    assert.equal(calls,0);
+    assert.deepEqual(grant(),originalGrant);
+    expanded=false;
+    for(let i=0;i<2;i++) assert.deepEqual(await (await proxy('one')).response.json(),{ok:true});
+    assert.equal(calls,2);
+    assert.equal(renewals,2);
+    assert.equal(decrypt(grant().credentials_enc).refreshToken,'rotated');
+    assert.equal(grant().version,originalGrant.version+1);
+    assert.equal(read().credentials_enc,null);
+    run("UPDATE credentials SET service_id='different' WHERE id='cred_one'");
+    await assert.rejects(proxy('one'));
+    assert.equal(calls,2);
+  } finally {plugins.services.delete(id);db.exec('ROLLBACK');}
 });

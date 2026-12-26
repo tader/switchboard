@@ -130,6 +130,9 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
         <p className="break-all">POST {grant.bridge.gateway[grant.actions?.[0]==='write'?'write':'read'].join(', ')}</p>
       </div>}
       {grant.type === 'program' && !grant.bridge && !grant.fixedCommand && <div className="space-y-1">Run {grant.name} {grant.background ? 'in the background until stopped or revoked' : 'in the foreground'} from {grant.repository} with the server account’s full permissions. Actions include {grant.actions?.join(', ')}. This program can access files, credentials and networks outside the plugin’s permissions. Separate host approval is required. Independent child processes may keep running after revocation.
+        {grant.authority && <p>Use a session from {grant.authority.provider} for {grant.authority.consumer}. Verify the account at {grant.authority.origin}{grant.authority.identity}. The external sign-in program handles session credentials. Browser sign-in can reach both public and local networks. Desktop import reads local application files and a macOS Keychain item.</p>}
+        {grant.authority?.client && <p>Switchboard sends credentials to {grant.authority.origin}. Approved paths and scopes by action</p>}
+        {grant.authority?.client && <pre className="whitespace-pre-wrap break-all">{JSON.stringify(grant.authority.client,null,2)}</pre>}
         {grant.workflow && <p>Transfer approved browser lookup cookies to this program. POST {grant.workflow.base}/{'{id}'}/preview starts a five-minute session. Commit requires the exact preview. Cancel closes the session.</p>}</div>}
       {grant.type === 'network.connect' && <strong>Internet access to a server chosen per connection, including all paths and methods.</strong>}
       {grant.type === 'network.local' && <strong>Local network access including localhost, all paths and methods on the chosen server.</strong>}
@@ -153,6 +156,45 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
             <summary className="cursor-pointer">Review XML request template</summary>
             <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all">{JSON.stringify(rule.navigation,null,2)}</pre>
           </details>
+        </div>}
+            {(rule.hostApi?.contracts || rule.webApi?.contracts) && <div>
+              <p>Plugin code can read the responses below during contract calls.{(rule.hostApi?.contracts ?? rule.webApi?.contracts)?.storage?' It can save data for this connection.':''}</p>
+              {(rule.hostApi?.contracts ?? rule.webApi?.contracts)?.operations.map(op=><details key={op.name}>
+                <summary>{op.name} · {op.access.join(', ')}</summary>
+                {op.extended && <p>Up to 256 calls and 25 MiB per message. The same write can retry up to three times after HTTP 429.</p>}
+                {op.routes.map((route,i)=><p key={i}>{route.methods.join(', ')} {route.origin}{route.path}
+                  {route.query?.length?' · Query '+route.query.join(', '):''}
+                  {route.fixed?' · '+new URLSearchParams(route.fixed).toString():''}
+                  {route.headers?.length?' · Headers '+route.headers.join(', '):''}</p>)}
+              </details>)}
+            </div>}
+        {rule.webApi && <div className="space-y-1">
+          <strong>Delegated access to {rule.webApi.service}</strong>
+          <p>Switchboard can use the account you select, including a shared browser account, to send authenticated requests to paths under this API with any query. The worker does not receive tokens.</p>
+          <code className="block">Identity check · GET {rule.origin}{rule.webApi.identityPath}{rule.webApi.account.identity.query ? '?'+rule.webApi.account.identity.query : ''}</code>
+          <code className="block">Renew · POST {rule.webApi.account.issuer}/&lt;tenant&gt;{rule.webApi.account.tokenPath}</code>
+          <p>Browser account scopes include {rule.webApi.account.scopes.join(', ')}.</p>
+          {rule.webApi.fallback && <p>If needed, Switchboard can also obtain a token with {rule.webApi.fallback.scopes.join(', ')} and send it to {rule.webApi.fallback.origin}{rule.webApi.fallback.path}.</p>}
+          {rule.webApi.app && <>
+            <p>Use your application or the one configured for {rule.webApi.app.owner}. Sign in at {rule.webApi.account.issuer}/&lt;tenant&gt;{rule.webApi.app.authorizePath} or request a code at {rule.webApi.account.issuer}/&lt;tenant&gt;{rule.webApi.app.devicePath}.</p>
+            <p>Application permissions include {rule.webApi.app.scopes.join(', ')}.</p>
+          </>}
+          {rule.webApi.custom ? <p>You choose additional permissions when connecting. OAuth grants access to the full API within the permissions you consent to.</p> :
+            rule.webApi.access.map(level=><p key={level.value}>{level.label} · {level.scopes.join(', ')}</p>)}
+          <details>
+            <summary className="cursor-pointer">Review account, routes and request limits</summary>
+            <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all">{JSON.stringify(rule.webApi,null,2)}</pre>
+          </details>
+        </div>}
+        {rule.webAccount && <div className="space-y-1">
+          <strong>Browser account and renewable credentials</strong>
+          <p>Switchboard captures a refresh token from a successful sign-in. Only the first client is used for new sign-ins. Other listed clients can renew existing accounts.</p>
+          {rule.webAccount.clients.map(c=><code className="block" key={c.id}>{c.id} from {c.origins.join(', ')}</code>)}
+          {rule.webAccount.capturePaths.map(path=><code className="block" key={path}>Observe POST {rule.webAccount!.issuer}/&lt;tenant&gt;{path}</code>)}
+          <code className="block">Renew with POST {rule.webAccount.issuer}/&lt;tenant&gt;{rule.webAccount.tokenPath}</code>
+          <p>Requested scopes include {rule.webAccount.scopes.join(', ')}.</p>
+          {rule.webAccount.audiences?.map(a=><p key={a.backend}>Linked services can also obtain tokens for {a.origin} with {a.scopes.join(', ')}.</p>)}
+          <p>Switchboard checks {rule.webAccount.tenantClaim} and {rule.webAccount.subjectClaim} against the identity endpoint{rule.webAccount.identity.query ? ' with ?'+rule.webAccount.identity.query : ''}. The plugin cannot read tokens. Compatible connections and explicitly trusted peers can use these credentials.</p>
         </div>}
         {rule.pairing && <div className="space-y-1">
           <strong>Device pairing and server discovery</strong>
@@ -200,7 +242,7 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
         {rule.queryBody && <p>Only these lookup fields are allowed. <code>{JSON.stringify(rule.queryBody)}</code> Text limits are in characters. Numeric fields accept 1 to 32 digits between any specified prefix and suffix.</p>}
         {rule.viaBrowser && <p>Use the temporary browser session{rule.viaBrowser.projectForm?' to prepare and submit form changes':''}{rule.viaBrowser.incomingPath?' only for '+rule.viaBrowser.incomingPath:''}.{rule.viaBrowser.singleItem?' Require one JSON item with '+rule.viaBrowser.singleItem.key+' set to '+rule.viaBrowser.singleItem.value+'.':''}</p>}
         {rule.hostApi && <div className="mt-2 space-y-3">
-          <div className="space-y-1">Switchboard sends credentials to this path and all paths below it, with any query. The plugin cannot read credentials or responses.</div>
+          <div className="space-y-1">Switchboard sends credentials to this path and all paths below it, with any query. {rule.hostApi.contracts?'Credentials stay on the host. Contract calls can return data to the plugin.':'The plugin cannot read credentials or responses.'}</div>
           <div className="space-y-1">
             {rule.hostApi.identityPath && <p><strong>Account check</strong> <code className="block">{rule.hostApi.identityOrigin ?? rule.origin}{rule.hostApi.identityPath}</code></p>}
             {rule.hostApi.serviceAccount && <>
@@ -208,6 +250,7 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
               <p>Signed assertions go to <code className="block">{rule.hostApi.serviceAccount.tokenUrl}</code></p>
               {rule.hostApi.serviceAccount.access.map(a=><p key={a.scope}>{a.readOnly?'Read only':'Read and write'} · <code>{a.scope}</code></p>)}
             </>}
+            {rule.hostApi.preview && <p>Activity previews may include up to {rule.hostApi.preview.limit} bytes of <code>{rule.hostApi.preview.field}</code> from GET <code>{rule.hostApi.preview.path}</code>.</p>}
             {rule.hostApi.personalToken && <p>Accept personal API tokens for this service.</p>}
             {rule.hostApi.uploadOrigin && <p><strong>Authenticated POST uploads</strong> <code className="block">{rule.hostApi.uploadOrigin}{rule.path}</code></p>}
             {rule.hostApi.reference && <p><strong>API reference without credentials</strong> <code className="block">{rule.hostApi.reference.url}</code></p>}
@@ -225,9 +268,11 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
             </div>
             {rule.hostApi.signIn.access ? <div>
               {!!rule.hostApi.signIn.scopes.length && <p><strong>Required scopes</strong> {rule.hostApi.signIn.scopes.join(', ')}</p>}
-              <p>The connection owner selects one additional scope.</p>
+              <p>The connection owner selects one access option.</p>
               <ul className="ml-4 list-disc">{rule.hostApi.signIn.access.map(choice=><li key={choice.scope}>
-                <code>{choice.scope}</code>{choice.readOnly && ' (GET and HEAD only)'}
+                <code>{[choice.scope,...(choice.additional??[])].join(', ')}</code>{choice.readOnly && ' (GET and HEAD only)'}
+                {choice.writes && <details><summary>Allowed writes ({choice.writes.length})</summary>
+                  {choice.writes.map((w,i)=><code className="block" key={i}>{w.method} {w.path}</code>)}</details>}
               </li>)}</ul>
             </div> : <div>
               <p><strong>Available scopes</strong> {rule.hostApi.signIn.scopes.join(', ') || 'None'}</p>

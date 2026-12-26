@@ -16,6 +16,10 @@ type Rule=Extract<Grant,{type:'network.http'}>['rules'][number]
 const digest=(data:unknown)=>createHash('sha256').update(JSON.stringify(data)).digest('hex')
 const validToken=(s:unknown):s is string=>typeof s==='string' && /^[a-zA-Z0-9._~+/-]{1,16384}=*$/.test(s) && s.length<=16384
 
+// Only host-created, migration-only methods may refresh a shared grant here.
+const fixedIssuers=new WeakMap<AuthMethod,NonNullable<AuthMethod['token']>>()
+export const fixedIssuer=(method:AuthMethod)=>fixedIssuers.get(method)
+
 export function sameScopes(value:unknown,expected:string[]) {
   if(typeof value!=='string') return false
   const granted=new Set(value.split(/\s+/).filter(Boolean))
@@ -38,8 +42,23 @@ export function serviceKey(key:Record<string,unknown>,subject:string,tokenUrl:st
 export function hostFields(p:Pick<PluginRecord,'id'|'source'|'manifest'>):Field[] {
   const parsed=permissionSchema.safeParse(p.manifest.permissions)
   const grant=parsed.success && parsed.data.required[0]
+  if (grant && grant.type==='program' && grant.authority?.client) {
+    const key='sbOAuth_'+digest([p.id,p.source?.repo.toLowerCase(),p.source?.path,grant])
+    return [{key:key+'_id',label:'OAuth client ID for '+grant.authority.origin},
+      {key:key+'_secret',label:'OAuth client secret',type:'secret'},
+      {key:key+'_events',label:'Use an app for event streams',type:'boolean'},
+      {key:key+'_app',label:'Event application ID'},
+      {key:key+'_appToken',label:'Event application token',type:'secret'}]
+  }
   if (!grant || grant.type!=='network.http') return []
   const rule=grant.rules[0]
+  if (rule.webApi?.app?.owner===p.id) {
+    const api=rule.webApi,issuer=api.account.issuer
+    const key='sbOAuth_'+digest([p.id,p.source?.repo.toLowerCase(),p.source?.path,rule.origin,rule.path,api.app,api.account])
+    return [{key:key+'_id',label:'OAuth client ID for '+issuer},
+      {key:key+'_secret',label:'OAuth client secret for '+issuer,type:'secret'},
+      {key:key+'_tenant',label:'Default tenant',placeholder:api.app!.tenant}]
+  }
   const login=grant.rules.find(r=>r.profile?.login && !r.profile.login.publicClient)?.profile?.login
   if (login) {
     const key='sbOAuth_'+digest([p.id,p.source?.repo.toLowerCase(),p.source?.path,grant.rules])
@@ -73,6 +92,16 @@ export function checkApiTarget(rule:Rule,url:URL,method:string) {
       (rule.path!=='/' && (url.pathname!==rule.path && !url.pathname.startsWith(rule.path+'/') ||
         /%(?:25|2e|2f|5c)/i.test(url.pathname) || url.pathname.includes('//'))))
     throw forbidden('Outside the approved API')
+}
+
+function writeAllowed(routes:{method:string;path:string}[]|undefined,url:URL,method:string) {
+  if(!routes || method==='GET' || method==='HEAD') return true
+  const path=url.pathname.split('/')
+  return routes.some(r=>{
+    const parts=r.path.split('/')
+    return r.method===method && parts.length===path.length &&
+      parts.every((p,i)=>p==='{id}' ? /^[a-zA-Z0-9_-]+$/.test(path[i]) : p===path[i])
+  })
 }
 
 export function parseReference(text:string,format:string) {
@@ -116,7 +145,8 @@ export async function hostService(id:string,name:string,rule:Rule,source:string,
     return {id:String(subject),label:String(subject)}
   }
   const methods:AuthMethod[]=[]
-  function add(method:AuthMethod,readOnly=false) {
+  const migrated:AuthMethod[]=[]
+  function add(method:AuthMethod,readOnly=false,writes?:{method:string;path:string}[]) {
     const authorize=method.authorize
     // Changing source, app identity or the approved API retires prior methods.
     method.id=method.id+'-'+digest([source,rule,method.id,method.id==='token' || method.id.startsWith('personal-')?null:clientId]).slice(0,32)
@@ -126,6 +156,7 @@ export async function hostService(id:string,name:string,rule:Rule,source:string,
       if (method.unavailable || conn.methodId!==method.id) throw forbidden('Reconnect this account')
       checkApiTarget(rule,req.url,req.method)
       if (readOnly && !['GET','HEAD'].includes(req.method)) throw forbidden('Read-only connection')
+      if(!writeAllowed(writes,req.url,req.method)) throw forbidden('Outside the approved write routes')
       const result=await authorize(req,conn,opts)
       lifetime.throwIfAborted()
       return result
@@ -246,7 +277,7 @@ export async function hostService(id:string,name:string,rule:Rule,source:string,
       unavailable:clientId && (!auth.confidential || secret)?undefined:unavailable}
     if (auth.access) {
       for (const [index,option] of auth.access.entries()) {
-        const fixed=[...auth.scopes,option.scope]
+        const fixed=[...auth.scopes,option.scope,...(option.additional??[])]
         for (const personal of auth.confidential && !auth.basic?[false,true]:[false]) {
           const method=authorizationCode({...browser,id:(personal?'personal-':'oauth-')+index,
             fields:personal?[
@@ -255,7 +286,7 @@ export async function hostService(id:string,name:string,rule:Rule,source:string,
             ]:[],
             ...(personal?{clientId:(c:Record<string,string>)=>c.clientId,clientSecret:(c:Record<string,string>)=>c.clientSecret,
               unavailable:undefined}:{}),
-            name:(personal?'Personal application · ':'')+(option.readOnly?'Read only · ':'Sign in · ')+option.scope,
+            name:(personal?'Personal application · ':'')+(option.readOnly?'Read only · ':'Sign in · ')+[option.scope,...(option.additional??[])].join(', '),
             scopes:config=>{
               if (config.__credentialScopes!==undefined) throw forbidden('Unexpected scopes')
               return fixed
@@ -275,7 +306,51 @@ export async function hostService(id:string,name:string,rule:Rule,source:string,
               exchange:form=>exchange(form,false,retained)})
             return legacy.authorize(request,connection,opts)
           }
-          add(method,option.readOnly)
+          add(method,option.readOnly,option.writes)
+          if (!auth.confidential || auth.basic) continue
+          // The converter alone supplies the link and retained scope set. Never
+          // request those broader scopes at sign-in or offer a new link.
+          const blocked=()=>{throw forbidden('Use a new independent sign-in')}
+          const linked:AuthMethod={
+            id:'linked-'+method.id,name:method.name,hidden:true,unavailable:method.unavailable,
+            connect:blocked,authorize:blocked,token:blocked,
+            reusable:{
+              kind:'oauth',format:'oauth2/bearer/v1',configKeys:['clientId','clientSecret'],
+              context:cfg=>JSON.stringify([auth.tokenUrl,personal?cfg.clientId:clientId,'post','delegated-user',null]),
+              requiredScopes:cfg=>cfg.fixedLink ? fixed : blocked(),
+              grantedScopes:creds=>String(creds.scope??'').split(/\s+/),
+              applyToken:(req,_conn,token)=>{req.headers.set('authorization','Bearer '+token.accessToken)},
+              validate:conn=>conn.config.fixedLink ? account(conn.credentials.accessToken) : blocked(),
+              allowRequest:(req,conn)=>{
+                try {
+                  checkApiTarget(rule,req.url,req.method)
+                  decodeURIComponent(req.url.pathname)
+                  return !lifetime.aborted && !linked.unavailable && conn.methodId===linked.id &&
+                    conn.config.fixedLink?.account===conn.account?.id && Array.isArray(conn.config.retainedScopes) &&
+                    sameScopes(conn.credentials.scope,conn.config.retainedScopes) &&
+                    writeAllowed(option.writes,req.url,req.method) &&
+                    (!option.readOnly || ['GET','HEAD'].includes(req.method)) &&
+                    !['x-http-method-override','x-http-method','x-method-override'].some(h=>req.headers.has(h))
+                } catch {return false}
+              }
+            },
+          }
+          // Keep the refresh callback out of the public token method and out
+          // of fallback issuer selection for unrelated consumers.
+          fixedIssuers.set(linked,async(conn,opts)=>{
+            lifetime.throwIfAborted()
+            const {retainedScopes:retained,fixedLink}=conn.config
+            if (linked.unavailable || conn.methodId!==linked.id || !fixedLink || fixedLink.account!==conn.account?.id ||
+                !Array.isArray(retained) || !fixed.every(scope=>retained.includes(scope)) ||
+                !sameScopes(conn.credentials.scope,retained)) blocked()
+            const issuer=authorizationCode({...browser,
+              ...(personal?{clientId:conn.config.clientId,clientSecret:conn.config.clientSecret}:{}),
+              exchange:form=>exchange(form,false,retained)})
+            const result=await issuer.token!(conn,opts)
+            lifetime.throwIfAborted()
+            return result
+          })
+          migrated.push(linked)
         }
       }
     } else add(authorizationCode(browser))
@@ -284,9 +359,12 @@ export async function hostService(id:string,name:string,rule:Rule,source:string,
     if (auth.clientCredentials) add(clientCredentials({...shared,id:'app',name:'Application access',
       identify:()=>({id:'app',label:'Application'}),unavailable:clientId && secret?undefined:unavailable}))
   }
+  methods.push(...migrated)
   let cache:{at:number;doc:object}|undefined
   const ref=api.reference
   const service:ServiceDefinition={id,name,baseUrl,allowedHosts:[new URL(baseUrl).host,...(api.uploadOrigin?[new URL(api.uploadOrigin).host]:[])],
+    outputPreviews:api.preview?[{origin:rule.origin,method:'GET',path:api.preview.path,authMethods:methods.map(m=>m.id),
+      fields:{[api.preview.field]:{maxBytes:api.preview.limit}}}]:undefined,
     authMethods:methods,openapi:ref?async()=>{
       lifetime.throwIfAborted()
       if (cache && Date.now()-cache.at<86400000) return cache.doc
