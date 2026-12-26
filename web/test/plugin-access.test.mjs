@@ -14,6 +14,11 @@ test('review renders distinct browser, program, API and unrestricted warnings', 
   t.after(() => vite.close());
   const { GrantList, UnrestrictedNotice } = await vite.ssrLoadModule('/src/components/PluginChanges.tsx');
   const render = grant => renderToStaticMarkup(createElement(GrantList, { grants: [grant] }));
+  const site = renderToStaticMarkup(createElement(GrantList, {site:{domain:'example.org',page:'/catalog'},grants:[
+    {type:'network.http',rules:[{origin:'https://tenant.invalid',methods:['GET'],query:[],path:'/__page__'}]},
+  ]}));
+  assert.ok(site.includes('https://*.example.org/catalog'));
+  assert.doesNotMatch(site,/tenant\.invalid|__page__/);
   const managed = render({type:'network.http',rules:[{origin:'https://records.example.org',path:'/',query:[],methods:['GET'],
     hostApi:{profiles:{domain:'example.org',serviceAccounts:true},identityPath:'/subject',signIn:{
       authorizeUrl:'https://auth.example.org/authorize',tokenUrl:'https://auth.example.org/token',scopes:['identity']}}}]});
@@ -180,6 +185,9 @@ test('review reports missing approvals and validates server lists across all req
     { type: 'storage' }, { type: 'network.http', rules: [{}, {}] },
   ] } };
   assert.equal(reviewIssue(change, true, '').target, 'server');
+  const scoped = {...change, permissions:{...change.permissions,tenantPage:true,connectionSite:{domain:'example.org',page:'/catalog'}}};
+  assert.equal(reviewIssue(scoped, true, ''), undefined);
+  assert.equal(reviewIssue(scoped, false, '').target, 'approval');
   assert.equal(reviewIssue(change, false, 'https://example.org').target, 'approval');
   assert.equal(reviewIssue(change, true, 'https://example.org'), undefined);
   for (const rule of [{profile: {}}, {pairing: {}}]) {

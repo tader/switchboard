@@ -222,7 +222,9 @@ export function isolatedPackage(dir:string, manifest:PluginManifest, source?:Sou
   const declaration = permissionSchema.parse('permissions' in manifest ? manifest.permissions : undefined)
   const previous = prior(manifest.id)
   const review = reviewUpdate(previous?.unrestricted ? undefined : previous,identity,declaration)
-  const tenants=previous?.source===identity && declaration.tenant ? previous.tenants : undefined
+  const priorSites=previous?.source===identity && declaration.tenant ? previous.tenants : undefined
+  // Keep compatible method IDs for connections created under exact-page approval.
+  const tenants=declaration.connectionSite ? (priorSites??[]).filter(entry=>validTenants(declaration,[entry])) : priorSites
   if (!!declaration.tenant!==!!previous?.tenants || !validTenants(declaration,tenants))
     review.requiresReview=true
   const dependencies=dependencyIds(manifest)
@@ -245,7 +247,7 @@ export function approve(pkg:ReturnType<typeof isolatedPackage>, actor:string, fe
       !grants.some(g=>g.type==='browser' && g.mode==='interactive' || g.type==='network.http' && g.formLogin))
     throw badRequest('Choose a sign-in method for this service')
   if (!grants.every(executable)) throw badRequest('This runtime does not support a selected permission')
-  return {source:pkg.identity, tenants, dependencies:pkg.dependencies, digest:pkg.digest, grants, features:enabled, actor, at:now()}
+  return {source:pkg.identity, connectionSite:pkg.declaration.connectionSite, tenants, dependencies:pkg.dependencies, digest:pkg.digest, grants, features:enabled, actor, at:now()}
 }
 
 // Hash every file that will be copied into the unrestricted module directory.

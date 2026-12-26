@@ -90,6 +90,25 @@ test('tenant pages bind one reviewed path per server, including navigation liter
     {...read,origin:tenantTemplate,path:'/__page__'},
     {...choose,origin:tenantTemplate,navigation:['<select page="/__page__">',{type:'integer'},'</select>']},
   ]}]}
+  const {siteOrigin}=await import('../server/plugins/sandbox/permissions.ts')
+  const connectionSite={domain:'example.org',page:'/catalog/items'}
+  const dynamic={...template,connectionSite,required:template.required.map(g=>({...g,rules:g.rules.map(r=>({...r,peerSession:true}))}))}
+  const scoped=permissionSchema.parse(dynamic)
+  const approved=reviewUpdate(undefined,'source',scoped).candidate
+  assert(!reviewUpdate(approved,'source',scoped).requiresReview)
+  assert(reviewUpdate(approved,'source',{...scoped,connectionSite:undefined}).requiresReview)
+  for(const change of [{page:'/other'},{domain:'example.com'}])
+    assert(reviewUpdate(approved,'source',{...scoped,connectionSite:{...connectionSite,...change}}).requiresReview)
+  assert(validTenants(scoped,[]))
+  assert(validTenants(scoped,['https://one.example.org/catalog/items']))
+  assert(!validTenants(scoped,['https://one.example.org/different']))
+  assert.equal(siteOrigin(connectionSite,'https://one.example.org/'),'https://one.example.org')
+  for(const raw of ['http://one.example.org','https://example.org','https://one.example.org.example.com',
+    'https://one.two.example.org','https://one.example.org:8080','https://user@one.example.org',
+    'https://one.example.org/path','https://one.example.org?x','https://one.example.org#x'])
+    assert.equal(siteOrigin(connectionSite,raw),undefined)
+  for(const page of ['/select','/__page__','/a/../b','/path?q=1'])
+    assert.throws(()=>permissionSchema.parse({...dynamic,connectionSite:{...connectionSite,page}}))
   const parsed=permissionSchema.parse(template)
   assert(validTenants(parsed,[origin+'/items/one']))
   for(const pages of [[origin],[origin+'/'],[origin+'/items?q=1'],[origin+'/select'],

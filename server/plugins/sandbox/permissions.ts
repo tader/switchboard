@@ -261,15 +261,33 @@ export const tenantPages=z.array(z.string().max(512).refine(raw=>{
     /^\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/.test(url.pathname) && url.pathname!=='/__page__'
 })).min(1).max(16).refine(items=>new Set(items.map(item=>URL.parse(item)?.origin)).size===items.length)
 
+const connectionSite=z.strictObject({
+  domain:z.string().max(188).regex(/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/),
+  page:z.string().max(256),
+})
+
+export function siteOrigin(site:z.output<typeof connectionSite>,input:unknown) {
+  if(typeof input!=='string') return
+  const raw=input.trim()
+  const url=URL.parse(raw)
+  if(!url || (raw!==url.origin && raw!==url.origin+'/') || !tenantOrigins.safeParse([url.origin]).success) return
+  const [label,...suffix]=url.hostname.split('.')
+  if(!url.port && suffix.join('.')===site.domain && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) return url.origin
+}
+
 export const permissionSchema = z.strictObject({
   version:z.literal(1),
   tenant:z.literal(true).optional(),
   tenantPage:z.literal(true).optional(),
+  connectionSite:connectionSite.optional(),
   required:z.array(grant).max(128),
   optional:z.array(z.strictObject({ feature:key, reason:z.string().trim().min(1).max(512), grants:list(grant) })).max(64).default([]),
 }).refine(value => new Set(value.optional.map(o => o.feature)).size === value.optional.length)
   .refine(value=>{
     const all=[...value.required,...value.optional.flatMap(o=>o.grants)]
+    if (value.connectionSite && (!value.tenantPage || !value.tenant ||
+        !all.every(g=>g.type==='browser' || g.type==='network.http' && g.rules.every(r=>r.peerSession)) ||
+        !validTenants(value,[]))) return false
     if (all.some(g=>g.type==='program' && g.authority)) {
       const [base]=value.required
       if (value.required.length!==1 || base.type!=='program' || !base.authority || value.tenant || value.tenantPage) return false
@@ -451,12 +469,15 @@ export function bindTenant(grants:Grant[],server:string,page?:string):Grant[] {
 
 export function validTenants(declaration:Permissions,entries?:string[]) {
   if (!declaration.tenant) return entries===undefined
+  const site=declaration.connectionSite
+  if (site && entries?.length===0) entries=['https://site.'+site.domain+site.page]
   if (declaration.required.some(g=>g.type==='network.http' && g.rules.some(r=>r.profile || r.pairing)))
     return entries?.length===0 || tenantOrigins.safeParse(entries).success
   if (!(declaration.tenantPage?tenantPages:tenantOrigins).safeParse(entries).success) return false
   const grants=[...declaration.required,...declaration.optional.flatMap(o=>o.grants)]
   return entries!.every(entry=>{
     const {origin,pathname}=new URL(entry)
+    if(site && (siteOrigin(site,origin)!==origin || site.page!==pathname)) return false
     let bound:Grant[]
     try { bound=bindTenant(grants,origin,declaration.tenantPage?pathname:undefined) }
     catch { return false }
@@ -535,6 +556,7 @@ export function covers(previous:Grant[], next:Grant): boolean {
 }
 
 export interface Approval {
+  connectionSite?: Permissions['connectionSite']
   source: string
   grants: Grant[]
   features: string[]
@@ -550,7 +572,10 @@ export function reviewUpdate(previous: Approval | undefined, source: string, nex
   const features = enabled.filter(o => o.grants.every(g => !added.includes(g))).map(o => o.feature)
   const grants = selectedGrants(next, features)
   const removed = previous?.grants.filter(g=>!same || !covers(grants,g)) ?? []
-  return { requiresReview: !same || added.length > 0, added, removed, candidate: {source, features, grants} }
+  const siteChanged = previous?.connectionSite?.domain !== next.connectionSite?.domain ||
+    previous?.connectionSite?.page !== next.connectionSite?.page
+  return { requiresReview: !same || siteChanged || added.length > 0, added, removed,
+    candidate: {source, features, grants, ...(next.connectionSite ? {connectionSite:next.connectionSite} : {})} }
 }
 
 // This only matches request syntax. The transport must pin the checked address

@@ -95,13 +95,14 @@ export function UnrestrictedNotice() {
   return <p>This plugin runs inside Switchboard. It can read all credentials, access files, reach local networks and start other programs with the server account’s permissions. Updates retain full access unless the source changes or a dependency is added. Revocation cannot undo copied data or stop independent processes.</p>;
 }
 
-export function GrantList({ grants }: { grants: PluginGrant[] }) {
+export function GrantList({ grants, site }: { grants: PluginGrant[]; site?:Permissions['connectionSite'] }) {
+  const display = (text:string) => site ? text.replaceAll('https://tenant.invalid', 'https://*.'+site.domain).replaceAll('/__page__',site.page) : text;
   return <ul className="space-y-1 [overflow-wrap:anywhere] text-xs">
     {grants.map((grant, i) => <li key={i}>
       {grant.type === 'secrets.read' && <strong>Read the value of {grant.name} supplied for this connection. Revoking access cannot erase copies.</strong>}
       {grant.type === 'filesystem' && <p>Folder {grant.root} · {grant.mode}{grant.contractOnly && " · Host-handled only. Plugin code receives no file access from this grant."}{grant.listing && " · Authorized clients can list and read files if the owner enables sharing."}{grant.clientCreate && " Clients may also create new files with separate owner approval."}{grant.clientModify && <strong> Clients can also replace and permanently delete existing files with separate host and owner approval.</strong>}</p>}
       {grant.type === 'browser' && <div className="space-y-1"><strong>{grant.mode === 'background' ? 'Background browser' : 'Interactive browser'}</strong>
-        <p>Starts at {grant.start}</p>
+        <p>Starts at {grant.start && display(grant.start)}</p>
         <p>Redirects and page resources can reach the internet and local network, including localhost, even without network permissions.</p>
         {grant.complete && <p>Return path {grant.complete}</p>}
         {grant.oidc && <p>Share the ID and refresh tokens with this plugin as {grant.oidc.secret} for issuer {grant.oidc.issuer} and client IDs {grant.oidc.clientIds.join(', ')}. The plugin can retain copies.</p>}
@@ -119,8 +120,8 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
           </div>}
           {grant.operation.headers.map(h=><p key={h.name}>Send {h.fields.join(' or ')} as {h.name}{h.path?' on paths beginning with '+h.path:''}.</p>)}
         </>}
-        {grant.passwordForm && <p>Store your username and password and enter them on {grant.start}. This site can read them.</p>}
-        {grant.sessionCheck && <p>Switchboard sends a session check to GET {grant.start && new URL(grant.start).origin}{grant.sessionCheck.path}. The plugin reads the response to identify the account. Cookie scope starts at {grant.sessionCheck.cookiePath}.{grant.sessionCheck.extraCookies?.length ? ' Additional cookies include '+grant.sessionCheck.extraCookies.join(', ')+'.' : ''}</p>}
+        {grant.passwordForm && <p>Store your username and password and enter them on {grant.start && display(grant.start)}. This site can read them.</p>}
+        {grant.sessionCheck && <p>Switchboard sends a session check to GET {grant.start && display(new URL(grant.start).origin)}{grant.sessionCheck.path}. The plugin reads the response to identify the account. Cookie scope starts at {grant.sessionCheck.cookiePath}.{grant.sessionCheck.extraCookies?.length ? ' Additional cookies include '+grant.sessionCheck.extraCookies.join(', ')+'.' : ''}</p>}
         {grant.sessionCookie && <p>Switchboard can send the {grant.sessionCookie} cookie to approved HTTPS paths on the same origin.</p>}
       </div>}
       {grant.type === 'program' && grant.fixedCommand && <p>Run a fixed shell command with the server account’s full permissions. It can access files, credentials and networks. A host administrator must approve the exact command for each owner. Independent processes may survive revocation.</p>}
@@ -140,21 +141,21 @@ export function GrantList({ grants }: { grants: PluginGrant[] }) {
       {grant.formLogin && <div className="space-y-1">
         <strong>HTTP sign-in with a password and authenticator code</strong>
         <p>Switchboard sends both factors to {grant.formLogin.issuer}. The connection owner can store the password and authenticator setup key together for automatic sign-in.</p>
-        <p>Sign-in can load pages on {grant.formLogin.origin}, {grant.formLogin.issuer}{grant.formLogin.relay && ' and '+grant.formLogin.relay}. The plugin reads the account page at {grant.formLogin.origin}{grant.formLogin.sessionCheck.path}.</p>
+        <p>Sign-in can load pages on {display(grant.formLogin.origin)}, {grant.formLogin.issuer}{grant.formLogin.relay && ' and '+grant.formLogin.relay}. The plugin reads the account page at {display(grant.formLogin.origin)}{grant.formLogin.sessionCheck.path}.</p>
         <details>
           <summary className="cursor-pointer">Review sign-in destinations, form fields and cookies</summary>
-          <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all">{JSON.stringify(grant.formLogin,null,2)}</pre>
+          <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all">{display(JSON.stringify(grant.formLogin,null,2))}</pre>
         </details>
       </div>}
       {grant.rules?.map((rule, j) => <div key={j} className="mt-1">
         <span className="font-medium">{rule.profile && rule.origin==='https://tenant.invalid'?'Server chosen per connection':rule.local ? 'Local network' : 'Internet'}</span>
-        <code className="block">{rule.methods.join(', ')} {rule.hostApi?.profiles?'https://*.'+rule.hostApi.profiles.domain:rule.origin+rule.path}</code>
+        <code className="block">{rule.methods.join(', ')} {rule.hostApi?.profiles?'https://*.'+rule.hostApi.profiles.domain:display(rule.origin+rule.path)}</code>
         {rule.handler === 'request' && <p>During a client {(rule.incoming ?? ['GET']).join(' or ')} request, {rule.shareWith ?? 'the plugin'} can call this route{rule.form ? ' with form data' : rule.xml ? ' with XML' : ''}. {rule.maxPosts && 'Up to '+rule.maxPosts+' POST requests per operation. '}{rule.path.includes('{id}') && '{id} accepts digits only. '}{rule.path.includes('{slug}') && '{slug} accepts letters, digits, underscores and hyphens. '}{rule.headers?.length ? 'Allowed headers: '+rule.headers.join(', ') : ''}</p>}
         {rule.navigation && <div className="mt-1">
           {rule.incoming?.includes('GET') && <p>A read can send one POST. Check that the destination treats this as navigation.</p>}
           <details>
             <summary className="cursor-pointer">Review XML request template</summary>
-            <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all">{JSON.stringify(rule.navigation,null,2)}</pre>
+            <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all">{display(JSON.stringify(rule.navigation,null,2))}</pre>
           </details>
         </div>}
             {(rule.hostApi?.contracts || rule.webApi?.contracts) && <div>
@@ -342,7 +343,7 @@ function optionalServers(permissions: Permissions) {
 }
 
 function serverError(permissions: Permissions, value: string) {
-  if (!permissions.tenant || validServers(value, permissions.tenantPage, optionalServers(permissions))) return;
+  if (!permissions.tenant || permissions.connectionSite || validServers(value, permissions.tenantPage, optionalServers(permissions))) return;
   if (!servers(value).length) return permissions.tenantPage ? 'Enter an approved HTTPS page.' : 'Enter an approved HTTPS server.';
   return permissions.tenantPage ? 'Use one HTTPS page per server, with a path of letters, digits, underscores and hyphens.'
     : 'Use unique HTTPS origins without a path, trailing slash or query.';
@@ -360,6 +361,8 @@ export function reviewIssue(change: Change, approved: boolean, value: string) {
 }
 
 function ServerList({value,onChange,disabled,permissions,id}:{permissions:Permissions;id?:string;value:string;onChange:(text:string)=>void;disabled:boolean}) {
+  const site = permissions.connectionSite;
+  if (site) return <p className="break-words">The sign-in connection chooses one HTTPS site under <strong>*.{site.domain}</strong>. Linked connections use that same site automatically.</p>;
   const page = permissions.tenantPage;
   const optional = optionalServers(permissions);
   const error = serverError(permissions, value);
@@ -462,7 +465,7 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
     try {
       if (plan) {
         const result = await api<{ plugins: PluginInfo[] }>('/admin/plugins/apply', { body: { planId: plan.planId, approvals: plan.changes.flatMap(c =>
-          choices.has(c.id) ? [{id:c.id, features:choices.get(c.id), tenants:c.permissions?.tenant?servers(addressText(c)):undefined, unrestricted:c.permissions ? undefined : true}] : []) } });
+          choices.has(c.id) ? [{id:c.id, features:choices.get(c.id), tenants:c.permissions?.tenant && !c.permissions.connectionSite?servers(addressText(c)):undefined, unrestricted:c.permissions ? undefined : true}] : []) } });
         onApplied(result.plugins);
       } else {
         const githubConnectionId = connection === 'remembered' ? undefined : connection === 'automatic' ? null : connection;
@@ -503,7 +506,7 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
           {c.accessChanges?.sourceChanged && <Alert tone="amber" className="mt-2">The repository or folder changed. Review access for the new source.</Alert>}
           {!!c.accessChanges?.added.length && <div className="mt-3 text-sm">
             <strong>New or expanded requests</strong>
-            <GrantList grants={c.accessChanges.added}/>
+            <GrantList site={c.permissions?.connectionSite} grants={c.accessChanges.added}/>
           </div>}
           {!!c.accessChanges?.removed.length && <details className="mt-2 text-sm">
             <summary className="cursor-pointer">Previous access being removed or narrowed</summary>
@@ -513,7 +516,7 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
             {c.permissions.tenant && <ServerList id={`review-server-${c.id}`} permissions={c.permissions} value={addressText(c)} disabled={busy || !c.approvalRequired}
               onChange={text=>setAddresses(new Map(addresses).set(c.id,text))}/>}
             <div><strong>Isolated plugin</strong>
-              {c.permissions.required.length ? <GrantList grants={c.permissions.required}/> : <p>No required permissions</p>}
+              {c.permissions.required.length ? <GrantList site={c.permissions.connectionSite} grants={c.permissions.required}/> : <p>No required permissions</p>}
             </div>
             {c.approvalRequired && <label className="flex items-center gap-2 font-medium">
               <Checkbox id={`review-approval-${c.id}`} checked={choices.has(c.id)} disabled={busy || !c.permissions.required.every(supported)}
@@ -526,7 +529,7 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
                 <Checkbox className="mt-0.5" checked={selected.includes(option.feature)}
                   disabled={busy || !option.grants.every(supported) || (c.approvalRequired && !choices.has(c.id))}
                   onChange={v => setChoices(new Map(choices).set(c.id, v ? [...selected, option.feature] : selected.filter(f => f !== option.feature)))}/>
-                <div className="min-w-0"><span className="break-words">{option.reason} (optional)</span><GrantList grants={option.grants}/></div>
+                <div className="min-w-0"><span className="break-words">{option.reason} (optional)</span><GrantList site={c.permissions?.connectionSite} grants={option.grants}/></div>
               </label>;
             })}
           </div>}
@@ -625,7 +628,7 @@ export function AccessDialog({plugin,access,close,saved}:{
   async function submit(action:'isolated'|'unrestricted'|'revoke') {
     setBusy(true);
     try {
-      await api('/admin/plugins/'+encodeURIComponent(plugin.id)+'/access',{body:{action,revision:access.revision,features,tenants:permissions?.tenant && action==='isolated'?servers(addresses):undefined}});
+      await api('/admin/plugins/'+encodeURIComponent(plugin.id)+'/access',{body:{action,revision:access.revision,features,tenants:permissions?.tenant && !permissions.connectionSite && action==='isolated'?servers(addresses):undefined}});
       saved();
     } catch (e:any) { setError(e.message); setBusy(false); }
   }
@@ -639,11 +642,11 @@ export function AccessDialog({plugin,access,close,saved}:{
       {permissions ? <>
         {permissions.tenant && <ServerList permissions={permissions} value={addresses} disabled={busy} onChange={setAddresses}/>}
         <strong>Required permissions</strong>
-        {permissions.required.length ? <GrantList grants={permissions.required}/> : <p>None</p>}
+        {permissions.required.length ? <GrantList site={permissions.connectionSite} grants={permissions.required}/> : <p>None</p>}
         {permissions.optional.map(o => <label key={o.feature} className="flex items-start gap-2">
           <Checkbox checked={features.includes(o.feature)} disabled={busy || !o.grants.every(supported)}
             onChange={v=>setFeatures(v ? [...features,o.feature] : features.filter(f=>f!==o.feature))}/>
-          <div>{o.reason} (optional)<GrantList grants={o.grants}/></div>
+          <div>{o.reason} (optional)<GrantList site={permissions.connectionSite} grants={o.grants}/></div>
         </label>)}
       </> : <UnrestrictedNotice/>}
       {error && <Alert>{error}</Alert>}
