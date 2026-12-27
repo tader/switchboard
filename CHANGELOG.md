@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.32.0](https://github.com/tader/switchboard/compare/v0.31.0...v0.32.0) (2026-12-27)
+
+
+### Features
+
+* simplify permission reviews and switch sign-in methods in place ([#160](https://github.com/tader/switchboard/issues/160)) ([a5f7441](https://github.com/tader/switchboard/commit/a5f7441f7981e2b27b0364d53808c8b0d07d9a54))
+
 ## [0.31.0](https://github.com/tader/switchboard/compare/v0.30.0...v0.31.0) (2026-12-27)
 
 
