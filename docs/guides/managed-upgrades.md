@@ -5,7 +5,7 @@ order: 20
 ---
 # Update Switchboard
 
-Switchboard updates are performed outside the web console. Use the instructions for the platform that runs your server. Installed plugins have their own [plugin updates](/admin/plugins).
+Switchboard updates are performed outside the web console. Use the instructions for the platform that runs your server. Before applying [plugin updates](/admin/plugins), check [how to preserve connections and local data](/docs/guides/plugin-upgrades).
 
 Docker Compose installations are updated manually by changing `SWITCHBOARD_IMAGE` in `.env`; they do not use a server updater. See [Docker Compose updates](#docker-compose).
 

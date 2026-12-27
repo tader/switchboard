@@ -510,6 +510,10 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
   return <Dialog size={plan ? "lg" : "md"} reportOrigin={request?.kind === 'update' ? request.plugins.length === 1 ? `plugin:${request.plugins[0].id}` : 'unknown' : undefined} open={!!request} onClose={() => { if (!busy) onClose(); }} title={title}>
     <form onSubmit={submit} className="space-y-4">
       {plan ? <>
+        {plan.changes.some(c => c.upgradeNotice) && <p className="text-sm">
+          Back up the instance and its encryption key before updating. Keep existing connections until you’ve checked
+          whether they need migration. <a className="underline" href="/docs/guides/plugin-upgrades" target="_blank" rel="noopener noreferrer">Plugin upgrade guide (opens in a new tab)</a>
+        </p>}
         <div className="flex items-center justify-between gap-2 text-sm">
           <span>{bulk.selected} of {bulk.total} approvals selected</span>
           {bulk.selected < bulk.total && <Button disabled={busy} onClick={() => setChoices(bulk.next)}>Select all</Button>}
