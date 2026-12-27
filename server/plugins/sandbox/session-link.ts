@@ -11,6 +11,7 @@ type Load=(owner:string,ref:string)=>Source
 
 // Store an immutable reference in connection config, never a copy of the cookie.
 const servers=new WeakMap<ServiceDefinition,Map<string,string>>()
+const consumerSources=new WeakMap<ServiceDefinition,{source:string;lifetime:AbortSignal}>()
 const consumers=new WeakMap<ServiceDefinition,(config:Record<string,unknown>)=>Rule[]>()
 const providers=new WeakMap<ServiceDefinition,{
   lifetime:AbortSignal
@@ -43,6 +44,7 @@ export function registerSessionLinks(service:ServiceDefinition,rules:Rule[],sour
     }
   }
   const receive=rules.find(rule=>rule.sessionFrom)
+  if (receive) consumerSources.set(service,{source,lifetime})
   if (receive) consumers.set(service,config=>grants(config).flatMap(g=>
     g.type==='network.http'?g.rules.filter(r=>r.sessionFrom):[]))
   if (rules.some(rule=>rule.shareWith)) providers.set(service,{source,lifetime,grants,renew})
@@ -112,9 +114,11 @@ function resolve(owner:string,ref:string,consumer:string,rules:Rule[],load:Load)
 export function peerFormat(provider:string,origin:string){
   return 'routes/'+createHash('sha256').update(JSON.stringify([provider,origin])).digest('hex')
 }
-export function sessionProviderSource(service:ServiceDefinition,methodId:string) {
-  const provider=providers.get(service)
-  if (provider && !provider.lifetime.aborted && servers.get(service)?.has(methodId)) return provider.source
+export function sessionBinding(service:ServiceDefinition,methodId:string) {
+  const consumer=consumerSources.get(service)
+  const link=consumer ?? providers.get(service)
+  if (link && !link.lifetime.aborted && servers.get(service)?.has(methodId))
+    return {source:link.source,consumer:!!consumer}
 }
 
 export function checkLinkedSite(service:ServiceDefinition,previous:Connection,methodId:string,config:Record<string,unknown>) {

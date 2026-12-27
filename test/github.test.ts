@@ -1589,6 +1589,33 @@ test('approved host API signs in through managed settings and keeps proxy calls 
     await assert.rejects(completeRedirect(pending.flowId,{code:'test-code'},user),/new connection/);
     await assert.rejects(reconnect(),/new connection/);
     assert.equal(one('SELECT method_id FROM connections WHERE id=?',connection.id).method_id,'retired');
+
+    // An approved upgrade may retire a shared method. Only the selected
+    // connection is detached, and only after fresh identity verification.
+    const {encrypt}=await import('../server/crypto.ts');
+    const {connectionStamp,recoveryKey}=await import('../server/plugins/upgrade-settings.ts');
+    const ref={repo:'owner/repo',path:'plugins/hello'};
+    const row=()=>one('SELECT * FROM connections WHERE id=?',connection.id);
+    const archive=()=>run('UPDATE plugins SET settings_enc=? WHERE id=?',
+      encrypt({[recoveryKey]:[{source:ref,destination:ref,connections:[connectionStamp(row())]}]}),id);
+    const shared=encrypt({token:'old-shared-value'});
+    run(`INSERT INTO credentials(id,user_id,name,service_id,method_id,format,kind,context_enc,config_enc,credentials_enc,created_at,updated_at)
+      VALUES('shared-old',?,'Shared',?,'retired','sample','oauth',?,?,?,1,1)`,user.id,id,encrypt({}),encrypt({}),shared);
+    run("UPDATE connections SET credential_id='shared-old',credentials_enc=NULL WHERE id=?",connection.id);
+    archive();
+    const stale=await reconnect();
+    if(stale.status!=='redirect')assert.fail();
+    run('UPDATE connections SET config_enc=? WHERE id=?',encrypt({changed:true}),connection.id);
+    await assert.rejects(completeRedirect(stale.flowId,{code:'test-code'},user),/plugin source/);
+    assert.equal(row().credential_id,'shared-old');
+    archive();
+    const fresh=await reconnect();
+    if(fresh.status!=='redirect')assert.fail();
+    const restored=await completeRedirect(fresh.flowId,{code:'test-code'},user);
+    assert.equal(restored.id,connection.id);
+    assert.equal(restored.account?.id,connection.account?.id);
+    assert.equal(row().credential_id,null);
+    assert.equal(one("SELECT credentials_enc FROM credentials WHERE id='shared-old'").credentials_enc,shared);
     await gh.uninstall(id);
   }finally{commit=old;}
 });
@@ -1842,12 +1869,39 @@ for(const tenant of [false,true,'page']) test('linked worker uses the owner sess
     run('UPDATE connections SET config_enc=? WHERE id=?',encrypt(config),'worker-login'+suffix);
     await assert.rejects(write(writer.connection.id));
     assert.deepEqual(seen,['/page','/page',...Array(100).fill('/save')]);
+    if (tenant==='page') {
+      const {one}=await import('../server/db.ts');
+      const {connectionStamp,recoveryKey}=await import('../server/plugins/upgrade-settings.ts');
+      const id='old-reader',account=new URL(origin).host+':subject';
+      const previous=encrypt({origin,user:{id:'subject'}});
+      run(`INSERT INTO connections(id,user_id,service_id,method_id,name,account_id,account_label,config_enc,credentials_enc,created_at,updated_at)
+        VALUES(?,?,?,'retired','old-reader',?,'Subject',?,?,1,1)`,id,user.id,reader,account,encrypt({pagePath:'/page'}),previous);
+      const row=()=>one('SELECT * FROM connections WHERE id=?',id);
+      const ref={repo:'owner/repo',path:'plugins/hello'};
+      const archive=()=>run('UPDATE plugins SET settings_enc=? WHERE id=?',
+        encrypt({[recoveryKey]:[{source:ref,destination:ref,connections:[connectionStamp(row())]}]}),reader);
+      const change=()=>startConnect(user,{service:reader,connection:id,method:plugins.service(reader)!.authMethods[0].id,
+        config:{browserConnection:'worker-browser'}});
+      await assert.rejects(change(),/plugin source/);
+      archive();
+      await assert.rejects(change(),/original account/);
+      assert.equal(row().credentials_enc,previous);
+      run('UPDATE connections SET account_id=?,credentials_enc=? WHERE id=?',account,
+        encrypt({session:{...credentials.session,subject:'subject'}}),'worker-login'+suffix);
+      const switched=await change();
+      if(switched.status!=='connected')assert.fail();
+      assert.equal(switched.connection.id,id);
+      assert.equal(row().account_id,account);
+      assert.notEqual(row().credentials_enc,previous);
+      assert.equal(await (await execute(user,id,{method:'GET',url:'/items'})).response.json(),'allowed');
+      assert.equal(seen.at(-1),'/page');
+    }
     if(tenant) {
       const review=plugins.reviewAccess(plugins.get(source))!;
       assert.deepEqual(review.tenants,tenants);
       await plugins.changeAccess(source,user.id,{revision:review.revision,action:'isolated',features:[],tenants:tenant==='page'?[origin+'/new-page',tenants![1]]:[tenants![1]]});
       await assert.rejects(fetchItems());
-      assert.equal(seen.length,102);
+      assert.equal(seen.length,tenant==='page'?103:102);
     }
     await gh.uninstall(reader);
     await gh.uninstall(source);
