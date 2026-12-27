@@ -154,6 +154,18 @@ test('worker migration binds a single approved secret, preserves guests and leav
   saveDecision(id,approve(pkg,'admin',['personal','write']));
   for(const change of [{digest:'0'.repeat(64)},{transfer:undefined},{transfer:{...transfer,feature:'write'}},{transfer:{...transfer,secret:'other'}}])
     await assert.rejects(inspectHost({...pin,worker:{...member.worker,...change}},'member'));
+  const {inspectGroup} = await import('../server/plugins/migrate-host.ts');
+  const group = [guest,member].map(transition=>({connection:transition.worker.method, transition}));
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const rehearsal = await inspectGroup(group);
+    assert.equal(connection('guest').method_id,'guest');
+    assert.equal(connection('member').method_id,'member');
+    await assert.rejects(inspectGroup([...group,group[0]]));
+    await assert.rejects(inspectGroup(group.slice().reverse(),rehearsal.review));
+    await inspectGroup(group,rehearsal.review);
+    for(const entry of group) assert.equal(connection(entry.connection).method_id,'isolated');
+  } finally { db.exec('ROLLBACK'); }
   for(const spec of [guest,member]){
     const key=spec.worker.method;
     const original=connection(key);

@@ -954,6 +954,32 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
   return { plugin: pin.id, method: row.method_id, from: pin.from, to: pin.to, permissions: pin.permissions, review };
 }
 
+// Local operator input only. Group conversions with database-only side effects.
+// Rehearse every write under a savepoint, including dependencies between rows.
+export async function inspectGroup(input: unknown, apply?: string) {
+  check(db.isTransaction);
+  const items = z.array(z.strictObject({connection:z.string().min(1).max(128),transition:policy})).min(1).max(500).parse(input);
+  check(new Set(items.map(item=>item.connection)).size===items.length);
+  check(!items.some(item=>'operation' in item.transition));
+  const previews = [];
+  for (const item of items) previews.push(await inspectHost(item.transition,item.connection));
+  const review = sha256(JSON.stringify([items,previews]));
+  check(apply===undefined || apply===review);
+  db.exec('SAVEPOINT host_group');
+  try {
+    for (const item of items) {
+      // A previous row may have restored this application's encrypted settings.
+      const current = await inspectHost(item.transition,item.connection);
+      await inspectHost(item.transition,item.connection,current.review);
+    }
+    if (!apply) db.exec('ROLLBACK TO host_group');
+  } catch (error) {
+    db.exec('ROLLBACK TO host_group');
+    throw error;
+  } finally { db.exec('RELEASE host_group'); }
+  return {review, connections:previews.map((p,i)=>({connection:items[i].connection,plugin:p.plugin,method:p.method,from:p.from,to:p.to}))};
+}
+
 if (import.meta.main) {
   try {
     const [file,id,flag,code,...extra] = process.argv.slice(2);
@@ -963,12 +989,17 @@ if (import.meta.main) {
     try {
       check(config.secretKey || lstatSync(join(config.dataDir,'secret.key')).isFile());
       initKey();
-      openCurrentDb(!code);
+      const group = id === '--group';
+      openCurrentDb(!code && !group);
       try {
-        if (code) db.exec('BEGIN IMMEDIATE');
-        const result = await inspectHost(pin,id,code);
+        if (group && code) {
+          const {createUpgradeBackup} = await import('./upgrade-backup.ts');
+          console.log('Backup ID',createUpgradeBackup());
+        }
+        if (code || group) db.exec('BEGIN IMMEDIATE');
+        const result = group ? await inspectGroup(pin,code) : await inspectHost(pin,id,code);
         if (code) db.exec('COMMIT');
-        console.log(code ? 'Connection migrated.' : JSON.stringify(result,null,2));
+        console.log(code ? (group ? 'Group migrated.' : 'Connection migrated.') : JSON.stringify(result,null,2));
       } finally {
         if (db.isTransaction) db.exec('ROLLBACK');
         db.close();

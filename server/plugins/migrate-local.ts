@@ -1,7 +1,7 @@
-// Offline conversion of one connection. Only the reviewed Deno worker sees
+// Offline conversion and staged upgrades. Only the reviewed Deno worker sees
 // the legacy bytes, and only after approval of this exact source and snapshot.
 import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync } from 'node:fs';
+import { constants, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { config } from '../config.ts';
 import { db, one, openCurrentDb, run } from '../db.ts';
@@ -13,6 +13,7 @@ import { runIsolated } from './sandbox/run.ts';
 import { storageFor } from './sandbox/storage.ts';
 import { localOperations } from './sandbox/local.ts';
 import { isolatedInstance } from './sandbox/instance.ts';
+import { connectionStamp, recoveryKey } from './upgrade-settings.ts';
 import { validateManifest } from './manager.ts';
 import { validateViews } from '../view-schema.ts';
 
@@ -43,8 +44,7 @@ function inspect(plugin: string, id: string) {
   const key = bindingStorageKey(plugin, row);
   const root = config.dataDir;
   for (const parent of ['plugins', 'plugin-data']) {
-    if (!lstatSync(join(root, parent)).isDirectory() || !lstatSync(join(root, parent, plugin)).isDirectory())
-      throw Error();
+    if (!lstatSync(join(root, parent)).isDirectory() || !lstatSync(join(root, parent, plugin)).isDirectory()) throw Error();
   }
   const dir = join(root, 'plugins', plugin);
   const manifest = JSON.parse(regular(join(dir, 'plugin.json'), 700000).toString());
@@ -84,23 +84,9 @@ function inspect(plugin: string, id: string) {
   return { row, key, pkg, bytes, review, manifest, dir, source };
 }
 
-async function convert(plugin: string, id: string, approved?: string) {
-  const { row, key, pkg, bytes, review, manifest, dir, source } = inspect(plugin, id);
-  if (!approved) {
-    console.log(
-      JSON.stringify({
-        plugin,
-        connection: id,
-        source: JSON.parse(pkg.identity),
-        digest: pkg.digest,
-        bytes: bytes.length,
-        access: 'Read a copy of this connection database and initialize persistent storage',
-        review,
-      }),
-    );
-    return;
-  }
-  if (review !== approved) throw new MigrationError('Review code no longer matches. Preview the connection again.');
+async function runImporter(snapshot: ReturnType<typeof inspect>) {
+  const { row, key, pkg, bytes, manifest, dir, source } = snapshot;
+  const plugin = manifest.id;
   const worker = { source: pkg.code, bundle: pkg.bundle };
   const instance = await isolatedInstance({
     id: plugin,
@@ -116,8 +102,7 @@ async function convert(plugin: string, id: string, approved?: string) {
   });
   try {
     const service = instance.services?.[0];
-    if (!service || !localOperations.has(service) || !service.authMethods.some((m) => m.id === 'isolated'))
-      throw Error();
+    if (!service || !localOperations.has(service) || !service.authMethods.some((m) => m.id === 'isolated')) throw Error();
     validateViews(service);
   } finally {
     await instance.dispose?.();
@@ -136,24 +121,151 @@ async function convert(plugin: string, id: string, approved?: string) {
     },
   });
   if (!batch || ready !== true) throw Error();
+  return batch;
+}
+
+function bind(plugin: string, id: string, row: ReturnType<typeof inspect>['row'], identity: string) {
+  const sourceBinding = sha256(identity);
+  const result = run(
+    `UPDATE connections SET method_id='isolated',config_enc=?,policy_identity_enc=?,updated_at=?
+    WHERE id=? AND binding_revision=? AND method_id=?`,
+    encrypt({ sourceBinding }),
+    encrypt(JSON.stringify([plugin, 'isolated', row.account_id, sourceBinding])),
+    Date.now(),
+    id,
+    row.binding_revision,
+    row.method_id,
+  );
+  if (result.changes !== 1) throw Error();
+}
+
+// The automatic path only accepts records pinned by this same-source upgrade.
+// A manually reviewed offline migration remains available for earlier installs.
+function reviewed(plugin: string, id: string) {
+  const snapshot = inspect(plugin, id);
+  const { source, row } = snapshot;
+  const records = decrypt(one('SELECT settings_enc FROM plugins WHERE id=?', plugin).settings_enc)?.[recoveryKey];
+  const last = Array.isArray(records) ? records.at(-1) : undefined;
+  if (
+    !source?.repo ||
+    !source.commit ||
+    !last?.source?.commit ||
+    last.source.repo.toLowerCase() !== source.repo.toLowerCase() ||
+    last.source.path !== source.path ||
+    last.destination?.repo !== source.repo ||
+    last.destination.path !== source.path ||
+    last.destination.commit !== source.commit ||
+    !last.connections?.includes(connectionStamp(row))
+  ) {
+    throw new MigrationError('The original connection or package changed. Review the migration offline.');
+  }
+  return snapshot;
+}
+
+// Run workers before opening the shared transaction. Each output is validated
+// in a private directory with the same storage rules as the live destination.
+export async function prepareLocalBatch(plugin: string, ids: string[]) {
+  if (
+    !/^[a-z][a-z0-9-]{0,95}$/.test(plugin) ||
+    new Set(ids).size !== ids.length ||
+    ids.some((id) => !/^c_[a-zA-Z0-9_-]+$/.test(id))
+  )
+    throw new MigrationError('Invalid local migration.');
+  const root = mkdtempSync(join(config.dataDir, '.local-upgrade-'));
+  const staged: { id: string; review: string; file: string; name: string }[] = [];
+  const created: string[] = [];
+  function cleanup(committed: boolean) {
+    // A transient cleanup error after COMMIT must never roll back the package
+    // while leaving connections bound to its new method.
+    for (const file of committed ? [root] : [...created, root]) {
+      try {
+        rmSync(file, { recursive: file === root, force: true, maxRetries: 3 });
+      } catch {
+        console.warn('Local upgrade cleanup incomplete. Check the instance storage before retrying.');
+      }
+    }
+  }
+  try {
+    for (const id of ids) {
+      const snapshot = reviewed(plugin, id);
+      const batch = await runImporter(snapshot);
+      const dir = join(root, String(staged.length));
+      const store = storageFor(dir, snapshot.pkg.identity, snapshot.row.user_id, id, true);
+      if (store(batch) !== true) throw new MigrationError('Invalid local snapshot.');
+      const [name, ...extra] = readdirSync(join(dir, 'isolated-persistent'));
+      if (extra.length || !/^[a-f0-9]{64}\.db$/.test(name)) throw new MigrationError('Incomplete local snapshot.');
+      staged.push({ id, review: snapshot.review, name, file: join(dir, 'isolated-persistent', name) });
+    }
+  } catch (e) {
+    cleanup(false);
+    throw e;
+  }
+
+  return {
+    cleanup,
+    apply() {
+      if (!db.isTransaction) throw new MigrationError('Missing migration transaction.');
+      const dir = join(config.dataDir, 'isolated-persistent');
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      if (!lstatSync(dir).isDirectory()) throw new MigrationError('Invalid destination.');
+      for (const item of staged) {
+        const { review, row, pkg } = reviewed(plugin, item.id);
+        if (review !== item.review) throw new MigrationError('The source changed during migration.');
+        const dest = join(dir, item.name);
+        for (const suffix of ['', '-wal', '-shm', '-journal'])
+          if (lstatSync(dest + suffix, { throwIfNoEntry: false }))
+            throw new MigrationError('Existing storage requires offline review.');
+        copyFileSync(item.file, dest, constants.COPYFILE_EXCL);
+        created.push(dest);
+        bind(plugin, item.id, row, pkg.identity);
+      }
+    },
+  };
+}
+
+export async function migrateLocalBatch(plugin: string, ids: string[]) {
+  const batch = await prepareLocalBatch(plugin, ids);
+  let committed = false;
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      batch.apply();
+      db.exec('COMMIT');
+      committed = true;
+    } finally {
+      if (db.isTransaction) db.exec('ROLLBACK');
+    }
+  } finally {
+    batch.cleanup(committed);
+  }
+}
+
+async function convert(plugin: string, id: string, approved?: string) {
+  const snapshot = inspect(plugin, id);
+  const { row, pkg, bytes, review } = snapshot;
+  if (!approved) {
+    console.log(
+      JSON.stringify({
+        plugin,
+        connection: id,
+        source: JSON.parse(pkg.identity),
+        digest: pkg.digest,
+        bytes: bytes.length,
+        access: 'Read a copy of this connection database and initialize persistent storage',
+        review,
+      }),
+    );
+    return;
+  }
+  if (review !== approved) throw new MigrationError('Review code no longer matches. Preview the connection again.');
+  const batch = await runImporter(snapshot);
   db.exec('BEGIN IMMEDIATE');
   try {
     if (inspect(plugin, id).review !== approved) throw Error();
     const store = storageFor(config.dataDir, pkg.identity, row.user_id, id, true);
     if (store(batch) !== true)
       throw new MigrationError('Destination differs from the proposed snapshot. No connection changed.');
-    const sourceBinding = sha256(pkg.identity);
-    const result = run(
-      `UPDATE connections SET method_id='isolated',config_enc=?,policy_identity_enc=?,updated_at=?
-      WHERE id=? AND binding_revision=? AND method_id=?`,
-      encrypt({ sourceBinding }),
-      encrypt(JSON.stringify([plugin, 'isolated', row.account_id, sourceBinding])),
-      Date.now(),
-      id,
-      row.binding_revision,
-      row.method_id,
-    );
-    if (result.changes !== 1) throw Error();
+    bind(plugin, id, row, pkg.identity);
     db.exec('COMMIT');
     console.log('Connection migrated. The original database was preserved.');
   } catch (error) {
@@ -187,10 +299,11 @@ async function main() {
     release();
   }
 }
-main().catch((error) => {
-  if (error instanceof MigrationError) console.error(error.message);
-  console.error(
-    'Migration stopped. Check the instance lock, current schema, approved storage-only package, legacy binding, source files and review code.',
-  );
-  process.exitCode = 1;
-});
+if (import.meta.main)
+  main().catch((error) => {
+    if (error instanceof MigrationError) console.error(error.message);
+    console.error(
+      'Migration stopped. Check the instance lock, current schema, approved storage-only package, legacy binding, source files and review code.',
+    );
+    process.exitCode = 1;
+  });
