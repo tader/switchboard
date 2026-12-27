@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { Connection, ServiceDefinition } from '../api.ts'
-import type { Grant } from './permissions.ts'
+import { tenantTemplate, type Grant } from './permissions.ts'
 import { forbidden } from '../../http.ts'
 import { sessionHeader } from './browser.ts'
 
@@ -112,8 +112,11 @@ function resolve(owner:string,ref:string,consumer:string,rules:Rule[],load:Load)
 export function peerFormat(provider:string,origin:string){
   return 'routes/'+createHash('sha256').update(JSON.stringify([provider,origin])).digest('hex')
 }
+export function dynamicSiteMethod(service:ServiceDefinition,id:string) {
+  return servers.get(service)?.get(id)===tenantTemplate
+}
 export function consumerRules(service:ServiceDefinition,config:Record<string,any>,methodId?:string){
-  if(methodId && servers.has(service)) config.origin=servers.get(service)!.get(methodId)
+  if(methodId && servers.has(service) && !dynamicSiteMethod(service,methodId)) config.origin=servers.get(service)!.get(methodId)
   return consumers.get(service)?.(config)
 }
 export function routeKey({sessionFrom,shareWith,...rule}:Rule) {
@@ -132,6 +135,8 @@ export function peerRoutes(service:ServiceDefinition,conn:Connection,consumer:st
   })
 }
 export function bindSessionLink(owner:string,service:ServiceDefinition,config:Record<string,any>,load:Load,methodId?:string) {
+  if(methodId && consumers.has(service) && dynamicSiteMethod(service,methodId))
+    config.origin=load(owner,config.browserConnection).conn.config.origin
   const rules=consumerRules(service,config,methodId)
   if (!rules) return
   const source=resolve(owner,config.browserConnection,service.id,rules,load)

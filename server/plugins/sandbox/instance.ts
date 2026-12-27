@@ -24,7 +24,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { onAccessChange } from '../../access-events.ts'
 import { workerNetwork } from './worker-network.ts'
 import { handlerNetwork } from './handler-network.ts'
-import { bindTenant, executable, featureField, workerBoundary, forHandler, selectedGrants, type Grant } from './permissions.ts'
+import { siteOrigin, tenantTemplate, bindTenant, executable, featureField, workerBoundary, forHandler, selectedGrants, type Grant } from './permissions.ts'
 import { backgroundPrograms } from './background.ts'
 import { resources } from './resources.ts'
 import { config } from '../../config.ts'
@@ -78,6 +78,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     ...o, field:featureField(pkg.identity,o),
   }))
   const enabled = (values?:Record<string,unknown>)=>options.filter(o=>values?.[o.field]===true).map(o=>o.feature)
+  const site=pkg.declaration.connectionSite
   const servers=pkg.tenants?.map(raw=>new URL(raw).origin)
   const pages=new Map(pkg.declaration.tenantPage ? pkg.tenants?.map(raw=>{
     const url=new URL(raw)
@@ -85,8 +86,8 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
   }) : [])
   const tenantGrants=(allowed:Grant[],server:unknown)=>{
     if (!pkg.declaration.tenant) return allowed
-    if (typeof server!=='string' || !servers?.includes(server)) throw forbidden('Choose an approved server')
-    return bindTenant(allowed,server,pages.get(server))
+    if (typeof server!=='string' || !(site ? siteOrigin(site,server)===server : servers?.includes(server))) throw forbidden('Choose an approved server')
+    return bindTenant(allowed,server,site?.page??pages.get(server))
   }
   const needsBoundary=(allowed:Grant[])=>allowed.some(g=>g.type==='secrets.read' || g.type==='browser' && (g.operation || g.sessionQuery)) &&
     allowed.some(g=>g.type==='network.http' && g.rules.some(r=>r.incoming))
@@ -135,7 +136,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     resources:scope && grants.some(g=>g.type==='program'||g.type==='filesystem') ? resources(config.dataDir,p.id,resourceSource,grants,scope.user,scope.values ?? {},manager ? {connection:scope.connection,manager,workflow:scope.workflow} : undefined) : undefined,
     storage:scope && grants.some(g => g.type === 'storage') ? guardedStore(scope,signal) : undefined,
     source:pkg.code, bundle:pkg.bundle, args:{...args, features, target,
-      ...(scope?.operation?{linked:scope.operation.linked}:scope?.linked?.worker?{linked:{origin:scope.linked.worker.origin,account:scope.linked.worker.account,pagePath:pages.get(scope.linked.worker.origin)}}:{})},
+      ...(scope?.operation?{linked:scope.operation.linked}:scope?.linked?.worker?{linked:{origin:scope.linked.worker.origin,account:scope.linked.worker.account,pagePath:site?.page??pages.get(scope.linked.worker.origin)}}:{})},
     secrets:scope ? Object.fromEntries(secretNames.flatMap(name=>{
       if (!grants.some(g=>g.type==='secrets.read' && g.name===name)) return []
       const value = browserSecret(grants,scope.session,name) ?? scope.values?.['secret_'+name]
@@ -320,7 +321,29 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
   const methods:AuthMethod[] = []
   const requiredLogin = pkg.declaration.required.some(g=>g.type==='browser') || rules.some(r=>r.handler==='request' && r.shareWith)
   const methodServers=new Map<string,string>()
-  for (const server of servers ?? [undefined]) for (const template of [...(requiredLogin ? [] : [undefined]), ...logins]) {
+  const destinations=site ? [undefined,...servers??[]] : servers??[undefined]
+  function siteFields(id:string,server:string|undefined,inputs:Field[]) {
+    if(server) methodServers.set(id,server)
+    if(!site || server) return inputs
+    methodServers.set(id,tenantTemplate)
+    const display=(text:string)=>text.replaceAll(tenantTemplate,'the selected site').replaceAll('/__page__',site.page)
+    if(!receive) inputs.unshift({key:'origin',type:'text',required:true,label:'HTTPS site URL',description:'Example: https://site.'+site.domain})
+    return inputs.map(f=>({...f,label:display(f.label),description:f.description && display(f.description)}))
+  }
+  function bindSite(server:string|undefined,config:Record<string,any>,previous?:string) {
+    if(!site || server) return server
+    const origin=siteOrigin(site,config.origin)
+    if(!origin || (previous!==undefined && previous!==origin)) throw forbidden('Choose a valid HTTPS site and keep the original site on reconnect')
+    // Route consent is recorded against the concrete destination, never a wildcard.
+    if(!receive) {
+      const bound=tenantGrants(grants,origin).flatMap(g=>g.type==='network.http'?g.rules:[])
+      rules.forEach((rule,i)=>{
+        if(rule.shareWith) config[shareField(bound[i])]=config[shareField(rule)]===true
+      })
+    }
+    return origin
+  }
+  for (const server of destinations) for (const template of [...(requiredLogin ? [] : [undefined]), ...logins]) {
     const login=template && server ? bindTenant([template],server)[0] as typeof template : template
     const routes=server ? tenantGrants(grants,server).flatMap(g=>g.type==='network.http'?g.rules:[]) : rules
     if (login?.sessionCheck && login.mode==='background') continue
@@ -328,8 +351,8 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     const option = browserOptions.find(o=>template && o.grants.includes(template))
     const methodFields = fields.filter(f=>!browserOptions.some(o=>o.field===f.key) &&
       (!login?.oidc || f.key!=='secret_'+login.oidc.secret))
-    if (server && receive) methodFields.push({key:'browserConnection',required:true,
-      label:'Browser connection from '+receive.sessionFrom,description:'Choose your connection for '+server+'.'})
+    if ((server || site) && receive) methodFields.push({key:'browserConnection',required:true,
+      label:'Browser connection from '+receive.sessionFrom,description:server?'Choose your connection for '+server+'.':'The selected connection determines the site.'})
     const refresh = template && browserOptions.find(o=>o.grants.length===1 && compatibleRefresh(template,o.grants[0]))
     const background=refresh && (server ? bindTenant(refresh.grants,server)[0] : refresh.grants[0])
     if (refresh && background) {
@@ -355,11 +378,10 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
       (login.oidc ? ' Enable '+login.oidc.secret+' to share ID and refresh tokens from '+login.oidc.issuer+' with the plugin.' : '')})
     const id=login ? 'login-'+browserBinding(login).slice(0,20) :
       server ? 'linked-'+createHash('sha256').update(server).digest('hex').slice(0,20) : 'isolated'
-    if (server) methodServers.set(id,server)
     methods.push({
       id,
       name:(login ? (option?.reason ?? 'Browser sign-in')+' ('+login.mode+')' : 'Local connection')+(server?' · '+server:''),
-      fields:methodFields,
+      fields:siteFields(id,server,methodFields),
       ...(login ? {
         browserProfile:{freshLocal:true,...(login.sessionCheck || login.operation?{verifyReconnectAccount:true}:{})},
         poll:async ({state})=>attempts.poll(state),
@@ -368,8 +390,10 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
       ...(info.localOperations.length || login?.sessionCheck || login?.operation ? { connectionPolicyTarget:()=>sourceBinding } : {}),
       connect:({config:input,browserProfile,state,connection}) => {
         const config:Record<string,any> = {...input}
+        const destination=bindSite(server,config,connection?.config.origin)
+        const login=template && destination ? bindTenant([template],destination)[0] as typeof template : template
         if (option) config[option.field]=true
-        const allowed = tenantGrants(selectedGrants(pkg.declaration,enabled(config)),server)
+        const allowed = tenantGrants(selectedGrants(pkg.declaration,enabled(config)),destination)
         if (login?.oidc) {
           if (!allowed.some(g=>g.type==='secrets.read' && g.name===login.oidc?.secret)) throw forbidden('Enable the session feature for this browser')
           delete config['secret_'+login.oidc.secret]
@@ -388,10 +412,10 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
         }
         const password=login?.passwordForm?passwordLogin(config.username,config.password):undefined
         if (password) delete config.password
-        const bound:Record<string,any> = {...config,sourceBinding,origin:server ?? selected(config.origin,allowed)}
+        const bound:Record<string,any> = {...config,sourceBinding,origin:destination ?? selected(config.origin,allowed)}
         if (login && rules.some(r=>r.handler==='request' && r.shareWith)) bound.origin=new URL(login.start).origin
         if (login?.sessionCheck && refresh && config[refresh.field]===true) {
-          if(background?.type==='browser') bound.renewalBinding=browserBinding(background)
+          if(background?.type==='browser') bound.renewalBinding=browserBinding(destination ? bindTenant(refresh.grants,destination)[0] as typeof background : background)
         }
         if (needsBoundary(allowed))
           bound.workerBoundary=workerBoundary(pkg.identity,allowed)
@@ -419,8 +443,10 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
       authorize:async (request,connection,opts) => {
         lifetime.signal.throwIfAborted()
         if (connection.config.sourceBinding !== sourceBinding) throw forbidden('Reconnect after a plugin source change')
+        const destination=server ?? (site ? connection.config.origin : undefined)
+        const login=template && destination ? bindTenant([template],destination)[0] as typeof template : template
         if (!login || !refresh || connection.config[refresh.field]!==true || !connection.config.origin) return
-        const allowed=tenantGrants(selectedGrants(pkg.declaration,enabled(connection.config)),server)
+        const allowed=tenantGrants(selectedGrants(pkg.declaration,enabled(connection.config)),destination)
         const target=selected(connection.config.origin,allowed)+request.url.pathname+request.url.search
         const changed=new AbortController()
         const off=onConnectionChange(id=>{ if (!id || id===connection.id) changed.abort() })
@@ -434,13 +460,12 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
       },
     })
   }
-  for (const server of servers ?? [undefined]) for (const option of browserOptions) {
-    const grant=tenantGrants(option.grants,server)[0]
+  for (const server of destinations) for (const option of browserOptions) {
+    const grant=(server ? tenantGrants(option.grants,server) : option.grants)[0]
     if (grant.type!=='network.http' || !grant.formLogin) continue
     const spec=grant.formLogin
     const binding=formBinding(spec)
     const id='form-'+binding.slice(0,20)
-    if (server) methodServers.set(id,server)
     const methodFields:Field[]=[
       {key:'username',label:'Username',required:true},
       {key:'password',label:'Password',type:'secret'},
@@ -451,17 +476,21 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
         description:'The password and authenticator setup key are encrypted together on this instance. Anyone with access to both can sign in as you.'},
       ...fields.filter(f=>!browserOptions.some(o=>o.field===f.key)),
     ]
-    for (const g of tenantGrants(grants,server)) if (g.type==='network.http') for (const rule of g.rules) {
+    for (const g of server ? tenantGrants(grants,server) : grants) if (g.type==='network.http') for (const rule of g.rules) {
       if (!rule.shareWith) continue
       methodFields.push({key:shareField(rule),type:'boolean',default:false,
         label:'Let '+rule.shareWith+' use this session for '+rule.methods.join(', ')+' '+rule.origin+rule.path,
         description:(rule.peerSession?'A direct peer with authentication sharing can also use this route. ':'')+'The endpoint may echo credentials.'+(rule.navigation && rule.incoming?.includes('GET')?
           ' A read can send one XML POST matching the approved navigation template.':'')})
     }
+    const baseSpec=spec
     methods.push({
-      id,name:'Password and authenticator code · '+spec.origin,fields:methodFields,
+      id,name:'Password and authenticator code'+(site && !server?'':' · '+spec.origin),fields:siteFields(id,server,methodFields),
       connectionPolicyTarget:()=>sourceBinding,
       async connect({config,connection}) {
+        const destination=bindSite(server,config,connection?.config.origin)
+        const spec=destination ? {...baseSpec,origin:destination} : baseSpec
+        const binding=formBinding(spec)
         if (config.acceptForm!==true || (connection && (connection.methodId!==id ||
             connection.config.sourceBinding!==sourceBinding || connection.config.origin!==spec.origin ||
             connection.credentials.session?.binding!==binding || !connection.account?.id)))
@@ -533,7 +562,9 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
     id:p.id, name:info.name, baseUrl:origin, allowedHosts:['isolated.invalid'],authMethods:methods,
   }
   connectionBindings.set(service, conn => methods.some(method => method.id === conn.methodId) &&
-    (!pkg.declaration.tenant || methodServers.get(conn.methodId)===conn.config.origin) &&
+    (!pkg.declaration.tenant || (site && methodServers.get(conn.methodId)===tenantTemplate
+      ? !!conn.config.origin && siteOrigin(site,conn.config.origin)===conn.config.origin
+      : methodServers.get(conn.methodId)===conn.config.origin)) &&
     (conn.methodId === reusable?.id || (conn.config.sourceBinding === sourceBinding && workerBound(conn.config))))
   bindLocal(service,info.localOperations,(args,ctx,readOnly)=>
     localHandler('local',args,readOnly,ctx.user,ctx.conn.id,ctx.conn.methodId,ctx.conn.config,undefined,ctx.signal,ctx.checkAccess))
@@ -584,7 +615,7 @@ export async function isolatedInstance(p:PluginRecord, denied?:(kind:string)=>vo
       try {
         if (form) {
           if (conn.config.renewForm!==true || !conn.account?.id || !conn.credentials.login ||
-              conn.methodId!=='form-'+formBinding(form).slice(0,20)) return
+              conn.methodId!=='form-'+formBinding(methodServers.get(conn.methodId)===tenantTemplate?{...form,origin:tenantTemplate}:form).slice(0,20)) return
           return await renewFormSession(form,conn.credentials.session,conn.credentials.login,conn.account.id,identify,
             AbortSignal.any([signal,changed.signal,lifetime.signal]))
         }

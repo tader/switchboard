@@ -26,7 +26,7 @@ import { initKey, encrypt, decrypt, sha256 } from '../crypto.ts';
 import { lockInstance } from '../updates/instance-lock.ts';
 import { isolatedPackage } from './sandbox/approval.ts';
 import { browserBinding, formBinding, validCookie } from './sandbox/browser.ts';
-import { writeRoutes, bindTenant, featureField, selectedGrants, workerBoundary } from './sandbox/permissions.ts';
+import { siteOrigin, tenantTemplate, writeRoutes, bindTenant, featureField, selectedGrants, workerBoundary } from './sandbox/permissions.ts';
 import { hostFields, hostService, sameScopes, serviceKey } from './sandbox/host-api.ts';
 import { validateManifest } from './manager.ts';
 import { validateOperationState } from './sandbox/operation-browser.ts';
@@ -366,8 +366,11 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
     const {digest,method,origin,format,provider,providerPath,providerDigest,reference,pagePath,access,features}=pin.linked;
     check(digest===pkg.digest && row.method_id===method && pkg.dependencies.length===1 && pkg.dependencies[0]===provider);
     const endpoint=origin+(pagePath??'');
+    const matchesSite=(candidate:typeof pkg)=>candidate.declaration.connectionSite
+      ? siteOrigin(candidate.declaration.connectionSite,origin)===origin && candidate.declaration.connectionSite.page===pagePath
+      : candidate.tenants?.includes(endpoint);
     check(pkg.declaration.tenant && !!pkg.declaration.tenantPage===(pagePath!==undefined) &&
-      pkg.tenants?.includes(endpoint) && new URL(origin).origin===origin);
+      matchesSite(pkg) && new URL(origin).origin===origin);
     const previous=decrypt(row.credentials_enc);
     const cfg=decrypt(row.config_enc);
     const subject=previous?.user?.id;
@@ -383,7 +386,7 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
     const peer=pin.linked.peer;
     if(peer){
       const {peerBinding}=await import('./sandbox/peer-session.ts');
-      check(JSON.stringify(peerBinding(row.user_id,parent,provider,origin))===JSON.stringify(peer));
+      check(JSON.stringify(peerBinding(row.user_id,parent,provider,pkg.declaration.connectionSite?tenantTemplate:origin))===JSON.stringify(peer));
     }else check(!parent.peer_id && parent.service_id===provider && parent.account_id===row.account_id);
     const sibling=join(config.dataDir,'plugins',provider);
     check(lstatSync(sibling).isDirectory());
@@ -396,7 +399,7 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
     const auth=isolatedPackage(sibling,siblingManifest,siblingSource);
     check(!auth.review.requiresReview && auth.previous?.digest===providerDigest && providerDigest===auth.digest &&
       !auth.previous.unrestricted && auth.declaration.tenant && !!auth.declaration.tenantPage===(pagePath!==undefined) &&
-      auth.tenants?.includes(endpoint));
+      matchesSite(auth));
     const values=peer?{}:decrypt(parent.config_enc);
     const session=peer?undefined:decrypt(parent.credentials_enc)?.session;
     if(!peer) check(values?.origin===origin && values.sourceBinding===sha256(auth.identity) && session?.subject===subject);
@@ -406,7 +409,11 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
     if(!peer) check(grants.some(g=>{
       const key=g.type==='browser' && g.mode==='interactive'?browserBinding(g):
         g.type==='network.http' && g.formLogin?formBinding(g.formLogin):undefined;
-      return key && key===session.binding && parent.method_id===(g.type==='browser'?'login-':'form-')+key.slice(0,20);
+      const template=auth.declaration.connectionSite && (g.type==='browser' ? browserBinding({...g,start:tenantTemplate+g.start.slice(origin.length)}) :
+        g.type==='network.http' && g.formLogin ? formBinding({...g.formLogin,origin:tenantTemplate}) : undefined);
+      const prefix=g.type==='browser'?'login-':'form-';
+      return key && key===session.binding && (parent.method_id===prefix+key.slice(0,20) ||
+        (template && parent.method_id===prefix+template.slice(0,20)));
     }));
     const offers=grants.flatMap(g=>g.type==='network.http'?g.rules:[]);
     // Only migrate a documented ordered access ladder. Its feature names must
@@ -425,7 +432,7 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
     const rules=selected.flatMap(g=>g.type==='network.http'?g.rules:[]);
     check(rules.every(rule=>rule.origin===origin && rule.sessionFrom===provider && rule.handler==='request' &&
       offers.some(offer=>offer.shareWith===pin.id && sameRoute(offer,rule) && (peer?rule.peerSession:values[shareField(offer)]===true))));
-    const next='linked-'+sha256(origin).slice(0,20);
+    const next=pkg.declaration.connectionSite?'isolated':'linked-'+sha256(origin).slice(0,20);
     const bound={sourceBinding:sha256(pkg.identity),origin,browserConnection:parent.id,
       browserRevision:parent.binding_revision,browserRule:routeBinding(rules),...(peer?{browserPeer:peer,browserSubject:subject}:{}),...flags};
     const review=sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc,auth.previous,connectionStamp(parent),bound]));
@@ -623,7 +630,8 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
   if ('browser' in pin || 'form' in pin) {
     const {digest,method,origin,bundle,format,feature}='browser' in pin?pin.browser:pin.form;
     check(digest===pkg.digest && row.method_id===method && !pkg.dependencies.length);
-    const endpoint=pkg.tenants?.find(raw=>new URL(raw).origin===origin);
+    const site=pkg.declaration.connectionSite;
+    const endpoint=site && siteOrigin(site,origin)===origin ? origin+site.page : pkg.tenants?.find(raw=>new URL(raw).origin===origin);
     check(pkg.declaration.tenant && endpoint);
     const option=feature?pkg.declaration.optional.find(o=>o.feature===feature):undefined;
     if (feature) check(option && option.grants.length===1 && pkg.previous.features.includes(feature));
@@ -676,7 +684,10 @@ export async function inspectHost(input: unknown, id: string, apply?: string) {
       check(matches.length===1 && validCookie(matches[0].value) && matches[0].expires===undefined);
       return matches[0].value;
     });
-    const next=(login?'form-':'login-')+binding.slice(0,20);
+    const template=(option?.grants??pkg.declaration.required).find(g=>g.type==='browser' || g.type==='network.http' && g.formLogin);
+    const methodBinding=site && template?.type==='browser' ? browserBinding(template) :
+      site && template?.type==='network.http' && template.formLogin ? formBinding(template.formLogin) : binding;
+    const next=(login?'form-':'login-')+methodBinding.slice(0,20);
     const review=sha256(JSON.stringify([pin,pkg.previous,stamp,installed.settings_enc,profile]));
     if (apply!==undefined) {
       check(db.isTransaction && apply===review);

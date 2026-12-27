@@ -11,7 +11,8 @@ import {forbidden} from '../../http.ts'
 import {limitedText} from '../../public-network.ts'
 import {record,type Caller} from '../../audit.ts'
 import type {Connection,ServiceDefinition} from '../api.ts'
-import {binding,consumerRules,linkedSession,peerFormat,peerRoutes,renewLinkedSession,routeKey} from './session-link.ts'
+import {tenantTemplate} from './permissions.ts'
+import {dynamicSiteMethod,binding,consumerRules,linkedSession,peerFormat,peerRoutes,renewLinkedSession,routeKey} from './session-link.ts'
 import {workerNetwork} from './worker-network.ts'
 
 const denied=()=>forbidden('Shared session unavailable or changed. Review access and reconnect.')
@@ -19,6 +20,7 @@ const key=z.string().regex(/^[a-z][a-z0-9._-]{0,95}$/)
 const digest=z.string().regex(/^[a-f0-9]{64}$/)
 const base=z.strictObject({connection:z.string().min(1).max(256),revision:digest})
 const payload=z.union([
+  base.extend({operation:z.literal('site')}),
   base.extend({operation:z.enum(['describe','open']),consumer:key,keys:z.array(digest).min(1).max(128),
     incoming:z.enum(['GET','PUT','PATCH','DELETE','POST']).optional(),subject:z.string().min(1).max(512).optional()}),
   base.extend({operation:z.enum(['request','close']),ticket:z.string().uuid(),message:z.unknown().optional()}),
@@ -39,7 +41,7 @@ function access(owner:string,service:ServiceDefinition,config:Record<string,any>
   const rules=consumerRules(service,config,methodId)
   if(!rules?.length || !rules.every(r=>r.peerSession && r.sessionFrom===rules[0].sessionFrom && r.origin===config.origin)) throw denied()
   const row=getConnectionRow(owner,config.browserConnection)
-  const target=peerBinding(owner,row,rules[0].sessionFrom!,config.origin)
+  const target=peerBinding(owner,row,rules[0].sessionFrom!,methodId && dynamicSiteMethod(service,methodId)?tenantTemplate:config.origin)
   const setup={connection:target.connection,revision:target.revision,consumer:service.id,keys:rules.map(routeKey)}
   return {rules,row,target,setup}
 }
@@ -47,6 +49,13 @@ function access(owner:string,service:ServiceDefinition,config:Record<string,any>
 type Relay=(peer:string,user:string,operation:string,payload:unknown,timeout:number,signal?:AbortSignal)=>Promise<unknown>
 
 export async function bindPeerSession(owner:string,service:ServiceDefinition,config:Record<string,any>,methodId:string,relay:Relay=requestPeer) {
+  if(dynamicSiteMethod(service,methodId)){
+    const row=getConnectionRow(owner,config.browserConnection)
+    const provider=peerConnection(owner,row.peer_id,row.remote_connection_id).serviceId
+    const target=peerBinding(owner,row,provider,tenantTemplate)
+    const result=await relay(target.peer,owner,'session',{operation:'site',connection:target.connection,revision:target.revision},15000)
+    config.origin=z.strictObject({origin:z.string().max(512)}).parse(result).origin
+  }
   const {rules,row,target,setup}=access(owner,service,config,methodId)
   const account=profile.parse(await relay(target.peer,owner,'session',{...setup,operation:'describe'},15000))
   Object.assign(config,{browserConnection:row.id,browserRevision:row.binding_revision,browserRule:binding(rules),browserPeer:target,browserSubject:account.id})
@@ -55,7 +64,7 @@ export async function bindPeerSession(owner:string,service:ServiceDefinition,con
 export async function remoteSession(owner:string,service:ServiceDefinition,conn:Connection,method:string,signal:AbortSignal,relay:Relay=requestPeer){
   const cfg=conn.config
   const verify=()=>{
-    const active=access(owner,service,cfg)
+    const active=access(owner,service,cfg,dynamicSiteMethod(service,conn.methodId)?conn.methodId:undefined)
     if(active.row.id!==cfg.browserConnection || active.row.binding_revision!==cfg.browserRevision ||
       JSON.stringify(active.target)!==JSON.stringify(cfg.browserPeer) || binding(active.rules)!==cfg.browserRule || !cfg.browserSubject) throw denied()
     return active
@@ -110,8 +119,13 @@ export async function servePeerSession(peer:string,actor:string,caller:Caller,ra
         method:'SESSION',url:'Shared session request',status,durationMs:Date.now()-started})}
     }
     const {conn,service,method}=loadConnection(row.user_id,row.id)
-    if(method.credentialProvider?.format!==peerFormat(service.id,conn.config.origin) ||
-      new Set(input.keys).size!==input.keys.length) throw denied()
+    const dynamic=dynamicSiteMethod(service,conn.methodId)
+    if(method.credentialProvider?.format!==peerFormat(service.id,dynamic?tenantTemplate:conn.config.origin)) throw denied()
+    if(input.operation==='site'){
+      if(!dynamic) throw denied()
+      return {origin:conn.config.origin}
+    }
+    if(new Set(input.keys).size!==input.keys.length) throw denied()
     const routes=peerRoutes(service,conn,input.consumer,input.keys)
     const account=profile.parse({id:conn.credentials.session?.subject,name:conn.account?.label})
     if(conn.account?.id!==new URL(conn.config.origin).host+':'+account.id) throw denied()

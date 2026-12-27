@@ -1,12 +1,12 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {mkdtempSync,rmSync} from 'node:fs'
+import {mkdirSync,mkdtempSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 
-test('direct peers use approved routes with the source cookie only at send time',async t=>{
-  const dir=mkdtempSync(join(tmpdir(),'session-links-'))
-  process.env.SWITCHBOARD_DATA_DIR=dir
+const dir=mkdtempSync(join(tmpdir(),'session-links-'))
+process.env.SWITCHBOARD_DATA_DIR=dir
+for(const dynamic of [false,true]) test('direct peers use approved routes with the source cookie only at send time, dynamic site: '+dynamic,async t=>{
   const {initKey,encrypt}=await import('../server/crypto.ts')
   const database=await import('../server/db.ts')
   const {one,run}=database
@@ -16,10 +16,12 @@ test('direct peers use approved routes with the source cookie only at send time'
   const {browserBinding}=await import('../server/plugins/sandbox/browser.ts')
   const {httpBinding,syncPeerConnections}=await import('../server/peers.ts')
   const {servePeerSession,remoteSession,bindPeerSession}=await import('../server/plugins/sandbox/peer-session.ts')
+  mkdirSync(dir,{recursive:true})
   initKey();database.initDb()
   const controller=new AbortController()
   t.after(()=>{controller.abort();database.db.close();rmSync(dir,{recursive:true,force:true})})
   const origin='https://example.org'
+  const methodOrigin=dynamic?'https://tenant.invalid':origin
   const route={origin:'https://tenant.invalid',path:'/records',handler:'request',sessionFrom:'source',incoming:['GET'],methods:['GET']}
   const grant=(peerSession?:true)=>permissionSchema.parse({version:1,tenant:true,required:[{type:'network.http',rules:[{...route,peerSession}]}]}).required
   assert(!covers(grant(),grant(true)[0]))
@@ -29,7 +31,7 @@ test('direct peers use approved routes with the source cookie only at send time'
   const offer={...rule,shareWith:'reader'}
   const service:any={id:'source',name:'Source',baseUrl:origin,authMethods:[{id:'login',fields:[]}]}
   const login={type:'browser' as const,mode:'interactive' as const,start:origin+'/login',sessionCookie:'sample'}
-  registerSessionLinks(service,[offer],'source',controller.signal,()=>[login,{type:'network.http',rules:[offer]}],undefined,new Map([['login',origin]]))
+  registerSessionLinks(service,[offer],'source',controller.signal,()=>[login,{type:'network.http',rules:[offer]}],undefined,new Map([['login',methodOrigin]]))
   await assert.rejects(service.authMethods[0].credentialProvider.provide())
   ;(plugins as any).services.set('source',{pluginId:'source',service})
   run("INSERT INTO users (id,username,created_at) VALUES ('owner','owner',1)")
@@ -51,6 +53,7 @@ test('direct peers use approved routes with the source cookie only at send time'
       return Response.json({records:++sends},{headers:{'set-cookie':'newsecret'}})
     }) as Promise<any>
   await assert.rejects(call(input))
+  await assert.rejects(call({operation:'site'}))
   run("INSERT INTO connection_credential_shares(connection_id,peer_id) VALUES('source-id','peer')")
   for(const other of [{revision:'a'.repeat(64)},{subject:'456'},{incoming:'PUT'},{consumer:'other'},{keys:['f'.repeat(64)]}])
     await assert.rejects(call({...input,...other}))
@@ -68,7 +71,7 @@ test('direct peers use approved routes with the source cookie only at send time'
   syncPeerConnections('owner')
   const browserConnection=one("SELECT id FROM connections WHERE peer_id='peer'").id
   const consumer:any={id:'reader',authMethods:[{id:'local',fields:[{key:'browserConnection'}]}]}
-  registerSessionLinks(consumer,http.rules,'reader',controller.signal,()=>[http],undefined,new Map([['local',origin]]))
+  registerSessionLinks(consumer,http.rules,'reader',controller.signal,()=>[http],undefined,new Map([['local',methodOrigin]]))
   assert.equal(consumer.authMethods[0].fields[0].credentialFormat,service.authMethods[0].credentialProvider.format)
   const relay=async(peer:string,user:string,operation:string,payload:any)=>{
     assert.deepEqual([peer,user,operation],['peer','owner','session'])
@@ -79,8 +82,9 @@ test('direct peers use approved routes with the source cookie only at send time'
   }
   const link:any={browserConnection}
   await bindPeerSession('owner',consumer,link,'local',relay)
+  assert.equal(link.origin,origin)
   assert.equal(link.browserSubject,'123')
-  const open=(config:any)=>remoteSession('owner',consumer,{config} as any,'GET',controller.signal,relay)
+  const open=(config:any)=>remoteSession('owner',consumer,{config,methodId:'local'} as any,'GET',controller.signal,relay)
   await assert.rejects(open({...link,browserSubject:'wrong'}))
   const remote=await open(link)
   const response=await remote.forward(request.message,controller.signal)
