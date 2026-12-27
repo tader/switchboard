@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.32.1](https://github.com/tader/switchboard/compare/v0.32.0...v0.32.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* allow fresh sign-in for verified legacy session providers ([#162](https://github.com/tader/switchboard/issues/162)) ([a1c7027](https://github.com/tader/switchboard/commit/a1c7027b4ffc14066fbfbe65b44a4874e9eca2c9))
+
 ## [0.32.0](https://github.com/tader/switchboard/compare/v0.31.0...v0.32.0) (2026-12-27)
 
 
