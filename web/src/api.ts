@@ -475,7 +475,21 @@ export interface PluginGrant {
   type: string;
   rules?: { origin: string; webApi?:WebApi; webAccount?:WebAccount; pairing?:ServerPairing; profile?:IsolatedProfile; adapter?:AuthAdapter; adapterRoute?:"exact"|"prefix"; hostApi?:HostApi; headers?:string[]; incoming?:string[]; maxPosts?:number; queryBody?:QueryFields; viaBrowser?:{projectForm?:true;incomingPath?:string;singleItem?:{key:string;value:string}}; form?:true; xml?:true; navigation?:unknown[]; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; peerSession?:true; sessionFrom?: string; shareWith?: string; duplex?: true; handler?: string; bearer?: string; path: string; methods: string[]; query: string[]; local: boolean }[];
 }
+export interface PluginMigration {
+  blocked: boolean;
+  services: {
+    plugin: string;
+    service: string;
+    count: number;
+    owners: number;
+    ownerNames: string[];
+    action: 'review' | 'local' | 'host' | 'reconnect' | 'blocked';
+    reason: string;
+  }[];
+}
+
 export interface PluginPlan {
+  migration?: PluginMigration;
   planId: string;
   expiresAt: number;
   requiresReview: boolean;

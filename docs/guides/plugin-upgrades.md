@@ -7,6 +7,16 @@ order: 21
 
 If you already updated and a connection stopped working, keep the connection, old files and any earlier backup. Make a fresh backup before attempting recovery. A new sign-in cannot restore local records or a paired device’s history.
 
+## Review connection impact
+
+Choose an update in [Plugins](/admin/plugins). Expand **Affected users** for each service to see who may need to sign in again. Counts cover local connections, including those using affected dependencies. Check shared connections on their source instance. Switchboard cannot predict whether a remote service will accept a saved session.
+
+Select **Review permissions** to continue. If an update is blocked, finish pending migrations on the current release or resolve the source or storage issue first. You can update unaffected plugins separately. If a connection changes during review, start a new preview.
+
+Before replacing executable plugins, Switchboard creates a recovery snapshot in `upgrade-backups` under the data directory. It contains the instance database, installed plugins, legacy plugin data and persistent storage. It excludes the encryption key, private storage, cache, external files and separate host approvals. Keep your own full backup. Stop external writers before updating. Linked files, insufficient space or changing files can prevent a snapshot. Allow space for the snapshot and a restore copy. Keep the backup ID shown after updating. Snapshots remain on disk until the administrator removes them.
+
+For a supported automatic local migration, approving the update lets the isolated importer read a copy of each affected database. Switchboard stages and checks the results before switching the connections together. It keeps the original files. If conversion fails, the update rolls back. Check the original database and read the plugin instructions before trying again.
+
 ## Before approving an update
 
 1. Expand each row marked **Migration notice**. Check the source, version and permissions. Read the plugin’s upgrade instructions for the exact release. Record both release commits and the repository folder while the old version is available.
@@ -41,6 +51,28 @@ node server/plugins/migrate-host.ts REVIEWED_FILE CONNECTION_ID
 ```
 
 Check the preview against the intended connection and releases. Repeat the same command with `--apply REVIEW_CODE` using the returned review value. Preview each connection separately. If a check fails, keep the original and investigate before continuing. Never edit the database to force a match.
+
+## Rehearse a group of offline transfers
+
+For compatible database-only transfers, prepare a local JSON array. Each entry has a `connection` ID and a `transition` object containing the independently reviewed policy for that connection. Each connection must pass its own checks before the group can start. Finish any prerequisite sign-in and sharing steps first. Use the individual command for operations that also import local storage.
+
+With Switchboard stopped, run the following against the intended data directory.
+
+```sh
+node server/plugins/migrate-host.ts REVIEWED_FILE --group
+```
+
+This tests the writes in a transaction and rolls them back. Compare the returned connections and commits with your review. Repeat with `--apply REVIEW_CODE` to create a snapshot and commit the group together. If any transfer fails, the group is rolled back. Protect the file and preview as you would other account metadata.
+
+## Restore an automatic snapshot
+
+Stop Switchboard and use the original key, data directory and matching server version. The backup ID is also the name of the snapshot directory under `upgrade-backups`.
+
+```sh
+node server/plugins/upgrade-backup.ts BACKUP_ID
+```
+
+The command verifies integrity and prepares a test copy. To replace the **entire instance database** and the included directories, repeat with `--apply`. This affects every user and displaces later changes, including changes to access rights. The displaced files remain in a separate `before-restore-` directory. Check permissions and reconcile private storage and external programs before reopening access. Use your full independent backup if you also need to restore excluded data.
 
 ## Verify or roll back
 

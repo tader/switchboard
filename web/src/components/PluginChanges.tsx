@@ -1,3 +1,4 @@
+import { MigrationImpact, MigrationResult, type AppliedChanges } from './PluginMigration';
 import { ListToolbar, ListFeedback, SortHeader, useList } from './ListControls';
 import { useEffect, useState } from 'react';
 import { ChevronRight, Download, RefreshCw } from 'lucide-react';
@@ -428,6 +429,8 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
   const [error, setError] = useState<string | Error>('');
   const [busy, setBusy] = useState(false);
   const [plan, setPlan] = useState<PluginPlan | null>(null);
+  const [reviewedPlan, setReviewedPlan] = useState<string>();
+  const [applied, setApplied] = useState<AppliedChanges>();
   const [choices, setChoices] = useState(new Map<string, string[]>());
   const [addresses,setAddresses]=useState(new Map<string,string>());
   const [expanded,setExpanded]=useState(new Set<string>());
@@ -449,7 +452,8 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
     });
   }
   useEffect(() => {
-    if (!request) return;
+    setReviewedPlan(undefined);
+    if (!request) { setPlan(null); return; }
     const initial = request.kind === 'install' ? request.initial : undefined;
     const source = request.kind === 'update' && request.plugins.length === 1 ? request.plugins[0].source : undefined;
     setRepo(initial?.repo ?? source?.repo ?? ''); setSubpath(initial?.path ?? source?.path ?? ''); setRef(initial?.ref ?? source?.ref ?? '');
@@ -480,13 +484,14 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
   }, [request, choosingChannel, channel, repo, subpath, connection]);
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!request || first || busy) return;
+    if (!request || first || busy || applied || (plan?.migration && (plan.migration.blocked || reviewedPlan !== plan.planId))) return;
     setBusy(true); setError('');
     try {
       if (plan) {
-        const result = await api<{ plugins: PluginInfo[] }>('/admin/plugins/apply', { body: { planId: plan.planId, approvals: plan.changes.flatMap(c =>
+        const result = await api<AppliedChanges>('/admin/plugins/apply', { body: { planId: plan.planId, migrationReviewed: plan.migration ? true : undefined, approvals: plan.changes.flatMap(c =>
           choices.has(c.id) ? [{id:c.id, features:choices.get(c.id), tenants:c.permissions?.tenant && !c.permissions.connectionSite?servers(addressText(c)):undefined, unrestricted:c.permissions ? undefined : true}] : []) } });
-        onApplied(result.plugins);
+        if (result.backupId || plan.migration) setApplied(result);
+        else onApplied(result.plugins);
       } else {
         const githubConnectionId = connection === 'remembered' ? undefined : connection === 'automatic' ? null : connection;
         if (request.kind === 'install') {
@@ -505,12 +510,22 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
       if (e.status === 409) setPlan(null);
     } finally { setBusy(false); }
   };
+  if (applied) {
+    const finish = () => { setApplied(undefined); onApplied(applied.plugins); };
+    return <MigrationResult result={applied} migration={plan?.migration} onClose={finish} />;
+  }
+  if (plan?.migration && (plan.migration.blocked || reviewedPlan !== plan.planId)) {
+    return <MigrationImpact plan={plan} migration={plan.migration} open={!!request} onClose={onClose}
+      onBack={() => { setPlan(null); setError(''); }} onNext={() => setReviewedPlan(plan.planId)} />;
+  }
   const updating = request?.kind === 'update';
   const title = plan ? 'Review plugin changes' : updating ? request.plugins.length > 1 ? `Update ${request.plugins.length} plugins` : `Update ${request.plugins[0]?.name ?? 'plugin'}` : batch ? `Install ${request?.kind === 'install' ? request.listings?.length : 0} plugins` : 'Install from GitHub';
   return <Dialog size={plan ? "lg" : "md"} reportOrigin={request?.kind === 'update' ? request.plugins.length === 1 ? `plugin:${request.plugins[0].id}` : 'unknown' : undefined} open={!!request} onClose={() => { if (!busy) onClose(); }} title={title}>
     <form onSubmit={submit} className="space-y-4">
       {plan ? <>
-        {plan.changes.some(c => c.upgradeNotice) && <p className="text-sm">
+        {plan.migration ? <p role="status" className="text-sm">
+          {busy ? 'Applying the update and checking migrations…' : 'Switchboard will create a backup before applying these changes.'}
+        </p> : plan.changes.some(c => c.upgradeNotice) && <p className="text-sm">
           Back up the instance and its encryption key before updating. Keep existing connections until you’ve checked
           whether they need migration. <a className="underline" href="/docs/guides/plugin-upgrades" target="_blank" rel="noopener noreferrer">Plugin upgrade guide (opens in a new tab)</a>
         </p>}
@@ -655,7 +670,7 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
       </div>}
       <div className="flex flex-wrap justify-end gap-2">
         <Button onClick={onClose} disabled={busy}>Cancel</Button>
-        {plan && <Button disabled={busy} onClick={() => { setPlan(null); setError(''); }}>Back</Button>}
+        {plan && <Button disabled={busy} onClick={() => { if (plan.migration) setReviewedPlan(undefined); else setPlan(null); setError(''); }}>Back</Button>}
         <Button type="submit" variant="primary" loading={busy} disabled={!!first}>{plan ? updating ? 'Approve & update' : 'Approve & install' : 'Review changes'}</Button>
       </div>
     </form>

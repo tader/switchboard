@@ -102,8 +102,8 @@ admin.post('/plugins/update/plan', async (c) => {
 });
 
 admin.post('/plugins/apply', async (c) => {
-  const { planId, approvals } = await pluginRequest(c);
-  const result = await applyPlan(planId, githubContext(c), approvals);
+  const { planId, approvals, migrationReviewed } = await pluginRequest(c);
+  const result = await applyPlan(planId, githubContext(c), approvals, migrationReviewed === true);
   return c.json({ ...result, plugins: result.ids.map((id) => view(plugins.get(id))) });
 });
 

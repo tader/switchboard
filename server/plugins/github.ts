@@ -1,3 +1,7 @@
+import { upgradeImpact, type Migration } from './upgrade-impact.ts';
+import { createUpgradeBackup } from './upgrade-backup.ts';
+import { prepareLocalBatch } from './migrate-local.ts';
+import { db } from '../db.ts';
 import { connectionStamp, protectSettings, upgradeNotice } from './upgrade-settings.ts';
 import { legacyPackage, unrestrictedDecision, approvals, approve, isolatedPackage, saveDecision, readDecision, type Decision } from './sandbox/approval.ts';
 import fs from 'node:fs';
@@ -34,11 +38,13 @@ export interface PlanChange {
   action: 'install' | 'update'; dependency: boolean; source: GithubSource;
 }
 export interface PluginPlan {
+  migration?: Migration;
   planId: string; expiresAt: number; changes: PlanChange[];
   affectedDependents: string[]; requiresReview: boolean;
 }
 interface Candidate { manifest: PluginManifest; archive: RepositoryArchive; source: GithubSource; rel: string; explicit: boolean }
 interface StoredPlan {
+  impact: string;
   digests: Map<string,string>; view: PluginPlan; owner: string; snapshot: string; candidates: Candidate[];
   contractGeneration: number; contractFingerprint?: string;
   archives: RepositoryArchive[]; timer: NodeJS.Timeout;
@@ -396,12 +402,17 @@ async function buildPlanNow(installations: { input: RepoRef; expectedId?: string
       };
     });
     const view: PluginPlan = { planId: randomToken(24), expiresAt: now() + 10 * 60_000, changes, affectedDependents: [...affected].sort(), requiresReview: changes.some((c) => c.approvalRequired || (c.dependency && c.action === 'update') || c.connectionPolicyAdvisory || c.upgradeNotice) };
+    const impact = upgradeImpact(changes, view.affectedDependents, previousPlugins);
+    if (impact.view) {
+      view.migration = impact.view;
+      if (impact.view.services.some(s => s.action !== 'review')) view.requiresReview = true;
+    }
     // Bound retained previews; another tab can simply request a new one.
     for (const p of [...plans.values()].filter((p) => p.owner === owner(ctx)).slice(0, -9)) cleanup(p);
     if (plans.size >= 100) cleanup(plans.values().next().value!);
     const timer = setTimeout(() => { const p = plans.get(view.planId); if (p) cleanup(p); }, 10 * 60_000);
     timer.unref();
-    plans.set(view.planId, { digests, view, owner: owner(ctx), snapshot: before, candidates: [...selected.values()], contractGeneration: activeGeneration().generation,
+    plans.set(view.planId, { impact: impact.fingerprint, digests, view, owner: owner(ctx), snapshot: before, candidates: [...selected.values()], contractGeneration: activeGeneration().generation,
       contractFingerprint: contractLocks && contractFingerprint(contractLocks), archives, timer });
     return view;
   } catch (e) { for (const a of archives) fs.rmSync(a.dir, { recursive: true, force: true }); throw e; }
@@ -434,7 +445,7 @@ function place(c: Candidate) {
   run('UPDATE plugins SET settings_enc = ?, source = ?, installed_at = COALESCE(installed_at, ?), updated_at = ? WHERE id = ?', protectedSettings, JSON.stringify(c.source), now(), now(), id);
 }
 
-async function applyPlanNow(planId: string, ctx: GithubContext, reload: (ids: string[]) => Promise<void>, decisions:unknown = []) {
+async function applyPlanNow(planId: string, ctx: GithubContext, reload: (ids: string[]) => Promise<void>, decisions:unknown = [], migrationReviewed = false) {
   if (typeof planId !== 'string') throw badRequest('planId is required');
   const plan = plans.get(planId);
   if (!plan || plan.owner !== owner(ctx)) throw stale();
@@ -485,6 +496,15 @@ async function applyPlanNow(planId: string, ctx: GithubContext, reload: (ids: st
     }
     return await plugins.fenceLifecycle(ids, async () => {
       try {
+        const impact = upgradeImpact(plan.view.changes, plan.view.affectedDependents, installed);
+        if (impact.fingerprint !== plan.impact) throw stale();
+        if (impact.view?.blocked) throw badRequest('Resolve blocked migrations before updating.');
+        if (impact.view?.services.some(s => s.action !== 'review') && ctx.user && !migrationReviewed) throw badRequest('Review the migration plan before updating.');
+        let backupId: string | undefined;
+        if (impact.view) {
+          try { backupId = createUpgradeBackup(); }
+          catch { throw badRequest('Backup failed. Check free space, file permissions and active writers. No plugins were replaced.'); }
+        }
         for (const id of ids) {
           const dest = path.join(installedDir(), id);
           const backup = path.join(installedDir(), `.${id}.previous-${randomToken(8)}`);
@@ -503,7 +523,28 @@ async function applyPlanNow(planId: string, ctx: GithubContext, reload: (ids: st
           const p = plugins.get(id);
           if (p.status === 'error' || (p.enabled && p.status !== 'active')) throw badRequest(`Could not activate ${id}: ${p.error ?? p.status}`);
         }
-        return { ids, changes };
+        let migrated = 0;
+        if (migrationReviewed && impact.local.size) {
+          const batches: Awaited<ReturnType<typeof prepareLocalBatch>>[] = [];
+          let committed = false;
+          try {
+            for (const [plugin, connections] of impact.local) {
+              batches.push(await prepareLocalBatch(plugin, connections));
+              migrated += connections.length;
+            }
+            db.exec('BEGIN IMMEDIATE');
+            try {
+              for (const batch of batches) batch.apply();
+              db.exec('COMMIT');
+              committed = true;
+            } finally { if (db.isTransaction) db.exec('ROLLBACK'); }
+          } catch {
+            throw badRequest('Local conversion failed. Keep the original database and check the plugin upgrade guide.');
+          } finally {
+            for (const batch of batches) batch.cleanup(committed);
+          }
+        }
+        return { ids, changes, backupId, migrated };
       } catch (e) {
         if (placed) {
           for (const b of backups) {
@@ -525,8 +566,8 @@ async function applyPlanNow(planId: string, ctx: GithubContext, reload: (ids: st
   }
 }
 
-export function applyPlan(planId: string, ctx: GithubContext = {}, decisions:unknown = []) {
-  return plugins.mutate((reload) => applyPlanNow(planId, ctx, reload, decisions));
+export function applyPlan(planId: string, ctx: GithubContext = {}, decisions:unknown = [], migrationReviewed = false) {
+  return plugins.mutate((reload) => applyPlanNow(planId, ctx, reload, decisions, migrationReviewed));
 }
 
 function requireReview(plan: PluginPlan) {

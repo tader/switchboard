@@ -257,6 +257,32 @@ test('dependency installation, coordinated upgrades and transactional activation
     await gh.applyPlan(p.planId, { user: alice }, fixtureApprovals(p));
     assert.equal(plugins.get('protected-consumer').status, 'active');
   });
+  await t.test('migration review binds the affected owners and creates a restorable snapshot', async () => {
+    const {run} = await import('../server/db.ts');
+    const {encrypt} = await import('../server/crypto.ts');
+    const id = 'upgrade-sample', repo = 'owner/upgrade-sample';
+    await fixture(repo,[{id,settings:[{key:'retired',label:'Old'}]}]);
+    await installReviewed({repo},{user:alice});
+    await fixture(repo,[{id,version:'2.0.0'}]);
+    const preview = () => gh.previewUpdates([{id}],{user:alice});
+    const apply = (p:Awaited<ReturnType<typeof preview>>, reviewed=false) =>
+      gh.applyPlan(p.planId,{user:alice},fixtureApprovals(p),reviewed);
+    const stale = await preview();
+    run(`INSERT INTO connections(id,user_id,service_id,method_id,name,config_enc,credentials_enc,created_at,updated_at)
+      VALUES('c_upgrade',?,?,'old','private label',?,?,1,1)`,alice.id,id,encrypt({}),encrypt({}));
+    try {
+      await assert.rejects(apply(stale,true),/state changed/);
+      const p = await preview();
+      assert.equal(p.migration?.services[0].action,'reconnect');
+      assert.deepEqual(p.migration?.services[0].ownerNames,[alice.username]);
+      assert.doesNotMatch(JSON.stringify(p),/private label/);
+      await assert.rejects(apply(p),/Review the migration/);
+      const result = await apply(await preview(),true);
+      assert.ok('backupId' in result && result.backupId);
+      assert.ok(fs.existsSync(path.join(process.env.SWITCHBOARD_DATA_DIR!, 'upgrade-backups',result.backupId,'manifest')));
+      assert.equal(plugins.get(id).manifest.version,'2.0.0');
+    } finally { run("DELETE FROM connections WHERE id='c_upgrade'"); }
+  });
   await t.test('activation failure restores all code and database metadata', async () => {
     const beforeApp = one('SELECT * FROM plugins WHERE id = ?', 'family-app');
     const beforeCommon = one('SELECT * FROM plugins WHERE id = ?', 'family-common');
