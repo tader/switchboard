@@ -13,7 +13,7 @@ import { invalidateAttempt, pluginFailure } from './diagnostics.ts';
 import { callbackUrl } from './config.ts';
 import { connectionChanged, connectionHealthChanged, credentialsChanged } from './connection-events.ts';
 import { connectionStamp, recoveryKey } from './plugins/upgrade-settings.ts';
-import { bindSessionLink, checkLinkedSite, linkedSession, sessionBinding } from './plugins/sandbox/session-link.ts';
+import { bindSessionLink, checkSessionSwitch, sessionBinding } from './plugins/sandbox/session-link.ts';
 import { decrypt, encrypt, randomId, randomToken, sha256 } from './crypto.ts';
 import { all, db, now, one, run } from './db.ts';
 import { HttpError, badRequest, notFound } from './http.ts';
@@ -98,16 +98,9 @@ function archivedSession(service: ServiceDefinition, conn: Connection, target: s
   const source = plugin.source;
   if (!source || !plugin.manifest.permissions) return false;
 
-  // Linked sessions additionally pin the original tenant. Other adapters
-  // identify their account during fresh sign-in, without a browser session.
   const link = sessionBinding(service, target);
-  if (link) {
-    if (row.credential_id || conn.config.sourceBinding !== undefined ||
-        sha256(JSON.stringify([plugin.id, source.repo.toLowerCase(), source.path])) !== link.source) return false;
-    const origin = link.consumer ? conn.credentials?.origin : conn.config.origin;
-    const site = URL.parse(origin);
-    if (!site || site.origin !== origin || !row.account_id.startsWith(site.host + ':')) return false;
-  }
+  if (link && (row.credential_id || conn.config.sourceBinding !== undefined ||
+      sha256(JSON.stringify([plugin.id, source.repo.toLowerCase(), source.path])) !== link.source)) return false;
   const settings = one('SELECT settings_enc FROM plugins WHERE id = ?', plugin.id);
   const history = settings && decrypt(settings.settings_enc)?.[recoveryKey];
   const stamp = connectionStamp(row);
@@ -122,23 +115,6 @@ function checkReconnect(service: ServiceDefinition, conn: Connection, target?: s
     if (target && row && archivedSession(service, conn, target, row)) return true;
     throw badRequest('The original sign-in method or plugin source has changed. Create a new connection.');
   }
-}
-
-// Legacy consumers stored the site in the credential bundle. Only compare it
-// locally, and derive the replacement identity from the live, approved session.
-function checkSwitch(owner: string, service: ServiceDefinition, previous: Connection, method: string, cfg: Record<string, any>) {
-  if (sessionBinding(service, method)?.consumer && previous.config.sourceBinding === undefined) {
-    const origin = previous.credentials?.origin;
-    checkLinkedSite(service, { ...previous, config: { origin } }, method, cfg);
-    if (cfg.browserPeer) throw badRequest('Choose a local connection for the original account');
-    const session = linkedSession(owner, service, { ...previous, config: cfg }, loadConnection);
-    const parent = session && loadConnection(owner, session.id).conn;
-    if (!parent?.account?.id || parent.account.id !== previous.account?.id ||
-        parent.account.id !== new URL(origin).host + ':' + parent.credentials.session?.subject)
-      throw badRequest('Choose a connection for the original account');
-    return parent.account;
-  }
-  checkLinkedSite(service, previous, method, cfg);
 }
 
 function publicConfig(fields: Field[] | undefined, configValues: Record<string, any>) {
@@ -591,7 +567,7 @@ export async function startConnect(
     const {bindPeerSession}=await import('./plugins/sandbox/peer-session.ts');
     await bindPeerSession(user.id,service,cfg,method.id);
   } else bindSessionLink(user.id, service, cfg, loadConnection, method.id);
-  if (switching) checkSwitch(user.id, service, existing!, method.id, cfg);
+  if (switching) checkSessionSwitch(user.id, service, existing!, method.id, cfg, loadConnection, !!restoring);
   if (source) {
     const candidate = { ...existing, id: existing?.id ?? '', name: existing?.name ?? '', serviceId, methodId: method.id, config: cfg, credentials: importCredential(method, decrypt(source.credentials_enc)) } as Connection;
     assertCompatible(source, candidate, method);
@@ -881,7 +857,7 @@ function storeConnectionUnchecked(user: User, f: FlowInfo, result: Connected): C
   if (f.switchFrom) {
     if (!original || original.method_id !== f.switchFrom.method || original.binding_revision !== f.switchFrom.revision ||
         plugins.service(f.service.id) !== f.service) throw badRequest('Connection changed during sign-in');
-    account = checkSwitch(user.id, f.service, rowToConnection(original), f.method.id, cfg) ?? account;
+    account = checkSessionSwitch(user.id, f.service, rowToConnection(original), f.method.id, cfg, loadConnection, !!f.switchFrom.archive) ?? account;
     if (original.account_id && account?.id !== original.account_id) throw badRequest('Sign in with the original account');
     run('UPDATE connections SET browser_profile_id=NULL, account_label=NULL, account_avatar=NULL WHERE id=?', original.id);
   } else if (f.connectionId && f.method.id !== original?.method_id) throw badRequest('Sign-in method changed during reconnect');

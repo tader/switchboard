@@ -1,3 +1,4 @@
+import {sessionAccountId} from './browser.ts'
 import {peerRoute} from '../../peer-protocol.ts'
 import {randomUUID} from 'node:crypto'
 import {z} from 'zod'
@@ -128,7 +129,7 @@ export async function servePeerSession(peer:string,actor:string,caller:Caller,ra
     if(new Set(input.keys).size!==input.keys.length) throw denied()
     const routes=peerRoutes(service,conn,input.consumer,input.keys)
     const account=profile.parse({id:conn.credentials.session?.subject,name:conn.account?.label})
-    if(conn.account?.id!==new URL(conn.config.origin).host+':'+account.id) throw denied()
+    if(conn.account?.id!==sessionAccountId(conn.config.origin,account.id)) throw denied()
     if(input.operation==='describe') return account
     const incoming=input.incoming
     if(!incoming||account.id!==input.subject||tickets.size>=1024) throw denied()
