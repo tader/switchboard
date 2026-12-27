@@ -1680,6 +1680,35 @@ test('approved HTTP sign-in confines both factors to the issuer and pins the lin
     await connect({...reconnect,renewForm:false},ref);
     assert.equal(decrypt(row().credentials_enc).login,undefined);
     assert.equal(row().account_id,before.account_id);
+
+    // An obsolete method can be replaced only with a verified upgrade snapshot.
+    const {run}=await import('../server/db.ts');
+    const {encrypt}=await import('../server/crypto.ts');
+    const {connectionStamp,recoveryKey}=await import('../server/plugins/upgrade-settings.ts');
+    run("UPDATE connections SET method_id='legacy',config_enc=? WHERE id=?",encrypt({origin}),ref);
+    const legacy=row();
+    const source={repo:'owner/repo',path:'plugins/hello'};
+    const archive=(destination=source,stamp=connectionStamp(legacy))=>run('UPDATE plugins SET settings_enc=? WHERE id=?',
+      encrypt({[recoveryKey]:[{source,destination,connections:[stamp]}]}),id);
+    const fresh={...credentials,acceptForm:true};
+    const baseline=calls;
+    archive({...source,path:'plugins/other'});
+    await assert.rejects(connect(fresh,ref),/plugin source/);
+    archive(source,'stale');
+    await assert.rejects(connect(fresh,ref),/plugin source/);
+    archive();
+    await assert.rejects(connect(fresh,ref,methods[1].id),/original browser connection site/);
+    await assert.rejects(connect(reconnect,ref),/Enter a password/);
+    assert.equal(calls,baseline);
+    subject='different';
+    await assert.rejects(connect(fresh,ref),/original account/);
+    assert.equal(row().credentials_enc,legacy.credentials_enc);
+    subject='sample';
+    const switched=await connect(fresh,ref);
+    if(switched.status!=='connected')assert.fail();
+    assert.equal(switched.connection.id,ref);
+    assert.equal(row().method_id,methods[0].id);
+    assert.equal(row().account_id,legacy.account_id);
     await gh.uninstall(id);
   } finally {commit=old;}
 });
