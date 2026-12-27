@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.33.0](https://github.com/tader/switchboard/compare/v0.32.3...v0.33.0) (2026-12-27)
+
+
+### Features
+
+* guide plugin upgrades with connection impact, backups and staged migrations ([#168](https://github.com/tader/switchboard/issues/168)) ([4a63711](https://github.com/tader/switchboard/commit/4a6371122bf9d9650d0a761fcb5797b69065032b))
+
 ## [0.32.3](https://github.com/tader/switchboard/compare/v0.32.2...v0.32.3) (2026-12-27)
 
 
