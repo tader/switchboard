@@ -188,6 +188,8 @@ export interface Field {
   description?: string;
   placeholder?: string;
   required?: boolean;
+  /** Access level covering all listed options for a new connection. */
+  fullAccessValue?: string;
   default?: string | boolean;
   /** Compatible format for a credential-source picker. */
   credentialFormat?: string;

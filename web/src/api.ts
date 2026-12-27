@@ -113,6 +113,8 @@ export interface Field {
   description?: string;
   placeholder?: string;
   required?: boolean;
+  /** Access level covering all listed options for a new connection. */
+  fullAccessValue?: string;
   default?: string | boolean;
   credentialFormat?: string;
   options?: { value: string; label: string }[];

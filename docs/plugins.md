@@ -19,7 +19,11 @@ For a source installation, you can review existing packages before starting the 
 
 In **Review plugin access**, all supported optional features are selected when the plugin needs approval. Clear any you do not want before you approve. The button reads **Approve all permissions** when every option is selected and **Approve selected permissions** when any are unchecked. If there are no optional features, choose **Approve permissions**. Reopening an approved plugin shows your saved selection.
 
-During installation, select **Approve this plugin and its required permissions** to enable the optional checkboxes. Review the selection separately for each plugin. Connection owners also enable each approved option when connecting. Reconnect to enable an option after its permissions change.
+**Review plugin changes** lists the version change and risk for each plugin. Low covers fixed internet destinations and plugin storage. Medium includes variable destinations, local networks, browsers, secrets and scoped folders. High includes programs and unrestricted access. The rating describes the selected permissions. It does not certify the plugin or its publisher.
+
+Expand a row to inspect the source and turn off optional features. All available options start selected on each installation and update, including previously disabled features. Required permissions must stay selected to continue. Confirm the whole selection with **Approve & install** or **Approve & update**.
+
+When creating a connection, expand **Permissions** to limit the enabled features. New connections start with all compatible switches enabled. Reconnecting with the same method keeps saved choices.
 
 Select the access label beside an installed plugin to change optional features or **Revoke access**. Existing connections retain their configuration. Revocation cannot erase secrets already copied or stop independent processes started outside isolation. Rotate any exposed credentials. Restoring a database without the matching local approval records requires a new review.
 

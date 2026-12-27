@@ -1,6 +1,6 @@
 import { ListToolbar, ListFeedback, SortHeader, useList } from './ListControls';
 import { useEffect, useState } from 'react';
-import { Download, RefreshCw } from 'lucide-react';
+import { ChevronRight, Download, RefreshCw } from 'lucide-react';
 import { api, type CatalogSource, type CommunityPlugin, type Connection, type PluginCatalog, type PluginInfo, type PluginGrant, type PluginPlan } from '../api';
 import { Alert, Badge, Button, Checkbox, Dialog, FormField, Input, Select, Spinner, Table, ServiceIcon } from './ui';
 
@@ -398,6 +398,22 @@ export function bulkApproval(changes: PluginPlan['changes'], choices: Map<string
   return { next, total, selected, unrestricted, optional };
 }
 
+export function permissionRisk(change: Change, features: string[]) {
+  const permissions = change.permissions;
+  if (!permissions) return 'contract' in change ? 'Low' : 'High';
+  const grants = [...permissions.required, ...permissions.optional.filter(o => features.includes(o.feature)).flatMap(o => o.grants)];
+  if (grants.some(g => g.type === 'program' || !supported(g))) return 'High';
+  if (permissions.tenant || grants.some(g => g.type !== 'storage' && (g.type !== 'network.http' ||
+    g.rules?.some(r => r.local || r.origin.includes('*') || r.profile || r.pairing || r.adapter?.tenant ||
+      r.webAccount || r.webApi || r.hostApi?.profiles || r.viaBrowser)))) return 'Medium';
+  return 'Low';
+}
+
+const riskStyle = {
+  Low:'text-emerald-700 dark:text-emerald-400',
+  Medium:'text-amber-700 dark:text-amber-400',
+  High:'text-red-700 dark:text-red-400',
+};
 export function PluginChangeDialog({ request, onClose, onApplied }: { request: PluginChangeRequest | null; onClose: () => void; onApplied: (plugins: PluginInfo[]) => void }) {
   const [repo, setRepo] = useState('');
   const [ref, setRef] = useState('');
@@ -414,7 +430,8 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
   const [plan, setPlan] = useState<PluginPlan | null>(null);
   const [choices, setChoices] = useState(new Map<string, string[]>());
   const [addresses,setAddresses]=useState(new Map<string,string>());
-  useEffect(() => { setChoices(new Map()); setAddresses(new Map()); }, [plan]);
+  const [expanded,setExpanded]=useState(new Set<string>());
+  useEffect(() => { setChoices(bulkApproval(plan?.changes ?? [], new Map()).next); setAddresses(new Map()); setExpanded(new Set()); }, [plan]);
   const addressText=(c:PluginPlan['changes'][number])=>addresses.get(c.id) ?? c.tenants?.join(', ') ?? '';
   const bulk = bulkApproval(plan?.changes ?? [], choices);
   const issues = plan?.changes.flatMap(change => {
@@ -425,8 +442,11 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
   function showIssue() {
     const { change, target } = first;
     const element = document.getElementById(`review-${target}-${change.id}`) ?? document.getElementById(`review-plugin-${change.id}`);
-    element?.focus({ preventScroll: true });
-    element?.scrollIntoView({ block: 'center' });
+    setExpanded(new Set(expanded).add(change.id));
+    requestAnimationFrame(() => {
+      element?.focus({ preventScroll: true });
+      element?.scrollIntoView({ block: 'center' });
+    });
   }
   useEffect(() => {
     if (!request) return;
@@ -487,20 +507,44 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
   };
   const updating = request?.kind === 'update';
   const title = plan ? 'Review plugin changes' : updating ? request.plugins.length > 1 ? `Update ${request.plugins.length} plugins` : `Update ${request.plugins[0]?.name ?? 'plugin'}` : batch ? `Install ${request?.kind === 'install' ? request.listings?.length : 0} plugins` : 'Install from GitHub';
-  return <Dialog reportOrigin={request?.kind === 'update' ? request.plugins.length === 1 ? `plugin:${request.plugins[0].id}` : 'unknown' : undefined} open={!!request} onClose={() => { if (!busy) onClose(); }} title={title}>
+  return <Dialog size={plan ? "lg" : "md"} reportOrigin={request?.kind === 'update' ? request.plugins.length === 1 ? `plugin:${request.plugins[0].id}` : 'unknown' : undefined} open={!!request} onClose={() => { if (!busy) onClose(); }} title={title}>
     <form onSubmit={submit} className="space-y-4">
       {plan ? <>
-        {bulk.total > 1 && <div className="sticky -top-1 z-10 flex items-center justify-between gap-3 border-b border-zinc-200 bg-white py-2 dark:border-zinc-800 dark:bg-zinc-900">
-          <div className="text-sm" aria-live="polite">
-            <span className="font-medium">{bulk.selected} of {bulk.total} selected</span>
-            {bulk.optional > 0 && <p className="text-xs text-zinc-500 dark:text-zinc-400">Includes optional permissions</p>}
-            {bulk.unrestricted > 0 && <p className="text-xs font-medium">Includes unrestricted access for {bulk.unrestricted} {bulk.unrestricted === 1 ? 'plugin' : 'plugins'}</p>}
-          </div>
-          <Button disabled={busy || bulk.selected === bulk.total} onClick={() => setChoices(bulk.next)}>Approve all</Button>
-        </div>}
-        <div className="space-y-3">{plan.changes.map((c) => <div key={c.id} id={`review-plugin-${c.id}`} tabIndex={-1} className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
-          <div className="flex items-center justify-between gap-2"><span className="font-semibold">{c.name}</span><Badge>{c.dependency ? 'Dependency' : c.action === 'install' ? 'Install' : 'Update'}</Badge></div>
-          <p className="mt-1 text-xs">{c.fromVersion ? `${c.fromVersion} → ${c.version}` : c.version}</p>
+        <div className="flex items-center justify-between gap-2 text-sm">
+          <span>{bulk.selected} of {bulk.total} approvals selected</span>
+          {bulk.selected < bulk.total && <Button disabled={busy} onClick={() => setChoices(bulk.next)}>Select all</Button>}
+        </div>
+        <div className="overflow-hidden rounded-xl border border-zinc-200 dark:border-zinc-800">
+          <table className="w-full table-fixed text-left text-[13px] [overflow-wrap:anywhere]">
+            <thead className="bg-zinc-50 text-xs text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+              <tr><th className="py-2 pl-7">Plugin</th><th className="w-[33%]">Version</th><th className="w-20">Risk</th></tr>
+            </thead>
+          {plan.changes.map(c => {
+            const selected = choices.get(c.id) ?? c.features ?? [];
+            const risk = permissionRisk(c,selected);
+            const open = expanded.has(c.id);
+            return <tbody key={c.id} className="border-t border-zinc-200 dark:border-zinc-800">
+              <tr className="relative hover:bg-zinc-50 dark:hover:bg-zinc-800">
+                <th scope="row" className="p-2">
+                <button type="button" id={`review-plugin-${c.id}`} aria-expanded={open} aria-controls={`permissions-${c.id}`}
+                  className="flex w-full items-center gap-1 text-left font-medium after:absolute after:inset-0"
+                  onClick={() => {
+                    const next = new Set(expanded);
+                    if (open) next.delete(c.id); else next.add(c.id);
+                    setExpanded(next);
+                  }}>
+                  <ChevronRight className={'size-4 shrink-0 '+(open?'rotate-90':'')}/>
+                  <span className="[overflow-wrap:anywhere]">{c.name}
+                    {c.dependency && <small className="block text-zinc-500">Dependency</small>}
+                    {c.accessChanges?.sourceChanged && <small className="block text-red-600">Source changed</small>}
+                    {c.upgradeNotice && <small className="block">Migration notice</small>}
+                    {c.connectionPolicyAdvisory && <small className="block">Policy change</small>}
+                  </span>
+                </button></th>
+                <td className="py-3 pr-1 text-xs tabular-nums">{c.fromVersion ? c.fromVersion+' → ' : 'New · '}{c.version}</td>
+                <td><span className={'flex w-16 items-center gap-1 font-medium '+riskStyle[risk]}><span className="size-2 shrink-0 rounded-full bg-current"/>{risk}</span></td>
+              </tr>
+              <tr id={`permissions-${c.id}`} hidden={!open}><td colSpan={3} className="px-3 pb-4">
           <p className="mt-1 break-all text-xs text-zinc-500">{c.source.repo}{c.source.path && `/${c.source.path}`} · {pluginSourceLabel(c.source)} @{c.source.commit.slice(0, 7)}</p>
           {!!c.dependencies?.length && <p className="mt-2 text-sm">Depends on {c.dependencies.join(', ')}.</p>}
           {c.accessChanges?.sourceChanged && <Alert tone="amber" className="mt-2">The repository or folder changed. Review access for the new source.</Alert>}
@@ -541,7 +585,16 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
             }}/>Allow unrestricted access for {c.name}</label>}</Alert>}
           {c.upgradeNotice && <p className="mt-3 text-sm font-medium">{c.upgradeNotice}</p>}
           {c.connectionPolicyAdvisory && <Alert tone="amber" className="mt-3">{c.connectionPolicyAdvisory}</Alert>}
-        </div>)}</div>
+              </td></tr>
+            </tbody>;
+          })}
+          </table>
+        </div>
+        <div className="space-y-1 text-xs text-zinc-600 dark:text-zinc-400">
+          <p><strong className={riskStyle.Low}>Low</strong> · Fixed internet destinations or private plugin storage</p>
+          <p><strong className={riskStyle.Medium}>Medium</strong> · Variable destinations, local network, browser, secrets or scoped folders</p>
+          <p><strong className={riskStyle.High}>High</strong> · External programs, unrestricted access or unknown permissions</p>
+        </div>
         {plan.affectedDependents.length > 0 && <p className="text-[13px] text-zinc-500">Also reloads: {plan.affectedDependents.join(', ')}.</p>}
         {plan.changes.some(c => c.dependency && c.action === 'update') && <Alert tone="amber">This upgrades a shared dependency. Switchboard checked the version requirements of the enabled plugins that use it.</Alert>}
       </> : <>
@@ -599,7 +652,7 @@ export function PluginChangeDialog({ request, onClose, onApplied }: { request: P
       <div className="flex flex-wrap justify-end gap-2">
         <Button onClick={onClose} disabled={busy}>Cancel</Button>
         {plan && <Button disabled={busy} onClick={() => { setPlan(null); setError(''); }}>Back</Button>}
-        <Button type="submit" variant="primary" loading={busy} disabled={!!first}>{plan ? updating ? 'Apply update' : 'Install' : 'Review changes'}</Button>
+        <Button type="submit" variant="primary" loading={busy} disabled={!!first}>{plan ? updating ? 'Approve & update' : 'Approve & install' : 'Review changes'}</Button>
       </div>
     </form>
   </Dialog>;

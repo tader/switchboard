@@ -112,6 +112,13 @@ function resolve(owner:string,ref:string,consumer:string,rules:Rule[],load:Load)
 export function peerFormat(provider:string,origin:string){
   return 'routes/'+createHash('sha256').update(JSON.stringify([provider,origin])).digest('hex')
 }
+export function checkLinkedSite(service:ServiceDefinition,previous:Connection,methodId:string,config:Record<string,unknown>) {
+  const sites=servers.get(service)
+  if(!sites) return
+  const site=sites.get(methodId)
+  const target=site===tenantTemplate ? URL.parse(String(config.origin))?.origin : site
+  if(!target || target!==previous.config.origin) throw forbidden('Keep the original browser connection site when changing sign-in methods')
+}
 export function dynamicSiteMethod(service:ServiceDefinition,id:string) {
   return servers.get(service)?.get(id)===tenantTemplate
 }

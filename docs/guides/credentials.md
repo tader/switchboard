@@ -7,6 +7,12 @@ order: 25
 
 Connections can reference one named credential. Rotate a PAT or API key once, or reconnect an OAuth account once, and every linked connection uses the updated credential. Secrets stay encrypted on the Switchboard server.
 
+## Change sign-in method
+
+In **Connections**, open the connection menu and choose **Change sign-in method**. Select another method and sign in with the same account. Switchboard keeps the connection name and ID. A failed sign-in leaves the original connection in place.
+
+The new method starts with fresh credentials. Other connections keep using any previously shared credential. After switching, check linked connections and connection policies. You may need to reconnect or request approval again.
+
 ## Repair a forgotten token update
 
 If Jira has the new token and Confluence still has the old one, open **Credentials**, choose the Confluence connection, and select **Use from Jira**. Give the shared credential a name and click **Link credentials**. Switchboard promotes Jira's stored token and validates it against Confluence; you never need to reveal or paste it again.

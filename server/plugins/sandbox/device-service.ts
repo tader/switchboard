@@ -50,7 +50,7 @@ export function deviceService(data:string,id:string,name:string,source:string,pk
     const {binding,method}=deviceBinding(pkg,mode)
     const fields:Field[]=[
       ...(mode==='phone'?[{key:'phone',label:'Phone number in international format',type:'secret' as const}]:[]),
-      ...(writes?[{key:'access',label:'Access',type:'select' as const,default:'read',options:[
+      ...(writes?[{key:'access',label:'Access',type:'select' as const,fullAccessValue:'write',default:'read',options:[
         {value:'read',label:'Read only'},{value:'write',label:'Read and write'}]}]:[]),
       {key:'relink',label:'Link a replacement device',type:'boolean',advanced:true,default:false},
     ]

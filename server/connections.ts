@@ -12,7 +12,7 @@ import { assertBinding, assertCompatible, binding, covers, exportCredential, imp
 import { invalidateAttempt, pluginFailure } from './diagnostics.ts';
 import { callbackUrl } from './config.ts';
 import { connectionChanged, connectionHealthChanged, credentialsChanged } from './connection-events.ts';
-import { bindSessionLink } from './plugins/sandbox/session-link.ts';
+import { bindSessionLink, checkLinkedSite } from './plugins/sandbox/session-link.ts';
 import { decrypt, encrypt, randomId, randomToken } from './crypto.ts';
 import { all, db, now, one, run } from './db.ts';
 import { HttpError, badRequest, notFound } from './http.ts';
@@ -494,12 +494,10 @@ export async function startConnect(
   const methodId = input.method ?? existing?.methodId ?? service.authMethods.find((m) => !m.hidden && !m.unavailable)?.id;
   const method = methodId ? findMethod(service, methodId) : undefined;
   if (!method) throw badRequest(`Unknown sign-in method "${methodId}"`);
-  // Check before reusing secrets, invalidating a live connection or starting a sign-in flow.
-  if (existing) {
-    checkReconnect(service, existing);
-    if (findMethod(service,existing.methodId)?.browserProfile?.verifyReconnectAccount && method.id!==existing.methodId)
-      throw badRequest('Reconnect must keep its original browser sign-in method');
-  }
+  const switching = !!existing && existing.methodId !== method.id;
+  if (existing) checkReconnect(service, existing);
+  if (switching && (method.hidden || input.credentialId || input.browserProfileId || input.browserProfileName !== undefined))
+    throw badRequest('Choose an available method and sign in independently');
   if (method.ownerBootstrap) {
     // Preflight ships without a provider. Stop before reserving a profile or calling plugin code.
     const { acknowledgementField } = method.ownerBootstrap;
@@ -517,7 +515,7 @@ export async function startConnect(
     if (!entry.localBrowserRequest || requestOrigin.getStore()) throw new HttpError(403, 'Use Switchboard on this device to start browser sign-in');
     const verifiedReconnect = method.browserProfile.verifyReconnectAccount && existing?.methodId===method.id &&
       existingRow?.browser_profile_id && existingRow.account_id;
-    if ((existing && !verifiedReconnect) || input.browserProfileId || input.browserProfileName !== undefined || input.credentialId) {
+    if ((existing && !switching && !verifiedReconnect) || input.browserProfileId || input.browserProfileName !== undefined || input.credentialId) {
       throw badRequest('This sign-in requires a fresh browser profile');
     }
   }
@@ -530,12 +528,12 @@ export async function startConnect(
   }
   if (existingRow) connectionChanged(existingRow.id);
   if (input.browserProfileId && !method.browserProfile) throw badRequest('This sign-in method does not support browser profiles');
-  if (existingRow && method.browserProfile) { registerBrowserProfile(existingRow, method, plugins.services.get(service.id)!.pluginId); existing!.browserProfileId = existingRow.browser_profile_id; }
+  if (existingRow && !switching && method.browserProfile) { registerBrowserProfile(existingRow, method, plugins.services.get(service.id)!.pluginId); existing!.browserProfileId = existingRow.browser_profile_id; }
   const sameMethod = existing && existing.methodId === method.id;
-  const requestedCredential = input.independent ? undefined : input.credentialId ?? existingRow?.credential_id;
+  const requestedCredential = switching || input.independent ? undefined : input.credentialId ?? existingRow?.credential_id;
   if (existingRow?.credential_id && input.credentialId && input.credentialId !== existingRow.credential_id) throw badRequest('Make this connection independent before changing its credential');
   const source = requestedCredential ? getCredential(user.id, requestedCredential) : undefined;
-  if (input.independent && existingRow?.credential_id && method.reusable?.kind !== 'oauth') throw badRequest('Use Make independent for static credentials');
+  if (!switching && input.independent && existingRow?.credential_id && method.reusable?.kind !== 'oauth') throw badRequest('Use Make independent for static credentials');
   const previous = sameMethod ? { ...(source ? decrypt(source.config_enc) : {}), ...existing!.config } : undefined;
   const inputConfig = { ...(input.config ?? {}) };
   if (source) for (const key of JSON.parse(source.config_keys)) if (inputConfig[key] === '' || inputConfig[key] === undefined) delete inputConfig[key];
@@ -545,13 +543,14 @@ export async function startConnect(
     const {bindPeerSession}=await import('./plugins/sandbox/peer-session.ts');
     await bindPeerSession(user.id,service,cfg,method.id);
   } else bindSessionLink(user.id, service, cfg, loadConnection, method.id);
+  if (switching) checkLinkedSite(service,existing!,method.id,cfg);
   if (source) {
     const candidate = { ...existing, id: existing?.id ?? '', name: existing?.name ?? '', serviceId, methodId: method.id, config: cfg, credentials: importCredential(method, decrypt(source.credentials_enc)) } as Connection;
     assertCompatible(source, candidate, method);
     cfg.__credentialScopes = [...new Set([...(method.reusable?.grantedScopes?.(candidate.credentials) ?? []), ...(method.reusable?.requiredScopes?.(cfg) ?? []), ...all('SELECT id FROM connections WHERE credential_id = ?', source.id).flatMap(row => { const loaded = loadConnection(user.id, row.id, true); return loaded.method.reusable?.requiredScopes?.(loaded.conn.config) ?? []; })])];
     cfg.__credentialRequest = { id: source.id, version: source.version, reuseOnly: source.status === 'ok' && !!input.credentialId && !existingRow?.credential_id && covers(method, candidate.credentials, cfg) };
   }
-  if (input.independent) cfg.__credentialRequest = { independent: true };
+  if (input.independent || switching) cfg.__credentialRequest = { independent: true };
   if (input.name && !NAME.test(input.name.trim())) throw badRequest('Names may contain letters, digits, ".", "_", "@", "+" and "-"');
   // Checked now so a redirect or device flow does not fail at the very end.
   if (input.name && one('SELECT 1 FROM connections WHERE user_id = ? AND name = ? AND id != ?', user.id, input.name.trim(), existing?.id ?? '')) {
@@ -561,14 +560,14 @@ export async function startConnect(
   const redirectUri = checkRedirectUri(input.redirectUri, method);
 
   const flowId = randomToken(24);
-  const browserProfile = method.browserProfile ? await reserveBrowserProfile(user.id, plugins.services.get(service.id)!.pluginId, flowId, existingRow?.browser_profile_id, input.browserProfileId, input.browserProfileName) : undefined;
-  const args: ConnectArgs = { browserProfile, config: cfg, callbackUrl: redirectUri ?? callbackUrl(), state: flowId, connection: existing };
+  const browserProfile = method.browserProfile ? await reserveBrowserProfile(user.id, plugins.services.get(service.id)!.pluginId, flowId, switching ? undefined : existingRow?.browser_profile_id, input.browserProfileId, input.browserProfileName) : undefined;
+  const args: ConnectArgs = { browserProfile, config: cfg, callbackUrl: redirectUri ?? callbackUrl(), state: flowId, connection: switching ? undefined : existing };
   bridgeOwners.set(args,user.id);
   const reuseOnly = cfg.__credentialRequest?.reuseOnly;
   let step: ConnectStep | undefined;
   try {
     step = reuseOnly ? { credentials: importCredential(method, decrypt(source!.credentials_enc)), account: await method.reusable!.validate!({ ...existing, id: existing?.id ?? '', name: existing?.name ?? '', serviceId, methodId: method.id, config: cfg, credentials: importCredential(method, decrypt(source!.credentials_enc)) } as Connection) } : await callPlugin(() => credentialCall(user.id, method, cfg, () => method.connect(args)));
-    return await handleStep(user, step, { flowId, service, method, cfg, name: input.name?.trim(), connectionId: existing?.id, redirectUri });
+    return await handleStep(user, step, { flowId, service, method, cfg, switchFrom: switching ? {method:existing!.methodId,revision:existingRow.binding_revision} : undefined, name: input.name?.trim(), connectionId: existing?.id, redirectUri });
   } catch (error) { await releaseBrowserFlow(flowId); if (step && 'pending' in step) await method.cancel?.(step.pending); throw error; }
 }
 
@@ -592,6 +591,7 @@ function checkRedirectUri(value: string | undefined, method: AuthMethod): string
 }
 
 interface FlowInfo {
+  switchFrom?: {method:string;revision:string};
   initial?: {id:string; revision:string; commit:()=>void};
   flowId: string;
   service: ServiceDefinition;
@@ -654,7 +654,7 @@ function saveFlow(user: User, f: FlowInfo, kind: string, pending: unknown, ttlSe
   run(
     `INSERT INTO connect_flows (id, user_id, service_id, method_id, connection_id, name, config_enc, pending_enc, kind, expires_at, created_at, redirect_uri, origin_key, redirect_override)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    f.flowId, user.id, f.service.id, f.method.id, f.connectionId ?? null, f.name ?? null, encrypt(f.cfg), encrypt(pending ?? null), kind, now() + ttlSecs * 1000, now(), f.redirectUri ?? callbackUrl(), originKey(), f.redirectUri ?? null,
+    f.flowId, user.id, f.service.id, f.method.id, f.connectionId ?? null, f.name ?? null, encrypt(f.switchFrom ? {...f.cfg,__switchFrom:f.switchFrom} : f.cfg), encrypt(pending ?? null), kind, now() + ttlSecs * 1000, now(), f.redirectUri ?? callbackUrl(), originKey(), f.redirectUri ?? null,
   );
 }
 
@@ -664,13 +664,18 @@ function loadFlow(flowId: string, kind: string) {
   const service = plugins.service(r.service_id);
   const method = service && findMethod(service, r.method_id);
   if (!service || !method) throw badRequest('The service is no longer available');
-  return { r, service, method, cfg: decrypt(r.config_enc) ?? {}, pending: decrypt(r.pending_enc) };
+  const {__switchFrom:switchFrom,...cfg} = decrypt(r.config_enc) ?? {};
+  return { r, service, method, cfg, switchFrom, pending: decrypt(r.pending_enc) };
 }
 
-function existingConn(userId: string, connectionId: string | null) {
+function existingConn(userId: string, connectionId: string | null, service:ServiceDefinition, method:AuthMethod) {
   if (!connectionId) return undefined;
   const row = one('SELECT * FROM connections WHERE id = ? AND user_id = ?', connectionId, userId);
-  return row ? rowToConnection(row) : undefined;
+  if (!row) throw badRequest('The connection was deleted during sign-in');
+  const conn = rowToConnection(row);
+  checkReconnect(service,conn);
+  if (conn.methodId !== method.id) throw badRequest('Connection changed during sign-in');
+  return conn;
 }
 
 const completingRedirects = new Set<string>();
@@ -680,7 +685,7 @@ export async function completeRedirect(
   flowId: string, params: Record<string, string>, user: User, onFailure?: (error: unknown) => void,
 ): Promise<ConnectionView> {
   if (one('SELECT 1 FROM connect_flows WHERE id = ? AND peer_id IS NOT NULL', flowId)) throw badRequest('Legacy peer sign-in is no longer supported; sign in on the peer');
-  const { r, service, method, cfg, pending } = loadFlow(flowId, 'redirect');
+  const { r, service, method, cfg, pending, switchFrom } = loadFlow(flowId, 'redirect');
   if (r.user_id !== user.id) throw badRequest('This sign-in was started by another user');
   if (completingRedirects.has(flowId)) throw badRequest('This sign-in is already being completed');
   completingRedirects.add(flowId);
@@ -688,12 +693,12 @@ export async function completeRedirect(
     // MCP validates the issuer even on denied-consent callbacks.
     if (params.error && service.kind !== 'mcp') throw pluginFailure(badRequest('Sign-in could not be completed.'), params.error);
     if (!method.callback) throw badRequest('This method does not support redirects');
-    const connection = existingConn(user.id, r.connection_id);
+    const connection = switchFrom ? undefined : existingConn(user.id, r.connection_id, service, method);
     // The token request must name the same redirect URI as the authorization request.
     const redirect = r.redirect_uri ?? callbackUrl();
     const result = await callPlugin(() => credentialCall(user.id, method, cfg, () => method.callback!({ config: cfg, callbackUrl: redirect, state: flowId, pending, params, connection, browserProfile: flowBrowserProfile(flowId) })));
     loadFlow(flowId, 'redirect');
-    return storeConnection(user, { flowId, service, method, cfg, name: r.name ?? undefined, connectionId: r.connection_id ?? undefined, redirectUri: r.redirect_override ?? undefined }, result);
+    return storeConnection(user, { flowId, service, method, cfg, switchFrom, name: r.name ?? undefined, connectionId: r.connection_id ?? undefined, redirectUri: r.redirect_override ?? undefined }, result);
   } catch (error) {
     if (one('SELECT 1 FROM connect_flows WHERE id = ?', flowId)) {
       // Revalidate diagnostic ownership while the flow is still active, before cleanup.
@@ -738,12 +743,12 @@ export async function completeFromPaste(flowId: string, pasted: string, user: Us
 
 export async function pollDevice(flowId: string, user: User): Promise<FlowResult | { status: 'pending'; interval?: number; device?: DeviceAuthorization & { interval: number } }> {
   if (one('SELECT 1 FROM connect_flows WHERE id = ? AND peer_id IS NOT NULL', flowId)) throw badRequest('Legacy peer sign-in is no longer supported; sign in on the peer');
-  const { r, service, method, cfg, pending } = loadFlow(flowId, 'device');
+  const { r, service, method, cfg, pending, switchFrom } = loadFlow(flowId, 'device');
   if (r.user_id !== user.id) throw notFound();
   if (!method.poll) throw badRequest('This method does not support polling');
-  const connection = existingConn(user.id, r.connection_id);
   let result;
   try {
+    const connection = switchFrom ? undefined : existingConn(user.id, r.connection_id, service, method);
     result = await callPlugin(() => credentialCall(user.id, method, cfg, () => method.poll!({ config: cfg, callbackUrl: callbackUrl(), state: flowId, pending, connection, browserProfile: flowBrowserProfile(flowId) })));
   } catch (e) {
     run('DELETE FROM connect_flows WHERE id = ?', flowId);
@@ -763,7 +768,7 @@ export async function pollDevice(flowId: string, user: User): Promise<FlowResult
   }
   run('DELETE FROM connect_flows WHERE id = ?', flowId);
   try {
-    const view = storeConnection(user, { flowId, service, method, cfg, name: r.name ?? undefined, connectionId: r.connection_id ?? undefined }, result);
+    const view = storeConnection(user, { flowId, service, method, cfg, switchFrom, name: r.name ?? undefined, connectionId: r.connection_id ?? undefined }, result);
     return { status: 'connected', connection: view };
   } catch (error) { await method.cancel?.(pending); throw error; }
   finally { await releaseBrowserFlow(flowId); }
@@ -791,7 +796,13 @@ export async function sweepConnectFlows() {
 function storeConnection(user: User, f: FlowInfo, result: Connected): ConnectionView {
   assertOriginActive();
   db.exec('BEGIN IMMEDIATE');
-  try { const value = storeConnectionUnchecked(user, f, result); db.exec('COMMIT'); return value; }
+  try {
+    const oldProfile = f.switchFrom && one('SELECT browser_profile_id FROM connections WHERE id=?',f.connectionId!)?.browser_profile_id;
+    const value = storeConnectionUnchecked(user, f, result);
+    db.exec('COMMIT');
+    if (oldProfile) void collectBrowserProfile(oldProfile).catch(() => console.warn('Could not clean up unused browser profile'));
+    return value;
+  }
   catch (error) { db.exec('ROLLBACK'); throw error; }
 }
 function storeConnectionUnchecked(user: User, f: FlowInfo, result: Connected): ConnectionView {
@@ -816,8 +827,13 @@ function storeConnectionUnchecked(user: User, f: FlowInfo, result: Connected): C
     if (plugins.service(f.service.id) !== f.service) throw badRequest('Plugin changed during sign-in. Start again.');
     if (original) checkReconnect(f.service, rowToConnection(original));
   }
-  if (f.connectionId && f.method.browserProfile?.verifyReconnectAccount && f.method.id!==original?.method_id)
-    throw badRequest('Browser sign-in changed during reconnect');
+  if (f.switchFrom) {
+    if (!original || original.method_id !== f.switchFrom.method || original.binding_revision !== f.switchFrom.revision ||
+        plugins.service(f.service.id) !== f.service) throw badRequest('Connection changed during sign-in');
+    if (original.account_id && account?.id !== original.account_id) throw badRequest('Sign in with the original account');
+    checkLinkedSite(f.service,rowToConnection(original),f.method.id,cfg);
+    run('UPDATE connections SET browser_profile_id=NULL, account_label=NULL, account_avatar=NULL WHERE id=?', original.id);
+  } else if (f.connectionId && f.method.id !== original?.method_id) throw badRequest('Sign-in method changed during reconnect');
   if (f.connectionId && (usesProviderBrowser(f.method) || f.method.browserProfile?.verifyReconnectAccount)) {
     if (!original?.account_id) throw badRequest(missingReconnectIdentity);
     if (account?.id !== original.account_id) throw badRequest(`Choose ${original.account_label ?? original.name} to reconnect.`);
@@ -891,7 +907,7 @@ function storeConnectionUnchecked(user: User, f: FlowInfo, result: Connected): C
       bindConnectionPolicies(id, original, { ...final, account }, f.method);
     }
   } else {
-    if (request?.independent) run('UPDATE connections SET credential_id = NULL, credential_binding_enc = NULL WHERE id = ?', id);
+    if (f.switchFrom || request?.independent) run('UPDATE connections SET credential_id = NULL, credential_binding_enc = NULL WHERE id = ?', id);
     bindConnectionPolicies(id, original, { ...rowToConnection(one('SELECT * FROM connections WHERE id = ?', id)), account }, f.method);
   }
   if (f.method.browserProfile) commitBrowserProfile(f.flowId, id);
