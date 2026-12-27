@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.32.3](https://github.com/tader/switchboard/compare/v0.32.2...v0.32.3) (2026-12-27)
+
+
+### Bug Fixes
+
+* recover linked accounts independently of legacy credential formats ([#166](https://github.com/tader/switchboard/issues/166)) ([096129b](https://github.com/tader/switchboard/commit/096129bd2b3a787c0b115d553cea8141e04ab445))
+
 ## [0.32.2](https://github.com/tader/switchboard/compare/v0.32.1...v0.32.2) (2026-12-27)
 
 
