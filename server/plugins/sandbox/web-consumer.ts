@@ -4,11 +4,13 @@ import {accountClient,accountFormat,checkWebBundle,InteractionRequired,webSubjec
 import {deny,type Policy,type Choices} from './web-api-policy.ts'
 import {approvedRequest} from './network.ts'
 
-export function accessFields({api}:Policy,linked:boolean):Field[] {
+export function accessFields({api,covers,required}:Policy,linked:boolean):Field[] {
+  const full = api.custom ? undefined : api.access.find(option =>
+    api.access.every(other=>covers(required({access:option.value}),required({access:other.value}))))
   return api.custom?[{key:'scopes',type:'textarea',label:'Permissions',required:true,
     default:(linked?api.custom.linked:api.custom.oauth).join(' '),
     description:linked?'Select permissions already granted to the browser account.':'Enter delegated permissions separated by spaces.'}]
-    :[{key:'access',type:'select',label:'Access',default:api.access[0].value,options:api.access.map(({value,label})=>({value,label}))}]
+    :[{key:'access',type:'select',label:'Access',fullAccessValue:full?.value,default:api.access[0].value,options:api.access.map(({value,label})=>({value,label}))}]
 }
 
 export function webConsumer(policy:Policy,lifetime:AbortSignal,send=approvedRequest,

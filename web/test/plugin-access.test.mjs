@@ -180,10 +180,26 @@ test('review reports missing approvals and validates server lists across all req
     optimizeDeps: { noDiscovery: true },
   });
   t.after(() => vite.close());
-  const { reviewIssue } = await vite.ssrLoadModule('/src/components/PluginChanges.tsx');
+  const { reviewIssue, permissionRisk } = await vite.ssrLoadModule('/src/components/PluginChanges.tsx');
   const change = { approvalRequired: true, permissions: { tenant: true, required: [
     { type: 'storage' }, { type: 'network.http', rules: [{}, {}] },
   ] } };
+  const rated = {permissions:{required:[{type:'network.http',rules:[{origin:'https://example.org'}]}],optional:[
+    {feature:'files',grants:[{type:'filesystem'}]}, {feature:'execute',grants:[{type:'program'}]},
+  ]}};
+  assert.equal(permissionRisk(rated,[]),'Low');
+  assert.equal(permissionRisk(rated,['files']),'Medium');
+  assert.equal(permissionRisk(rated,['files','execute']),'High');
+  assert.equal(permissionRisk({},[]),'High');
+  for(const type of ['network.connect','network.local','browser','secrets.read'])
+    assert.equal(permissionRisk({permissions:{required:[{type}],optional:[]}},[]),'Medium');
+  const {connectionValues} = await vite.ssrLoadModule('/src/components/forms.tsx');
+  const fields = ['acceptForm','share_sample','feature_sample','relink','pkce'].map(key=>({key,type:'boolean',default:false}));
+  assert.deepEqual(connectionValues(fields),{acceptForm:true,share_sample:true,feature_sample:true,relink:false,pkce:false});
+  assert.equal(connectionValues(fields,{share_sample:false}).share_sample,false);
+  const levels = [{key:'access',type:'select',default:'read',fullAccessValue:'write',options:[{value:'read'},{value:'write'}]}];
+  assert.equal(connectionValues(levels).access,'write');
+  assert.equal(connectionValues(levels,{access:'read'}).access,'read');
   assert.equal(reviewIssue(change, true, '').target, 'server');
   const scoped = {...change, permissions:{...change.permissions,tenantPage:true,connectionSite:{domain:'example.org',page:'/catalog'}}};
   assert.equal(reviewIssue(scoped, true, ''), undefined);

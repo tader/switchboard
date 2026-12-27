@@ -53,7 +53,7 @@ export function authorityService(data:string,id:string,name:string,source:string
   const methods:AuthMethod[]=modes.map(mode=>{
     const {binding,method,format}=authorityBinding(pkg,mode)
     const fields:Field[]=client?[
-      ...(approved('write')?[{key:'access',label:'Access',type:'select' as const,default:'read',options:[
+      ...(approved('write')?[{key:'access',label:'Access',type:'select' as const,fullAccessValue:'write',default:'read',options:[
         {value:'read',label:'Read only'},{value:'write',label:'Read and write'}]}]:[]),
       ...(approved('stream')?[{key:'events',label:'Subscribe to live events over public WebSockets',type:'boolean' as const,default:false}]:[]),
       ...(mode==='source'?[{key:'authenticationSource',label:'Authentication connection',type:'credential-source' as const,credentialFormat:format,required:true}]:[]),

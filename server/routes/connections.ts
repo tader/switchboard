@@ -203,7 +203,10 @@ api.post('/connections', requireFullAccess, async (c) => {
 api.post('/connections/:ref/reconnect', requireFullAccess, async (c) => {
   const body = await c.req.json().catch(() => ({}));
   c.set('diagnosticConnection', c.req.param('ref'));
-  const result = await startConnect(c.get('user'), { ...body, connection: c.req.param('ref') });
+  const result = await startConnect(c.get('user'), { ...body, connection: c.req.param('ref') }, {
+    localBrowserRequest: isLoopbackBrowserRequest(c),
+    consoleSession: Boolean(c.get('sessionToken')),
+  });
   if (result.status === 'redirect' || result.status === 'device') remember(c, result.flowId);
   if ('stage' in result) return c.json(result, result.stage === 'denied' ? 403 : 503);
   return c.json(result);
