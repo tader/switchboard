@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.31.0](https://github.com/tader/switchboard/compare/v0.30.0...v0.31.0) (2026-12-27)
+
+
+### Features
+
+* choose a scoped HTTPS site once when linking sign-in connections ([#158](https://github.com/tader/switchboard/issues/158)) ([1a52322](https://github.com/tader/switchboard/commit/1a52322f9b8bf162df29f8e0da497a9a00d37f03))
+
 ## [0.30.0](https://github.com/tader/switchboard/compare/v0.29.0...v0.30.0) (2026-12-26)
 
 
