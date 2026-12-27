@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.32.2](https://github.com/tader/switchboard/compare/v0.32.1...v0.32.2) (2026-12-27)
+
+
+### Bug Fixes
+
+* verify the original account when switching legacy linked sessions ([#164](https://github.com/tader/switchboard/issues/164)) ([dc1be99](https://github.com/tader/switchboard/commit/dc1be99d2ff2f25fd6c60996f742f60841fd1ee1))
+
 ## [0.32.1](https://github.com/tader/switchboard/compare/v0.32.0...v0.32.1) (2026-12-27)
 
 
