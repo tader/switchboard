@@ -597,7 +597,7 @@ export interface ServiceDefinition {
   contracts?: ContractDefinition;
   /** Omitted by existing plugins; defaults to HTTP. */
   kind?: ConnectionKind;
-  /** Globally unique, e.g. "gmail". */
+  /** Globally unique service identifier. */
   id: string;
   name: string;
   description?: string;

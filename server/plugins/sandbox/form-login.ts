@@ -4,7 +4,7 @@ import { TOTP } from 'otpauth'
 import { z } from 'zod'
 import { forbidden } from '../../http.ts'
 import { limitedText } from '../../public-network.ts'
-import { formBinding, identifySession, SignInRequired } from './browser.ts'
+import { formBinding, identifySession, sessionAccountId, SignInRequired } from './browser.ts'
 import { approvedRequest } from './network.ts'
 import type { FormLogin } from './permissions.ts'
 
@@ -151,7 +151,7 @@ export async function formSignIn(spec:FormLogin,values:unknown,identify:Identify
 export async function renewFormSession(spec:FormLogin,session:Parameters<typeof identifySession>[1],
   values:unknown,expected:string,identify:Identify,signal:AbortSignal,send=approvedRequest) {
   if (!session.subject || session.binding!==formBinding(spec) ||
-      expected!==new URL(spec.origin).host+':'+session.subject) reject()
+      expected!==sessionAccountId(spec.origin,session.subject)) reject()
   if (session.expires===undefined) {
     const input=loginFields.safeParse(values)
     if (!input.success) reject()

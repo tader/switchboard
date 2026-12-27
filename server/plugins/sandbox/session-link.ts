@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import type { Connection, ServiceDefinition } from '../api.ts'
 import { tenantTemplate, type Grant } from './permissions.ts'
 import { forbidden } from '../../http.ts'
-import { sessionHeader } from './browser.ts'
+import { sessionAccountId, sessionHeader } from './browser.ts'
 
 type Rule=Extract<Grant,{type:'network.http'}>['rules'][number]
 type Source={conn:Connection;service:ServiceDefinition;row:{status:string}}
@@ -90,7 +90,7 @@ export async function renewLinkedSession(owner:string,service:ServiceDefinition,
   const old=conn.credentials.session
   if (!provider.renew || conn.id!==config.browserConnection || conn.bindingRevision!==config.browserRevision ||
       !old?.subject || (old.expires!==undefined && old.expires>Date.now()+30_000) ||
-      conn.account?.id!==new URL(route.origin).host+':'+old.subject) return
+      conn.account?.id!==sessionAccountId(route.origin,old.subject)) return
   signal.throwIfAborted()
   const session=await provider.renew(conn,grants,route,signal)
   if (!session) return
@@ -121,12 +121,28 @@ export function sessionBinding(service:ServiceDefinition,methodId:string) {
     return {source:link.source,consumer:!!consumer}
 }
 
-export function checkLinkedSite(service:ServiceDefinition,previous:Connection,methodId:string,config:Record<string,unknown>) {
+// Use host-issued identities, never a plugin's archived credential layout.
+export function checkSessionSwitch(owner:string,service:ServiceDefinition,previous:Connection,methodId:string,
+  config:Record<string,any>,load:Load,restoring:boolean) {
   const sites=servers.get(service)
   if(!sites) return
   const site=sites.get(methodId)
   const target=site===tenantTemplate ? URL.parse(String(config.origin))?.origin : site
-  if(!target || target!==previous.config.origin) throw forbidden('Keep the original browser connection site when changing sign-in methods')
+  const identity=previous.account?.id
+  const linked=restoring && sessionBinding(service,methodId)?.consumer
+  if(!target || (!linked && target!==previous.config.origin))
+    throw forbidden('Keep the original browser connection site when changing sign-in methods')
+  if(!restoring) return
+  if(!identity || !identity.startsWith(sessionAccountId(target,'')))
+    throw forbidden('Keep the original browser connection site when changing sign-in methods')
+  if(!linked) return
+  if(config.browserPeer) throw forbidden('Choose a local connection for the original account')
+  const session=linkedSession(owner,service,{...previous,config},load)
+  const parent=session && load(owner,session.id).conn
+  const subject=parent?.credentials.session?.subject
+  if(!subject || parent?.account?.id!==identity || sessionAccountId(target,subject)!==identity)
+    throw forbidden('Choose a connection for the original account')
+  return parent.account
 }
 export function dynamicSiteMethod(service:ServiceDefinition,id:string) {
   return servers.get(service)?.get(id)===tenantTemplate

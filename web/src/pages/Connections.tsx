@@ -929,7 +929,6 @@ function ScriptsDialog({ connection: c, onClose }: { connection: Connection | nu
     </div>
   </Dialog>;
   const proxy = `${info.publicUrl}/proxy/${c.name}`;
-  const examplePath = c.serviceId === 'gmail' ? '/gmail/v1/users/me/profile' : c.serviceId === 'github' ? '/user' : '/';
   return (
     <Dialog open onClose={onClose} title="Use from scripts" description={`${c.account?.label ?? c.name} · ${c.serviceName}`} size="lg">
       <div className="space-y-5 text-[13px]">
@@ -940,7 +939,8 @@ function ScriptsDialog({ connection: c, onClose }: { connection: Connection | nu
             credentials server-side. Stored provider credentials are never returned to clients.
           </p>
           <CopyField value={proxy} />
-          <CopyField multiline value={`curl -H "Authorization: Bearer $SWITCHBOARD_TOKEN" \\\n  ${proxy}${examplePath}`} />
+          <p>Set <code>API_PATH</code> to a GET endpoint without the leading slash.</p>
+          <CopyField multiline value={`curl -H "Authorization: Bearer $SWITCHBOARD_TOKEN" \\\n  "${proxy}/$API_PATH"`} />
         </section>
         <p className="text-zinc-500 dark:text-zinc-400">
           Need a token?{' '}

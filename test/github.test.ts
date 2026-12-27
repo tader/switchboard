@@ -1873,9 +1873,9 @@ for(const tenant of [false,true,'page']) test('linked worker uses the owner sess
       const {one}=await import('../server/db.ts');
       const {connectionStamp,recoveryKey}=await import('../server/plugins/upgrade-settings.ts');
       const id='old-reader',account=new URL(origin).host+':subject';
-      const previous=encrypt({origin,user:{id:'subject'}});
+      const previous=encrypt({opaque:'unrelated legacy payload'});
       run(`INSERT INTO connections(id,user_id,service_id,method_id,name,account_id,account_label,config_enc,credentials_enc,created_at,updated_at)
-        VALUES(?,?,?,'retired','old-reader',?,'Subject',?,?,1,1)`,id,user.id,reader,account,encrypt({pagePath:'/page'}),previous);
+        VALUES(?,?,?,'retired','old-reader',?,'Subject',?,?,1,1)`,id,user.id,reader,account,encrypt({}),previous);
       const row=()=>one('SELECT * FROM connections WHERE id=?',id);
       const ref={repo:'owner/repo',path:'plugins/hello'};
       const archive=()=>run('UPDATE plugins SET settings_enc=? WHERE id=?',

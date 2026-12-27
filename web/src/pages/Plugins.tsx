@@ -361,7 +361,7 @@ export function Plugins() {
 
 function SettingsDialog({ plugin, onClose, onSaved }: { plugin: PluginInfo | null; onClose: () => void; onSaved: () => void }) {
   const { info } = useSession();
-  const [data, setData] = useState<{ fields: Field[]; values: Record<string, any>; secretsSet: string[] } | null>(null);
+  const [data, setData] = useState<{ fields: Field[]; values: Record<string, any>; secretsSet: string[]; usesRedirect: boolean } | null>(null);
   const [removeSecret, setRemoveSecret] = useState(false);
   const [values, setValues] = useState<Record<string, any>>({});
   const [error, setError] = useState<string | Error>('');
@@ -381,7 +381,7 @@ function SettingsDialog({ plugin, onClose, onSaved }: { plugin: PluginInfo | nul
     );
   }, [plugin]);
   const oauthKey = data?.fields.find(f => f.key.startsWith('sbOAuth_'))?.key;
-  const usesOAuth = plugin && (oauthKey || plugin.id === 'oauth2' || plugin.dependencies.includes('oauth2') || plugin.dependencies.includes('google'));
+  const usesOAuth = plugin && (oauthKey || plugin.id === 'oauth2' || plugin.dependencies.includes('oauth2') || data?.usesRedirect);
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);

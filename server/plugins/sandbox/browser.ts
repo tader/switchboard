@@ -120,6 +120,12 @@ type Identify=(page:string,signal:AbortSignal)=>Promise<unknown>
 
 export class SignInRequired extends Error {}
 
+// Browser and form sessions share a host-scoped identity. Subjects cannot
+// contain a colon, so a host (including its optional port) is unambiguous.
+export function sessionAccountId(origin:string,subject:string) {
+  return new URL(origin).host+':'+subject
+}
+
 export async function identifySession(login:Login|FormLogin,session:Session,identify:Identify,signal:AbortSignal,send=approvedRequest,privateValues:string[]=[]) {
   const start='issuer' in login?login.origin:login.start
   const binding='issuer' in login?formBinding(login):browserBinding(login)
@@ -143,7 +149,7 @@ export async function identifySession(login:Login|FormLogin,session:Session,iden
   const result=z.strictObject({id:z.string().regex(/^[A-Za-z0-9._@-]{1,160}$/),label:z.string().min(1).max(256)})
     .parse(await identify(page,signal))
   signal.throwIfAborted()
-  return {subject:result.id,account:{id:url.host+':'+result.id,label:result.label}}
+  return {subject:result.id,account:{id:sessionAccountId(url.origin,result.id),label:result.label}}
 }
 
 export function sessionHeader(grants:Grant[],session:Session|undefined,target:string,method:string) {

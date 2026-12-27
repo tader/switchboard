@@ -625,7 +625,8 @@ class PluginManager {
         if (stored[f.key]) secretsSet.push(f.key);
       } else if (stored[f.key] !== undefined) values[f.key] = stored[f.key];
     }
-    return { fields: this.settingsFields(p), values, secretsSet };
+    const usesRedirect = p.services.some(service => service.authMethods.some(method => !!method.callback));
+    return { fields: this.settingsFields(p), values, secretsSet, usesRedirect };
   }
 
   /** Secret fields that are missing from `values` keep their stored value. */
