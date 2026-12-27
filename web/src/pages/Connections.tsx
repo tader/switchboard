@@ -139,13 +139,13 @@ export function Connections() {
     { label: 'Share with peers', icon: <Server />, onSelect: () => setSharing(c) },
     { label: 'Browser profile', icon: <Laptop />, onSelect: () => setProfileConnection(c), hidden: c.readOnly || !c.browserProfile },
     { label: c.peer ? 'Rename locally' : 'Rename', icon: <Pencil />, onSelect: () => setRename(c), hidden: c.readOnly && !c.peer },
-    { label: 'Change sign-in method', icon: <RefreshCw />, onSelect: () => setConnect({ service, connection: c, changeMethod:true }), hidden: c.readOnly || !service?.methods.some(m=>m.id !== c.methodId && !m.unavailable) },
-    { label: c.credential?.kind === 'static' ? 'Rotate shared credential' : 'Reconnect', icon: <RefreshCw />, onSelect: () => c.credential?.kind === 'static' ? navigate(`/credentials?credential=${c.credential.id}`) : setConnect({ service, connection: c }), hidden: !service || c.readOnly },
+    { label: 'Change sign-in method', icon: <RefreshCw />, onSelect: () => setConnect({ service, connection: c, changeMethod:true }), hidden: c.needsLocalMigration || c.readOnly || !service?.methods.some(m=>m.id !== c.methodId && !m.unavailable) },
+    { label: c.credential?.kind === 'static' ? 'Rotate shared credential' : 'Reconnect', icon: <RefreshCw />, onSelect: () => c.credential?.kind === 'static' ? navigate(`/credentials?credential=${c.credential.id}`) : setConnect({ service, connection: c }), hidden: c.needsLocalMigration || !service || c.readOnly },
     { label: 'Reconnect on owning Switchboard', icon: <RefreshCw />, onSelect: () => setPeerSignIn(c), hidden: !c.peer },
     { label: 'Manage credentials', icon: <KeyRound />, onSelect: () => navigate(`/credentials?connection=${c.id}`), hidden: c.readOnly || !c.reusable },
     { label: 'Make independent', icon: <KeyRound />, onSelect: async () => { if (c.credential?.kind === 'oauth') setConnect({ service, connection: c, independent: true }); else { try { await api(`/connections/${c.id}/credential/independent`, { body: {} }); connections.reload(); } catch (e: any) { toast(e, 'error', 'Connections', e, undefined, `service:${c.serviceId}`); } } }, hidden: !c.credential || c.readOnly },
     'separator',
-    { label: c.peer ? 'Remove local connection' : 'Disconnect', icon: <Trash2 />, onSelect: () => remove(c), danger: true, hidden: c.readOnly && !c.canRemove },
+    { label: c.peer ? 'Remove local connection' : 'Disconnect', icon: <Trash2 />, onSelect: () => remove(c), danger: true, hidden: c.needsLocalMigration || (c.readOnly && !c.canRemove) },
   ]} />;
 
   const hasPeers = connections.data?.some(c => c.peer) ?? false;
@@ -223,7 +223,7 @@ export function Connections() {
                   <ConnectionPolicyStatus connection={c} service={service} unavailable={!!connections.error} />
                   {c.account?.label && c.account.label !== c.name && <div className="mt-0.5 truncate text-xs text-zinc-500" title={c.account.label}>{c.account.label}</div>}
                   {c.peer && <div className="mt-1 flex min-w-0 items-center gap-1.5 text-xs text-zinc-500 lg:hidden" title={`Peer: ${location}`}><Laptop className="size-3 shrink-0" aria-hidden="true" /><span className="truncate">{location}</span></div>}
-                  {c.status !== 'ok' && c.statusMessage && <div className="mt-0.5 truncate text-xs text-rose-600 dark:text-rose-400" title={c.statusMessage}>{c.statusMessage}</div>}
+                  {c.status !== 'ok' && c.statusMessage && <div className={cx('mt-0.5 text-xs text-rose-600 dark:text-rose-400', !c.needsLocalMigration && 'truncate')} title={c.statusMessage}>{c.statusMessage}</div>}
                   {reconnectButton(c, service, 'mt-1')}
                 </td>
                 {hasPeers && <td className="hidden lg:table-cell"><div className="flex min-w-0 items-center gap-2 text-xs text-zinc-500" title={c.peer ? `Peer: ${location}${c.peer.online ? '' : ' (offline)'}` : location}><LocationIcon className="size-3.5 shrink-0" aria-hidden="true" /><span className="truncate">{location}</span></div></td>}
@@ -261,7 +261,7 @@ export function Connections() {
                       <span className="truncate">{c.peer?.name ?? 'Local'}</span>
                     </span>
                     <span aria-hidden="true">·</span>
-                    <span className="truncate" title={c.status === 'ok' ? `${c.methodName} · ${c.lastUsedAt ? `Used ${ago(c.lastUsedAt).toLowerCase()}` : 'Not used yet'}` : c.statusMessage ?? undefined}>{c.status === 'ok' ? `${c.methodName} · ${c.lastUsedAt ? `Used ${ago(c.lastUsedAt).toLowerCase()}` : 'Not used yet'}` : <span className="text-rose-600 dark:text-rose-400">{c.statusMessage}</span>}</span>
+                    <span className={c.needsLocalMigration ? 'whitespace-normal' : 'truncate'} title={c.status === 'ok' ? `${c.methodName} · ${c.lastUsedAt ? `Used ${ago(c.lastUsedAt).toLowerCase()}` : 'Not used yet'}` : c.statusMessage ?? undefined}>{c.status === 'ok' ? `${c.methodName} · ${c.lastUsedAt ? `Used ${ago(c.lastUsedAt).toLowerCase()}` : 'Not used yet'}` : <span className="text-rose-600 dark:text-rose-400">{c.statusMessage}</span>}</span>
                   </div>
                 </div>
                 {reconnectButton(c, service)}

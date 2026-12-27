@@ -1500,6 +1500,22 @@ test('failed local initialization never publishes a connection or applies a stag
     await assert.rejects(startConnect(user,{service:id,name:'incomplete'}),/initialization failed/);
     assert.deepEqual(listConnections(user.id,null),[]);
     assert.deepEqual(files(),before);
+    const {run,one}=await import('../server/db.ts');
+    const {encrypt}=await import('../server/crypto.ts');
+    const {recoveryKey,connectionStamp}=await import('../server/plugins/upgrade-settings.ts');
+    const ref={repo:'owner/repo',path:'plugins/hello'};
+    run(`INSERT INTO connections(id,user_id,service_id,method_id,name,account_id,account_label,config_enc,credentials_enc,created_at,updated_at)
+      VALUES('old-local',?,?,'retired','old-local','original','Original',?,?,1,1)`,user.id,id,encrypt({}),encrypt({}));
+    const row=()=>one("SELECT * FROM connections WHERE id='old-local'");
+    const original=row();
+    run('UPDATE plugins SET settings_enc=? WHERE id=?',encrypt({[recoveryKey]:[
+      {source:ref,destination:ref,connections:[connectionStamp(original)]}]}),id);
+    const [view]=listConnections(user.id,null);
+    assert.equal(view.needsLocalMigration,true);
+    assert.match(view.statusMessage!,/offline migration/);
+    await assert.rejects(startConnect(user,{service:id,connection:view.id,method:'isolated'}),/offline migration/);
+    assert.deepEqual(row(),original);
+    assert.deepEqual(files(),before);
     await gh.uninstall(id);
   } finally {commit=old;}
 });

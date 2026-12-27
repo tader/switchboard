@@ -23,6 +23,7 @@ import type { User } from './users.ts';
 import { getPeer, httpBinding, parseRemoteServiceId, peerConnection, syncPeerConnections, userCanUsePeer } from './peers.ts';
 
 export interface ConnectionView {
+  needsLocalMigration?: boolean;
   connectionPolicyLabels?: { key: string; label: string }[];
   bindingRevision?: string;
   connectionPolicies?: Record<string, boolean>;
@@ -110,8 +111,15 @@ function archivedSession(service: ServiceDefinition, conn: Connection, target: s
     Array.isArray(entry.connections) && entry.connections.includes(stamp));
 }
 
+const localMigrationMessage = 'Local data needs offline migration. Keep this connection and ask the administrator to follow the plugin upgrade guide.';
+
+function needsLocalMigration(service: ServiceDefinition, conn: Connection) {
+  return localOperations.has(service) && !findMethod(service, conn.methodId);
+}
+
 function checkReconnect(service: ServiceDefinition, conn: Connection, target?: string, row?: any) {
   if (connectionBindings.get(service)?.(conn) === false) {
+    if (needsLocalMigration(service, conn)) throw badRequest(localMigrationMessage);
     if (target && row && archivedSession(service, conn, target, row)) return true;
     throw badRequest('The original sign-in method or plugin source has changed. Create a new connection.');
   }
@@ -147,8 +155,10 @@ export function toView(r: any): ConnectionView {
   try {
     baseUrl = (service && resolveBaseUrl(service, conn)) ?? null;
   } catch {}
-  const unavailable = !service ? 'The plugin providing this service is not active' : !method ? 'This sign-in method is no longer offered' : null;
+  const migration = service && needsLocalMigration(service, conn);
+  const unavailable = !service ? 'The plugin providing this service is not active' : migration ? localMigrationMessage : !method ? 'This sign-in method is no longer offered' : null;
   return {
+    ...(migration ? { needsLocalMigration: true } : {}),
     bindingRevision: r.binding_revision,
     connectionPolicies: effectiveConnectionPolicies(r),
     connectionPolicyLabels: service?.connectionPolicies?.map(({ key, label }) => ({ key, label })),
