@@ -92,24 +92,34 @@ function boundMethod(service: ServiceDefinition, conn: Connection): AuthMethod |
 // Only a fresh method switch can replace an archived pre-isolation session.
 // Check the exact upgrade snapshot both before sign-in and inside the save transaction.
 function archivedSession(service: ServiceDefinition, conn: Connection, target: string, row: any) {
+  const owner = plugins.services.get(service.id);
+  if (!owner || owner.service !== service || row.peer_id || row.service_id !== service.id || !row.account_id) return false;
+  const plugin = plugins.get(owner.pluginId);
+  const source = plugin.source;
+  if (!source || !plugin.manifest.permissions) return false;
+
+  // Linked sessions additionally pin the original tenant. Other adapters
+  // identify their account during fresh sign-in, without a browser session.
   const link = sessionBinding(service, target);
-  if (!link || row.credential_id || row.peer_id || row.service_id !== service.id ||
-      !row.account_id || conn.config.sourceBinding !== undefined || findMethod(service, conn.methodId)) return false;
-  const origin = link.consumer ? conn.credentials?.origin : conn.config.origin;
-  const site = URL.parse(origin);
-  if (!site || site.origin !== origin || !row.account_id.startsWith(site.host + ':')) return false;
-  const settings = one('SELECT settings_enc FROM plugins WHERE id = ?', service.id);
+  if (link) {
+    if (row.credential_id || conn.config.sourceBinding !== undefined ||
+        sha256(JSON.stringify([plugin.id, source.repo.toLowerCase(), source.path])) !== link.source) return false;
+    const origin = link.consumer ? conn.credentials?.origin : conn.config.origin;
+    const site = URL.parse(origin);
+    if (!site || site.origin !== origin || !row.account_id.startsWith(site.host + ':')) return false;
+  }
+  const settings = one('SELECT settings_enc FROM plugins WHERE id = ?', plugin.id);
   const history = settings && decrypt(settings.settings_enc)?.[recoveryKey];
   const stamp = connectionStamp(row);
-  const matches = (ref?: { repo: string; path?: string }) => ref?.repo &&
-    sha256(JSON.stringify([service.id, ref.repo.toLowerCase(), ref.path])) === link.source;
+  const matches = (ref?: { repo: string; path?: string }) =>
+    ref?.repo?.toLowerCase() === source.repo.toLowerCase() && ref.path === source.path;
   return Array.isArray(history) && history.some(entry => matches(entry.source) && matches(entry.destination) &&
     Array.isArray(entry.connections) && entry.connections.includes(stamp));
 }
 
 function checkReconnect(service: ServiceDefinition, conn: Connection, target?: string, row?: any) {
   if (connectionBindings.get(service)?.(conn) === false) {
-    if (target && row && archivedSession(service, conn, target, row)) return;
+    if (target && row && archivedSession(service, conn, target, row)) return true;
     throw badRequest('The original sign-in method or plugin source has changed. Create a new connection.');
   }
 }
@@ -117,7 +127,7 @@ function checkReconnect(service: ServiceDefinition, conn: Connection, target?: s
 // Legacy consumers stored the site in the credential bundle. Only compare it
 // locally, and derive the replacement identity from the live, approved session.
 function checkSwitch(owner: string, service: ServiceDefinition, previous: Connection, method: string, cfg: Record<string, any>) {
-  if (sessionBinding(service, method)?.consumer && !findMethod(service, previous.methodId)) {
+  if (sessionBinding(service, method)?.consumer && previous.config.sourceBinding === undefined) {
     const origin = previous.credentials?.origin;
     checkLinkedSite(service, { ...previous, config: { origin } }, method, cfg);
     if (cfg.browserPeer) throw badRequest('Choose a local connection for the original account');
@@ -531,8 +541,9 @@ export async function startConnect(
   const methodId = input.method ?? existing?.methodId ?? service.authMethods.find((m) => !m.hidden && !m.unavailable)?.id;
   const method = methodId ? findMethod(service, methodId) : undefined;
   if (!method) throw badRequest(`Unknown sign-in method "${methodId}"`);
-  const switching = !!existing && existing.methodId !== method.id;
-  if (existing) checkReconnect(service, existing, switching ? method.id : undefined, existingRow);
+  // A reused method ID does not make archived credentials compatible.
+  const restoring = existing && checkReconnect(service, existing, method.id, existingRow);
+  const switching = !!existing && (restoring || existing.methodId !== method.id);
   if (switching && (method.hidden || input.credentialId || input.browserProfileId || input.browserProfileName !== undefined))
     throw badRequest('Choose an available method and sign in independently');
   if (method.ownerBootstrap) {
@@ -566,7 +577,7 @@ export async function startConnect(
   if (existingRow) connectionChanged(existingRow.id);
   if (input.browserProfileId && !method.browserProfile) throw badRequest('This sign-in method does not support browser profiles');
   if (existingRow && !switching && method.browserProfile) { registerBrowserProfile(existingRow, method, plugins.services.get(service.id)!.pluginId); existing!.browserProfileId = existingRow.browser_profile_id; }
-  const sameMethod = existing && existing.methodId === method.id;
+  const sameMethod = existing && !switching;
   const requestedCredential = switching || input.independent ? undefined : input.credentialId ?? existingRow?.credential_id;
   if (existingRow?.credential_id && input.credentialId && input.credentialId !== existingRow.credential_id) throw badRequest('Make this connection independent before changing its credential');
   const source = requestedCredential ? getCredential(user.id, requestedCredential) : undefined;
@@ -604,7 +615,7 @@ export async function startConnect(
   let step: ConnectStep | undefined;
   try {
     step = reuseOnly ? { credentials: importCredential(method, decrypt(source!.credentials_enc)), account: await method.reusable!.validate!({ ...existing, id: existing?.id ?? '', name: existing?.name ?? '', serviceId, methodId: method.id, config: cfg, credentials: importCredential(method, decrypt(source!.credentials_enc)) } as Connection) } : await callPlugin(() => credentialCall(user.id, method, cfg, () => method.connect(args)));
-    return await handleStep(user, step, { flowId, service, method, cfg, switchFrom: switching ? {method:existing!.methodId,revision:existingRow.binding_revision} : undefined, name: input.name?.trim(), connectionId: existing?.id, redirectUri });
+    return await handleStep(user, step, { flowId, service, method, cfg, switchFrom: switching ? {method:existing!.methodId,revision:existingRow.binding_revision,archive:restoring ? connectionStamp(existingRow) : undefined} : undefined, name: input.name?.trim(), connectionId: existing?.id, redirectUri });
   } catch (error) { await releaseBrowserFlow(flowId); if (step && 'pending' in step) await method.cancel?.(step.pending); throw error; }
 }
 
@@ -628,7 +639,7 @@ function checkRedirectUri(value: string | undefined, method: AuthMethod): string
 }
 
 interface FlowInfo {
-  switchFrom?: {method:string;revision:string};
+  switchFrom?: {method:string;revision:string;archive?:string};
   initial?: {id:string; revision:string; commit:()=>void};
   flowId: string;
   service: ServiceDefinition;
@@ -860,9 +871,12 @@ function storeConnectionUnchecked(user: User, f: FlowInfo, result: Connected): C
   }
   const original = id ? one('SELECT * FROM connections WHERE id = ? AND user_id = ?', id, user.id) : undefined;
   if (id && !original) throw badRequest('The connection was deleted during sign-in');
+  if (f.switchFrom?.archive && (!original || connectionStamp(original) !== f.switchFrom.archive ||
+      !connectionBindings.has(f.service) || !archivedSession(f.service, rowToConnection(original), f.method.id, original)))
+    throw badRequest('The connection or plugin source changed during sign-in. Start again.');
   if (connectionBindings.has(f.service)) {
     if (plugins.service(f.service.id) !== f.service) throw badRequest('Plugin changed during sign-in. Start again.');
-    if (original) checkReconnect(f.service, rowToConnection(original), f.switchFrom ? f.method.id : undefined, original);
+    if (original && !f.switchFrom?.archive) checkReconnect(f.service, rowToConnection(original));
   }
   if (f.switchFrom) {
     if (!original || original.method_id !== f.switchFrom.method || original.binding_revision !== f.switchFrom.revision ||
