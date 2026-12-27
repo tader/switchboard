@@ -12,8 +12,9 @@ import { assertBinding, assertCompatible, binding, covers, exportCredential, imp
 import { invalidateAttempt, pluginFailure } from './diagnostics.ts';
 import { callbackUrl } from './config.ts';
 import { connectionChanged, connectionHealthChanged, credentialsChanged } from './connection-events.ts';
-import { bindSessionLink, checkLinkedSite } from './plugins/sandbox/session-link.ts';
-import { decrypt, encrypt, randomId, randomToken } from './crypto.ts';
+import { connectionStamp, recoveryKey } from './plugins/upgrade-settings.ts';
+import { bindSessionLink, checkLinkedSite, sessionProviderSource } from './plugins/sandbox/session-link.ts';
+import { decrypt, encrypt, randomId, randomToken, sha256 } from './crypto.ts';
 import { all, db, now, one, run } from './db.ts';
 import { HttpError, badRequest, notFound } from './http.ts';
 import type { AuthMethod, ConnectArgs, ConnectStep, Connected, Connection, DeviceAuthorization, Field, ServiceDefinition } from './plugins/api.ts';
@@ -88,8 +89,26 @@ function boundMethod(service: ServiceDefinition, conn: Connection): AuthMethod |
   return findMethod(service, conn.methodId);
 }
 
-function checkReconnect(service: ServiceDefinition, conn: Connection) {
+// Only a fresh method switch can replace an archived pre-isolation session.
+// Check the exact upgrade snapshot both before sign-in and inside the save transaction.
+function archivedSession(service: ServiceDefinition, conn: Connection, target: string, row: any) {
+  const source = sessionProviderSource(service, target);
+  if (!source || row.credential_id || row.peer_id || row.service_id !== service.id ||
+      !row.account_id || conn.config.sourceBinding !== undefined || findMethod(service, conn.methodId)) return false;
+  const site = URL.parse(conn.config.origin);
+  if (!site || site.origin !== conn.config.origin || !row.account_id.startsWith(site.host + ':')) return false;
+  const settings = one('SELECT settings_enc FROM plugins WHERE id = ?', service.id);
+  const history = settings && decrypt(settings.settings_enc)?.[recoveryKey];
+  const stamp = connectionStamp(row);
+  const matches = (ref?: { repo: string; path?: string }) => ref?.repo &&
+    sha256(JSON.stringify([service.id, ref.repo.toLowerCase(), ref.path])) === source;
+  return Array.isArray(history) && history.some(entry => matches(entry.source) && matches(entry.destination) &&
+    Array.isArray(entry.connections) && entry.connections.includes(stamp));
+}
+
+function checkReconnect(service: ServiceDefinition, conn: Connection, target?: string, row?: any) {
   if (connectionBindings.get(service)?.(conn) === false) {
+    if (target && row && archivedSession(service, conn, target, row)) return;
     throw badRequest('The original sign-in method or plugin source has changed. Create a new connection.');
   }
 }
@@ -495,7 +514,7 @@ export async function startConnect(
   const method = methodId ? findMethod(service, methodId) : undefined;
   if (!method) throw badRequest(`Unknown sign-in method "${methodId}"`);
   const switching = !!existing && existing.methodId !== method.id;
-  if (existing) checkReconnect(service, existing);
+  if (existing) checkReconnect(service, existing, switching ? method.id : undefined, existingRow);
   if (switching && (method.hidden || input.credentialId || input.browserProfileId || input.browserProfileName !== undefined))
     throw badRequest('Choose an available method and sign in independently');
   if (method.ownerBootstrap) {
@@ -825,7 +844,7 @@ function storeConnectionUnchecked(user: User, f: FlowInfo, result: Connected): C
   if (id && !original) throw badRequest('The connection was deleted during sign-in');
   if (connectionBindings.has(f.service)) {
     if (plugins.service(f.service.id) !== f.service) throw badRequest('Plugin changed during sign-in. Start again.');
-    if (original) checkReconnect(f.service, rowToConnection(original));
+    if (original) checkReconnect(f.service, rowToConnection(original), f.switchFrom ? f.method.id : undefined, original);
   }
   if (f.switchFrom) {
     if (!original || original.method_id !== f.switchFrom.method || original.binding_revision !== f.switchFrom.revision ||

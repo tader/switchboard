@@ -112,6 +112,11 @@ function resolve(owner:string,ref:string,consumer:string,rules:Rule[],load:Load)
 export function peerFormat(provider:string,origin:string){
   return 'routes/'+createHash('sha256').update(JSON.stringify([provider,origin])).digest('hex')
 }
+export function sessionProviderSource(service:ServiceDefinition,methodId:string) {
+  const provider=providers.get(service)
+  if (provider && !provider.lifetime.aborted && servers.get(service)?.has(methodId)) return provider.source
+}
+
 export function checkLinkedSite(service:ServiceDefinition,previous:Connection,methodId:string,config:Record<string,unknown>) {
   const sites=servers.get(service)
   if(!sites) return
