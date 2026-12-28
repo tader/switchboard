@@ -32,9 +32,9 @@ export function sharedCatalogue(peerId: string, targetInstance?: string) {
     if (route.length > MAX_PEER_HOPS || new Set(route).size !== route.length || (targetInstance && route.includes(targetInstance))) return [];
     return [{ id: row.id, name: c.name, serviceId: c.serviceId, serviceName: c.serviceName, kind: c.kind,
       connectionPolicyLabels: c.connectionPolicyLabels,
-      httpBinding: row.peer_id ? c.bindingRevision : httpBinding(row),
+      httpBinding: c.status === 'unavailable' ? undefined : row.peer_id ? c.bindingRevision : httpBinding(row),
       icon: row.peer_id ? peerConnection(row.user_id, row.peer_id, row.remote_connection_id).icon : plugins.service(c.serviceId)?.icon,
-      credentialProvider: !row.peer_id && one('SELECT 1 FROM connection_credential_shares WHERE connection_id = ? AND peer_id = ?', row.id, peerId) ? (() => { const method = loadConnection(row.user_id, row.id, true).method; return method.credentialProvider ? { format: method.credentialProvider.format } : undefined; })() : undefined,
+      credentialProvider: !row.peer_id && c.status !== 'unavailable' && c.credentialProvider && one('SELECT 1 FROM connection_credential_shares WHERE connection_id = ? AND peer_id = ?', row.id, peerId) ? (() => { const method = loadConnection(row.user_id, row.id, true).method; return method.credentialProvider ? { format: method.credentialProvider.format } : undefined; })() : undefined,
       contractAuthRevision: config.sharedContracts ? (row.peer_id ? peerConnection(row.user_id, row.peer_id, row.remote_connection_id).contractAuthRevision : plugins.service(c.serviceId)?.contracts ? contractAuthRevision(row.id) : undefined) : undefined,
       hasContracts: config.sharedContracts && (row.peer_id ? peerConnection(row.user_id, row.peer_id, row.remote_connection_id).hasContracts : !!plugins.service(c.serviceId)?.contracts),
       hasOpenapi: c.hasOpenapi, hasWebSocket: c.hasWebSocket, status: c.status, route }];

@@ -55,6 +55,17 @@ for(const dynamic of [false,true]) test('direct peers use approved routes with t
   await assert.rejects(call(input))
   await assert.rejects(call({operation:'site'}))
   run("INSERT INTO connection_credential_shares(connection_id,peer_id) VALUES('source-id','peer')")
+  const {sharedCatalogue}=await import('../server/peer-agent.ts')
+  const advertised=()=>sharedCatalogue('peer').connections.find(c=>c.id==='source-id')!
+  const registry=(plugins as any).services
+  const registered=registry.get('source')
+  registry.delete('source')
+  try {
+    assert.equal(advertised().status,'unavailable')
+    assert.equal(advertised().credentialProvider,undefined)
+    assert.equal(advertised().httpBinding,undefined)
+  } finally { registry.set('source',registered) }
+  assert.ok(advertised().credentialProvider)
   for(const other of [{revision:'a'.repeat(64)},{subject:'456'},{incoming:'PUT'},{consumer:'other'},{keys:['f'.repeat(64)]}])
     await assert.rejects(call({...input,...other}))
   const {account,ticket}=await call(input)
