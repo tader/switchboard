@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.33.1](https://github.com/tader/switchboard/compare/v0.33.0...v0.33.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* keep peer catalogue sync alive when a shared provider is unavailable ([#170](https://github.com/tader/switchboard/issues/170)) ([f592809](https://github.com/tader/switchboard/commit/f5928091bddae084ae30d4d0c1d114fa0b8f369b))
+
 ## [0.33.0](https://github.com/tader/switchboard/compare/v0.32.3...v0.33.0) (2026-12-27)
 
 
