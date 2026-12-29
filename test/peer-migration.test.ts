@@ -27,7 +27,7 @@ old.close();
 const database = await import('../server/db.ts');
 after(() => { database.db.close(); fs.rmSync(dataDir, { recursive: true, force: true }); });
 
-test('pre-peer migration preserves IDs, encrypted data, grants, access and saved calls without reverse grants', () => {
+test('pre-peer migration preserves IDs, encrypted data, grants, access and saved calls without reverse grants', async () => {
   database.initDb();
   const { one, all } = database;
   assert.equal(one('SELECT direction FROM peers WHERE id = ?', 'sat_old').direction, 'incoming');
@@ -49,4 +49,19 @@ test('pre-peer migration preserves IDs, encrypted data, grants, access and saved
   database.db.close(); database.initDb();
   assert.equal(one('PRAGMA user_version').user_version, version);
   assert.equal(one('SELECT COUNT(*) AS n FROM connection_peer_shares').n, 1);
+
+  const { initKey, encrypt } = await import('../server/crypto.ts');
+  initKey();
+  database.run("UPDATE connections SET config_enc = ?, credentials_enc = ? WHERE id = 'local'", encrypt({}), encrypt({}));
+  // The provider may be missing when the upgraded server first reconnects.
+  database.run("INSERT INTO connection_credential_shares VALUES ('local', 'upstream_old')");
+  const { sharedCatalogue } = await import('../server/peer-agent.ts');
+  const catalogue = sharedCatalogue('upstream_old');
+  assert.equal(catalogue.connections.length, 1);
+  const [entry] = catalogue.connections;
+  assert.equal(entry.id, 'local');
+  assert.equal(entry.status, 'unavailable');
+  assert.equal(entry.httpBinding, undefined);
+  assert.equal(entry.credentialProvider, undefined);
+  assert.equal(one('SELECT COUNT(*) AS n FROM connection_credential_shares').n, 1);
 });
