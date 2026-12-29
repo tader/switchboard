@@ -429,6 +429,11 @@ const migrations: string[] = [
        SELECT json_group_array(value) FROM json_each(client_roles.connection_ids) WHERE value != OLD.id
      ) WHERE user_id = OLD.user_id AND OLD.id IN (SELECT value FROM json_each(client_roles.connection_ids));
    END;`,
+  // Schema 40 shipped with isolated plugins. Preserve decisions as opaque data.
+  `CREATE TABLE IF NOT EXISTS plugin_approvals (
+     plugin_id TEXT PRIMARY KEY,
+     decision TEXT NOT NULL
+   );`,
 ];
 
 export function initDb() {
