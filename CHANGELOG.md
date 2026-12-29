@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.34.2](https://github.com/tader/switchboard/compare/v0.34.1...v0.34.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* keep peer sync alive when a shared sign-in provider is unavailable ([#176](https://github.com/tader/switchboard/issues/176)) ([4763191](https://github.com/tader/switchboard/commit/476319121d034cf393caa7b70244ba267f73d27a))
+
 ## [0.34.1](https://github.com/tader/switchboard/compare/v0.34.0...v0.34.1) (2026-12-29)
 
 
