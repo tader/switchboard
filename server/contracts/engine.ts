@@ -1,4 +1,3 @@
-import { liveReceivers } from '../plugins/sandbox/watch.ts';
 import { plugins } from "../plugins/manager.ts";
 import { isDeepStrictEqual } from "node:util";
 import { negotiatePeer, selectOperation, type BindingPin } from "./negotiation.ts";
@@ -121,7 +120,7 @@ async function prepareBinding(
     version: 1,
     ...(filesystemRevision !== undefined ? { filesystem: { version: 1 as const, revision: filesystemRevision } } : {}),
     changes: {
-      native: reads && typeof definition.watch === "function" && (liveReceivers.get(service)?.(conn) ?? true),
+      native: reads && typeof definition.watch === "function",
       reconciliation: reads && typeof definition.collect === "function",
     },
     operations: await Promise.all(
@@ -375,15 +374,9 @@ async function callContractOnBinding(
           signal,
           idempotencyKey: durable ? key : undefined,
           ...(filesystem ? { callerScope: scope } : {}),
-          checkAccess: async (options) => {
-            if (filesystem && options) {
-              // Re-resolve the live binding/grants with the task's lifetime, independently
-              // of the completed submission request. The captured pin prevents rebinding.
-              await authorizeFilesystem(access, row.id, input.operation, args, options.signal, forwardedScope, input.contract, pin);
-            } else {
-              if (filesystem) await checkAccess();
-              prepared.check();
-            }
+          checkAccess: async () => {
+            if (filesystem) await checkAccess();
+            prepared.check();
           },
           request: async (request) => {
             prepared.check();

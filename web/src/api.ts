@@ -109,12 +109,10 @@ export interface User {
 export interface Field {
   key: string;
   label: string;
-  type?: 'text' | 'secret' | 'url' | 'textarea' | 'select' | 'boolean' | 'credential-source' | 'folder';
+  type?: 'text' | 'secret' | 'url' | 'textarea' | 'select' | 'boolean' | 'credential-source';
   description?: string;
   placeholder?: string;
   required?: boolean;
-  /** Access level covering all listed options for a new connection. */
-  fullAccessValue?: string;
   default?: string | boolean;
   credentialFormat?: string;
   options?: { value: string; label: string }[];
@@ -160,7 +158,6 @@ export interface Credential {
 export interface BrowserProfile { id: string; name: string | null; connections: {id:string;name:string;serviceId:string}[] }
 
 export interface Connection {
-  needsLocalMigration?: boolean;
   views?: { id: string; title: string; version: 1 }[];
   connectionPolicyLabels?: ConnectionPolicy[];
   bindingRevision?: string;
@@ -329,7 +326,6 @@ export interface ApiToken {
 }
 
 export interface PluginInfo {
-  access?: {tenants?:string[]; revision:string; digest:string; approved:boolean; permissions?:PluginPlan['changes'][number]['permissions']; features?:string[]};
   connectionPolicyNotice?: { version: string; serviceId: string } | null;
   id: string;
   name: string;
@@ -403,146 +399,14 @@ export interface CommunityPlugin {
   path?: string;
 }
 export interface PluginCatalog { schemaVersion: 1; plugins: CommunityPlugin[]; sources?: CatalogSource[]; warnings?: string[] }
-type PairingMethod={id:string;label:string}
-type PairingRoute={path:string;query?:Record<string,string>}
-export interface ServerPairing {
-  account:string;publicFields:string[];registry:PairingRoute;probe:string;reference:string
-  device:PairingMethod & {start:PairingRoute;verification:string}
-  browser:PairingMethod & {start:PairingRoute;authorize:string;redirect:{client:string;code:string;callback:string;product:string}}
-  manual:PairingMethod;poll:string
-  tokenHeader:string;clientHeader:string;productHeader:string
-  response:{id:string;code:string;expires:string;token:string}
-  resources:{token:string;connections:string;url:string;name:string;kind:string;owned:string;relay:string;local:string}
-  suffixes:string[]
-}
-
-export interface IsolatedProfile {
-  service:string; name:string; id:string; label:string; description?:string
-  auth:'basic'|'bearer'|'oauth'; site?:'url'|'site'; subdomain?:true; chooseSite?:true; accountLabel?:true
-  login?:{authorizeUrl:string;tokenUrl:string;revokeUrl?:string;basic?:true;publicClient?:true;pkce?:false;scopes:string[];audience?:string;consent?:true}
-  checks:{path:string;query?:Record<string,string>;optional?:true}[]
-  reference?:{url:string;base?:string;augment?:true}
-  socket?:{path:string;field:string;greeting:string;reply:string;token:string;accepted:string;rejected:string;proxy?:true}
-  preview?:{path:string;field:string;limit:number}
-}
-
-export interface AuthAdapter {
-  base:string
-  tenant?:string
-  headers:string[]
-  config:string[]
-  credentials:string[]
-  requests:{url:string;methods:('GET'|'POST'|'PUT')[];query?:string[];headers?:string[];form?:true;cookies?:true;location?:true}[]
-  oauth?:{authorizeUrl:string;tokenUrl:string}
-  methods:{id:string;name:string;description?:string;redirect?:true;fields:{key:string;label:string;description?:string;
-    type?:'text'|'secret'|'select';required?:boolean;advanced?:boolean;default?:string;options?:{value:string;label:string}[]}[]}[]
-}
-
-export interface ApiContractPolicy {
-  storage?:true
-  operations:{name:string;access:string[];extended?:true;routes:{origin:string;path:string;methods:string[];headers?:string[];query?:string[];fixed?:Record<string,string>}[];
-    omit?:{backend:string;fields:string[]}[]}[]
-}
-export interface HostApi {
-  profiles?:{domain:string;serviceAccounts?:true}
-  preview?:{path:string;field:string;limit:number}
-  contracts?:ApiContractPolicy
-  identityPath?:string
-  serviceAccount?:{tokenUrl:string;access:{scope:string;readOnly?:true}[]}
-  identityOrigin?:string
-  absolutePaths?:true
-  personalToken?:true
-  uploadOrigin?:string
-  reference?:{url:string;format:'json'|'yaml'|'redoc'}
-  signIn?:{
-    authorizeUrl:string;tokenUrl:string;deviceUrl?:string;clientCredentials?:true;basic?:true
-    offlineConsent?:true;access?:{scope:string;readOnly?:true;level?:string;additional?:string[];writes?:{method:string;path:string}[]}[]
-    confidential?:true;pkce?:false;showDialog?:true;commaSeparated?:true;scopes:string[];defaults?:string[]
-  }
-}
-
-export type BrowserQuery={cookies:string[];path:string;probe:Record<string,string|number|boolean>;result:string}
-export type QueryFields=Record<string,string|number|boolean|{text:number}|{digits:true;prefix?:string;suffix?:string}>
-export interface BrowserOperation {
-  projection?:{name:string;sha256:string;query:Record<string,string>;assets:{path:string;sha256:string}[]};
-  page:string; cookies:string[]; localStorage?:string[]; subject:string[];
-  identity:{path:string; id:string; label:string[]; reject?:{field:string; value:string}};
-  headers:{name:string; fields:string[]; path?:string}[];
-}
-export interface PluginGrant {
-  formLogin?:{origin:string;issuer:string;relay?:string;sessionCookie:string;sessionCheck:{path:string;extraCookies?:string[]}};
-  complete?:string; oidc?:{issuer:string;clientIds:string[];secret:string}; sessionQuery?:BrowserQuery; operation?:BrowserOperation; passwordForm?:true; sessionCheck?:{path:string;cookiePath:string;extraCookies?:string[]}; sessionCookie?:string; background?:boolean; workflow?:{base:string}; fixedCommand?:true; authority?:{origin:string;identity:string;cookie:string;provider:string;consumer:string;client?:{authorize:string;token:string;read:string[];write:string[];readScopes:string[];writeScopes:string[];userSocket:string;appSocket:string;appEvents:string;socketOrigin:string}}; bridge?:{account?:true;gateway?:{suffix?:string;read:string[];write:string[]};pairing?:('qr'|'phone')[]}; name?:string; root?:string; listing?:true; clientCreate?:true; clientModify?:true; contractOnly?:true; mode?:string; repository?:string; start?:string; actions?:string[];
-  type: string;
-  rules?: { origin: string; webApi?:WebApi; webAccount?:WebAccount; pairing?:ServerPairing; profile?:IsolatedProfile; adapter?:AuthAdapter; adapterRoute?:"exact"|"prefix"; hostApi?:HostApi; headers?:string[]; incoming?:string[]; maxPosts?:number; queryBody?:QueryFields; viaBrowser?:{projectForm?:true;incomingPath?:string;singleItem?:{key:string;value:string}}; form?:true; xml?:true; navigation?:unknown[]; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; peerSession?:true; sessionFrom?: string; shareWith?: string; duplex?: true; handler?: string; bearer?: string; path: string; methods: string[]; query: string[]; local: boolean }[];
-}
-export interface PluginMigration {
-  blocked: boolean;
-  services: {
-    plugin: string;
-    service: string;
-    count: number;
-    owners: number;
-    ownerNames: string[];
-    action: 'review' | 'local' | 'host' | 'reconnect' | 'blocked';
-    reason: string;
-  }[];
-}
-
 export interface PluginPlan {
-  migration?: PluginMigration;
   planId: string;
   expiresAt: number;
   requiresReview: boolean;
   affectedDependents: string[];
-  changes: { dependencies?: string[]; accessChanges?: {sourceChanged:boolean; added:PluginGrant[]; removed:PluginGrant[]}; tenants?:string[]; permissions?: { tenant?:true; tenantPage?:true; connectionSite?:{domain:string;page:string}; required: PluginGrant[]; optional: {feature:string; reason:string; grants:PluginGrant[]}[] }; approvalRequired?: boolean; features?: string[]; id: string; name: string; fromVersion: string | null; version: string; action: 'install' | 'update'; dependency: boolean; source: NonNullable<PluginInfo['source']>; upgradeNotice?: string; connectionPolicyAdvisory?: string }[];
+  changes: { id: string; name: string; fromVersion: string | null; version: string; action: 'install' | 'update'; dependency: boolean; source: NonNullable<PluginInfo['source']>; connectionPolicyAdvisory?: string }[];
 }
 
 export interface ConnectionPolicy { key: string; label: string; description?: string }
 export interface ConnectionPolicyRow { id: string; name: string; owner: string; account: string | null; bindingRevision: string; policies: Record<string, boolean> }
 export interface ConnectionPolicyList { serviceId: string; policies: ConnectionPolicy[]; connections: ConnectionPolicyRow[] }
-
-
-export interface WebAccount {
-  audiences?:{backend:string;origin:string;scopes:string[]}[]
-  format:string
-  issuer:string
-  tokenPath:string
-  capturePaths:string[]
-  clients:{id:string;origins:string[]}[]
-  tenantClaim:string
-  subjectClaim:string
-  identity:{id:string; labels:string[]; query?:string}
-  scopes:string[]
-}
-
-
-export interface WebApiRoute {
-  exact?:true; prefixes:string[]; access?:string[]; read:string[]; write:string[]; send?:string[]; sendPaths?:string[]
-}
-type TransferPattern=(string|{prefix?:string;suffix?:string;owner?:true})[]
-type RelayRequest={path:string;method:'GET'|'POST'|'PUT'|'PATCH'|'DELETE'}
-export interface WebApi {
-  relay?:{
-    client:string;write:string;readPost:string[]
-    exchange:{origin:string;path:string;audience:string;header:string;value:string;result:string[];lifetime:string[]
-      subject:string;subjectPrefix:string;zone:string;server:string[];domain:string;credential:'authentication'|'authorization';prefix:string}
-    routes:(RelayRequest & {origin?:string;audience?:string;readPost?:true;query?:string[];fixed?:Record<string,string>
-      when?:string[];selfPrefix?:string;invoke?:RelayRequest[]})[]
-  }
-  mapper?:{
-    routes:{path:TransferPattern;action:'read'|'download'|'replace'|'create';fixed?:Record<string,string>;query?:string[]}[]
-    write:string[];redirects?:string[]
-    owner?:{path:string[];query:Record<string,string>;field:string;except:string[]}
-  }
-  download?:{service:string;label:string;request:TransferPattern;target:TransferPattern;redirects:string[];reference:string}
-  contracts?:ApiContractPolicy
-  service:string; backend:string; account:WebAccount; identityPath:string; identityScope:string
-  app?:{owner:string; authorizePath:string; devicePath:string; verification:string[]; tenant:string; scopes:string[]; products:string[]}
-  access:{value:string; label:string; scopes:string[]}[]
-  custom?:{oauth:string[]; linked:string[]}
-  implications:Record<string,string[]>
-  preview?:{path:string;field:string;maxBytes:number}
-  routes:WebApiRoute[]
-  fallback?:{backend:string; origin:string; path:string; scopes:string[]; routes:WebApiRoute[]}
-  reference?:string; alternatives?:string[]; headers?:string[]
-}

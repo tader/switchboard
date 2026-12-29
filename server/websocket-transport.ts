@@ -1,5 +1,3 @@
-import { relays } from './plugins/sandbox/relay.ts';
-import { relayLookup } from './plugins/sandbox/network.ts';
 import { onPeerDisconnected } from './peer-events.ts';
 import { WebSocket } from 'ws';
 import type { WebSocketChannel, WebSocketSession, ServiceDefinition, Connection } from './plugins/api.ts';
@@ -29,9 +27,9 @@ class Channel implements WebSocketChannel {
   private bytes = 0;
   private ended = false;
   private waiting?: { resolve(value: string | Uint8Array): void; reject(error: Error): void };
-  constructor(url: URL, headers: Headers, lookup?: import('node:http').ClientRequestArgs['lookup']) {
+  constructor(url: URL, headers: Headers) {
     this.closed = new Promise(resolve => { this.end = resolve; });
-    this.socket = new WebSocket(url, { lookup, headers: Object.fromEntries(headers), followRedirects: false, perMessageDeflate: false, maxPayload: WS_LIMITS.message, handshakeTimeout: WS_LIMITS.openMs });
+    this.socket = new WebSocket(url, { headers: Object.fromEntries(headers), followRedirects: false, perMessageDeflate: false, maxPayload: WS_LIMITS.message, handshakeTimeout: WS_LIMITS.openMs });
     this.socket.on('message', (data, binary) => {
       const value = binary ? new Uint8Array(data as Buffer) : data.toString();
       if (this.waiting) { const waiting = this.waiting; this.waiting = undefined; waiting.resolve(value); return; }
@@ -109,12 +107,6 @@ function endpoint(service: ServiceDefinition, conn: Connection): URL {
   return url;
 }
 function validateEndpoint(url: URL, service: ServiceDefinition, conn: Connection) {
-  const relay = relays.get(service);
-  if (relay) {
-    const rule = relay.rule(conn);
-    if (url.href !== rule.origin + rule.path) throw badRequest('Relay destination changed');
-    return;
-  }
   const base = resolveBaseUrl(service, conn);
   if (url.username || url.password || url.hash || !['ws:', 'wss:'].includes(url.protocol)) throw badRequest('Invalid WebSocket endpoint');
   if (url.protocol === 'ws:' && (!base || new URL(base).protocol !== 'http:')) throw badRequest('Only secure WebSocket endpoints are allowed');
@@ -130,8 +122,6 @@ export async function acquireWebSocket(access: WebSocketAccess, id: string, sign
   const { service, conn } = loadConnection(access.user.id, id);
   if (!service.websocket) throw badRequest('This connection has no WebSocket operations');
   if (raw && !service.websocket.proxy) throw badRequest('This plugin does not support a WebSocket proxy');
-  const relay = relays.get(service);
-  if (relay && !relay.operations && (!raw || access.peerId)) throw badRequest('Relay requires direct proxy access');
   const target = endpoint(service, conn);
   const key = JSON.stringify([access.user.id, access.principal, id, raw || dedicated ? randomId('ws') : null]);
   let existing = pool.get(key);
@@ -141,7 +131,7 @@ export async function acquireWebSocket(access: WebSocketAccess, id: string, sign
   if (pending) return abortable(pending.promise, signal);
   enforceQuota(access);
   const controller = new AbortController();
-  const openSignal = AbortSignal.any([signal, controller.signal, AbortSignal.timeout(WS_LIMITS.openMs), ...(relay ? [relay.lifetime] : [])]);
+  const openSignal = AbortSignal.any([signal, controller.signal, AbortSignal.timeout(WS_LIMITS.openMs)]);
   const promise = (async () => {
     let channel: Channel | undefined;
     let adapter: WebSocketSession | undefined;
@@ -159,10 +149,7 @@ export async function acquireWebSocket(access: WebSocketAccess, id: string, sign
           if (!['http:', 'https:'].includes(req.url.protocol)) throw badRequest('Plugin changed the WebSocket endpoint protocol');
           req.url.protocol = req.url.protocol === 'https:' ? 'wss:' : 'ws:';
           validateEndpoint(req.url, service, fresh.conn);
-          const lookup = relay ? await relayLookup(relay.rule(fresh.conn), openSignal) : undefined;
-          openSignal.throwIfAborted();
-          access.check(id);
-          channel = new Channel(req.url, relay ? new Headers() : req.headers, lookup);
+          channel = new Channel(req.url, req.headers);
           try {
             await channel.open(openSignal);
             const current = loadConnection(access.user.id, id).conn;
@@ -171,7 +158,7 @@ export async function acquireWebSocket(access: WebSocketAccess, id: string, sign
             break;
           } catch (error: any) {
             channel.close();
-            if ((!relay || relay.operations) && !force && error.code === 'WEBSOCKET_AUTH_REJECTED') continue;
+            if (!force && error.code === 'WEBSOCKET_AUTH_REJECTED') continue;
             throw new HttpError(error.status === 499 || error.status === 504 ? error.status : 502, 'Upstream WebSocket authentication failed');
           }
         }
@@ -197,11 +184,6 @@ export async function acquireWebSocket(access: WebSocketAccess, id: string, sign
       channel!.socket.on('pong', () => { alive = true; });
       channel!.closed.then(() => session.close('Upstream WebSocket disconnected'));
       if (channel!.socket.readyState !== WebSocket.OPEN || controller.signal.aborted) { session.close('WebSocket disconnected during session creation'); throw new HttpError(502, 'Upstream WebSocket disconnected'); }
-      if (relay) {
-        const revoked = () => session.close('Plugin relay revoked');
-        relay.lifetime.addEventListener('abort', revoked, { once: true });
-        controller.signal.addEventListener('abort', () => relay.lifetime.removeEventListener('abort', revoked), { once: true });
-      }
       pool.set(key, session);
       return session;
     } catch (error) {

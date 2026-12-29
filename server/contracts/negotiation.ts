@@ -86,7 +86,7 @@ export async function negotiatePeer(
     return view;
   };
   const view = await description(upgraded ? operation : undefined, selector);
-  const fsEvidence = (proof: ContractView) => proof.filesystem?.version === 1 && proof.filesystem.revision === contractDescriptor("filesystem")?.selector.revision;
+  const fsEvidence = (proof: ContractView) => proof.filesystem?.version === 1 && proof.filesystem.revision === 1;
   const legacyProof = async (name: string) => {
     try {
       const proof = await description(name);

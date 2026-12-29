@@ -32,9 +32,9 @@ export function sharedCatalogue(peerId: string, targetInstance?: string) {
     if (route.length > MAX_PEER_HOPS || new Set(route).size !== route.length || (targetInstance && route.includes(targetInstance))) return [];
     return [{ id: row.id, name: c.name, serviceId: c.serviceId, serviceName: c.serviceName, kind: c.kind,
       connectionPolicyLabels: c.connectionPolicyLabels,
-      httpBinding: c.status === 'unavailable' ? undefined : row.peer_id ? c.bindingRevision : httpBinding(row),
+      httpBinding: row.peer_id ? c.bindingRevision : httpBinding(row),
       icon: row.peer_id ? peerConnection(row.user_id, row.peer_id, row.remote_connection_id).icon : plugins.service(c.serviceId)?.icon,
-      credentialProvider: !row.peer_id && c.status !== 'unavailable' && c.credentialProvider && one('SELECT 1 FROM connection_credential_shares WHERE connection_id = ? AND peer_id = ?', row.id, peerId) ? (() => { const method = loadConnection(row.user_id, row.id, true).method; return method.credentialProvider ? { format: method.credentialProvider.format } : undefined; })() : undefined,
+      credentialProvider: !row.peer_id && one('SELECT 1 FROM connection_credential_shares WHERE connection_id = ? AND peer_id = ?', row.id, peerId) ? (() => { const method = loadConnection(row.user_id, row.id, true).method; return method.credentialProvider ? { format: method.credentialProvider.format } : undefined; })() : undefined,
       contractAuthRevision: config.sharedContracts ? (row.peer_id ? peerConnection(row.user_id, row.peer_id, row.remote_connection_id).contractAuthRevision : plugins.service(c.serviceId)?.contracts ? contractAuthRevision(row.id) : undefined) : undefined,
       hasContracts: config.sharedContracts && (row.peer_id ? peerConnection(row.user_id, row.peer_id, row.remote_connection_id).hasContracts : !!plugins.service(c.serviceId)?.contracts),
       hasOpenapi: c.hasOpenapi, hasWebSocket: c.hasWebSocket, status: c.status, route }];
@@ -60,10 +60,6 @@ export async function handleSharedRequest(peerId: string, peerUserId: string, op
   const row = sharedConnection(peerId, payload.connection);
   const user = getUser(row.user_id)!;
   const caller = peerCaller(peerId, peerUserId, payload.caller);
-  if (operation === 'session') {
-    const {servePeerSession}=await import('./plugins/sandbox/peer-session.ts')
-    return servePeerSession(peerId,peerUserId,caller,payload,signal??AbortSignal.timeout(120000))
-  }
   if (operation === 'credentials') {
     if (row.peer_id || !one('SELECT 1 FROM connection_credential_shares WHERE connection_id = ? AND peer_id = ?', row.id, peerId)) throw new HttpError(403, 'Authentication is not shared with this peer');
     return provideCredentials(user.id, row.id, payload.format, payload.forceAuthentication === true, signal);

@@ -168,7 +168,7 @@ export function openapiDocument() {
                 credentialId: { type: 'string', description: 'Reuse this owned credential; additional OAuth consent is requested if needed.' }, independent: { type: 'boolean', description: 'Obtain a fresh OAuth grant for this connection.' }, redirectUri: { type: 'string', description: "Redirect URI registered at the provider, if it is not Switchboard's (e.g. http://localhost:8080/callback). The result is then manual: complete it with POST /api/connect/{flow}/complete." },
               },
             },
-            { service: 'example', method: 'token', config: { token: '' } },
+            { service: 'github', method: 'token', config: { token: '' } },
           ),
         }),
       },
