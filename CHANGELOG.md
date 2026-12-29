@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.34.1](https://github.com/tader/switchboard/compare/v0.34.0...v0.34.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* open schema 40 databases after returning to classic plugins ([#174](https://github.com/tader/switchboard/issues/174)) ([013a248](https://github.com/tader/switchboard/commit/013a2484ff9c9f3e1a5e22e87ed9a1a004c31534))
+
 ## [0.34.0](https://github.com/tader/switchboard/compare/v0.33.1...v0.34.0) (2026-12-29)
 
 
