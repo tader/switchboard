@@ -289,7 +289,7 @@ function registerSession(socket: WebSocket, peerId: string, remote?: string, fea
   sessions.set(peerId, session);
   let sentCatalog = '';
   const send = (message: any) => { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ protocol: PROTOCOL, ...message })); };
-  const refresh = async () => {
+  const publishCatalogue = async () => {
     if (!session.remoteInstance || socket.readyState !== WebSocket.OPEN) return;
     const { sharedCatalogue } = await import('./peer-agent.ts');
     if (sessions.get(peerId) !== session) return;
@@ -297,6 +297,10 @@ function registerSession(socket: WebSocket, peerId: string, remote?: string, fea
     if (serialized === sentCatalog) return;
     sentCatalog = serialized; send({ type: 'catalog', version: String(now()), catalog });
   };
+  // Never leave stale permissions on an open socket after a failed refresh.
+  const refresh = () => publishCatalogue().catch(() => {
+    if (sessions.get(peerId) === session) closeSession(peerId, 1011, 'Catalogue unavailable');
+  });
   const unlisten = onConnectionChange(id => {
     for (const active of session.inFlight.values()) if (!id || active.connection === id) active.controller.abort();
     void refresh();
