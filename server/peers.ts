@@ -289,7 +289,7 @@ function registerSession(socket: WebSocket, peerId: string, remote?: string, fea
   sessions.set(peerId, session);
   let sentCatalog = '';
   const send = (message: any) => { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ protocol: PROTOCOL, ...message })); };
-  const publishCatalogue = async () => {
+  const refresh = async () => {
     if (!session.remoteInstance || socket.readyState !== WebSocket.OPEN) return;
     const { sharedCatalogue } = await import('./peer-agent.ts');
     if (sessions.get(peerId) !== session) return;
@@ -297,10 +297,6 @@ function registerSession(socket: WebSocket, peerId: string, remote?: string, fea
     if (serialized === sentCatalog) return;
     sentCatalog = serialized; send({ type: 'catalog', version: String(now()), catalog });
   };
-  // Never leave stale permissions on an open socket after a failed refresh.
-  const refresh = () => publishCatalogue().catch(() => {
-    if (sessions.get(peerId) === session) closeSession(peerId, 1011, 'Catalogue unavailable');
-  });
   const unlisten = onConnectionChange(id => {
     for (const active of session.inFlight.values()) if (!id || active.connection === id) active.controller.abort();
     void refresh();
@@ -459,7 +455,7 @@ export async function requestPeer<T>(peerId: string, userId: string, operation: 
   const remote = (payload as any)?.connection;
   if (typeof remote !== 'string') throw badRequest('A shared connection id is required');
   const descriptor = peerConnection(userId, peerId, remote);
-  if ((operation === 'credentials' || operation==='session') && (!descriptor.credentialProvider || descriptor.route.length !== 1)) throw new HttpError(403, 'Peer authentication source is unavailable');
+  if (operation === 'credentials' && (!descriptor.credentialProvider || descriptor.route.length !== 1)) throw new HttpError(403, 'Peer authentication source is unavailable');
   // A provider may recover from a stale error by refreshing or using a newly reconnected session.
   // Keep unavailable services and ordinary data calls blocked; credential grants were checked above.
   if (descriptor.status !== 'ok' && operation !== 'contracts' && !(operation === 'credentials' && descriptor.status === 'error')) throw new HttpError(503, 'The shared connection is unavailable on its peer');

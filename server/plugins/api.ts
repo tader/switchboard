@@ -11,150 +11,7 @@ export interface ContractRequirement {
   digests: string[];
 }
 
-type PairingMethod={id:string;label:string}
-type PairingRoute={path:string;query?:Record<string,string>}
-export interface ServerPairing {
-  account:string;publicFields:string[];registry:PairingRoute;probe:string;reference:string
-  device:PairingMethod & {start:PairingRoute;verification:string}
-  browser:PairingMethod & {start:PairingRoute;authorize:string;redirect:{client:string;code:string;callback:string;product:string}}
-  manual:PairingMethod;poll:string
-  tokenHeader:string;clientHeader:string;productHeader:string
-  response:{id:string;code:string;expires:string;token:string}
-  resources:{token:string;connections:string;url:string;name:string;kind:string;owned:string;relay:string;local:string}
-  suffixes:string[]
-}
-
-export interface IsolatedProfile {
-  service:string; name:string; id:string; label:string; description?:string
-  auth:'basic'|'bearer'|'oauth'; site?:'url'|'site'; subdomain?:true; chooseSite?:true; accountLabel?:true
-  login?:{authorizeUrl:string;tokenUrl:string;revokeUrl?:string;basic?:true;publicClient?:true;pkce?:false;scopes:string[];audience?:string;consent?:true}
-  checks:{path:string;query?:Record<string,string>;optional?:true}[]
-  reference?:{url:string;base?:string;augment?:true}
-  socket?:{path:string;field:string;greeting:string;reply:string;token:string;accepted:string;rejected:string;proxy?:true}
-  preview?:{path:string;field:string;limit:number}
-}
-
-export interface AuthAdapter {
-  base:string
-  tenant?:string
-  headers:string[]
-  config:string[]
-  credentials:string[]
-  requests:{url:string;methods:('GET'|'POST'|'PUT')[];query?:string[];headers?:string[];form?:true;cookies?:true;location?:true}[]
-  oauth?:{authorizeUrl:string;tokenUrl:string}
-  methods:{id:string;name:string;description?:string;redirect?:true;fields:{key:string;label:string;description?:string;
-    type?:'text'|'secret'|'select';required?:boolean;advanced?:boolean;default?:string;options?:{value:string;label:string}[]}[]}[]
-}
-
-export interface ApiContractPolicy {
-  storage?:true
-  operations:{name:string;access:string[];extended?:true;routes:{origin:string;path:string;methods:string[];headers?:string[];query?:string[];fixed?:Record<string,string>}[];
-    omit?:{backend:string;fields:string[]}[]}[]
-}
-export interface HostApi {
-  profiles?:{domain:string;serviceAccounts?:true}
-  preview?:{path:string;field:string;limit:number}
-  contracts?:ApiContractPolicy
-  identityPath?:string
-  serviceAccount?:{tokenUrl:string;access:{scope:string;readOnly?:true}[]}
-  identityOrigin?:string
-  absolutePaths?:true
-  personalToken?:true
-  uploadOrigin?:string
-  reference?:{url:string;format:'json'|'yaml'|'redoc'}
-  signIn?:{
-    authorizeUrl:string;tokenUrl:string;deviceUrl?:string;clientCredentials?:true;basic?:true
-    offlineConsent?:true;access?:{scope:string;readOnly?:true;level?:string;additional?:string[];writes?:{method:string;path:string}[]}[]
-    confidential?:true;pkce?:false;showDialog?:true;commaSeparated?:true;scopes:string[];defaults?:string[]
-  }
-}
-
-export type XmlPart = string | {type:'identifier'|'integer'|'date-dmy'}
-export type XmlNavigation = (XmlPart | {type:'repeat';min:number;max:number;parts:XmlPart[]})[]
-
-export type BrowserQuery={cookies:string[];path:string;probe:Record<string,string|number|boolean>;result:string}
-export type QueryFields=Record<string,string|number|boolean|{text:number}|{digits:true;prefix?:string;suffix?:string}>
-export interface BrowserOperation {
-  page:string; cookies:string[]; localStorage?:string[]; subject:string[];
-  identity:{path:string; id:string; label:string[]; reject?:{field:string; value:string}};
-  headers:{name:string; fields:string[]; path?:string}[];
-}
-export interface FormLogin {
-  origin:string
-  issuer:string
-  relay?:string
-  start:string
-  sessionCookie:string
-  sessionCheck:{path:string;cookiePath:string;extraCookies?:string[]}
-  verificationField:string
-  challenges:{kind:'username'|'password'|'code';fields:string[];path:string;formId?:string;required?:string[]}[]
-  returns:{fields:string[];service:string[];relay?:string[]}
-  continuation?:{success:string;location:string;fallback?:string}
-}
-
-export type IsolatedPermission =
-  | { type:'network.http'; formLogin?:FormLogin; rules:{ origin:string; webApi?:WebApi; webAccount?:WebAccount; pairing?:ServerPairing; profile?:IsolatedProfile; adapter?:AuthAdapter; adapterRoute?:"exact"|"prefix"; hostApi?:HostApi; headers?:string[]; incoming?:string[]; maxPosts?:number; queryBody?:QueryFields; viaBrowser?:{incomingPath?:string;singleItem?:{key:string;value:string}}; form?:true; xml?:true; navigation?:XmlNavigation; oauth?:{confidential?:true;identityPath:string;authorizeUrl:string;tokenUrl:string;clientId:string;scopes:string[]}; peerSession?:true; sessionFrom?:string; shareWith?:string; duplex?:true; handler?:string; bearer?:string; local?:boolean; path:string; methods:('GET'|'HEAD'|'POST'|'PUT'|'PATCH'|'DELETE')[]; query?:string[] }[] }
-  | { type:'network.connect'|'network.local'|'storage' }
-  | { type:'filesystem'; root:string; listing?:true; clientCreate?:true; clientModify?:true; contractOnly?:true; mode:'read'|'read-write' }
-  | { type:'secrets.read'; name:string }
-  | { type:'browser'; mode:'interactive'|'background'; start:string; complete?:string; oidc?:{issuer:string;clientIds:string[];secret:string}; sessionQuery?:BrowserQuery; operation?:BrowserOperation; passwordForm?:true; sessionCheck?:{path:string;cookiePath:string;extraCookies?:string[]}; sessionCookie?:string }
-  | { type:'program'; name:string; repository:string; actions:string[]; fixedCommand?:true; workflow?:{base:string}; authority?:{
-    provider:string; consumer:string; origin:string; identity:string; cookie:string;
-    tenantField:string; userField:string; botField:string;
-    client?:{
-      readPosts:string[]; authorize:string; token:string; read:string[]; write:string[];
-      readScopes:string[]; writeScopes:string[]; userSocket:string; appSocket:string;
-      appEvents:string; socketOrigin:string;
-    };
-  }; bridge?:{account?:true;gateway?:{suffix?:string;read:string[];write:string[]};pairing?:('qr'|'phone')[]}; background?:boolean };
-
-export interface IsolatedStore {
-  /** Read one to five keys in order from a single snapshot. Missing keys return null. */
-  getMany(keys: string[]): Promise<(string | null)[]>;
-  /** All operations commit together. A failed check rolls back the batch and returns false. */
-  batch(commands: Array<{op:'check'; key:string; value:string|null} | {op:'set'; key:string; value:string} | {op:'delete'; key:string}>): Promise<boolean>;
-  get(key:string): Promise<string|null>;
-  set(key:string,value:string): Promise<void|null>;
-  delete(key:string): Promise<void|null>;
-}
-
-export interface IsolatedContext {
-  stream():symbol;
-  upload():symbol;
-  call(dependency:string,operation:string,input:unknown):Promise<unknown>;
-  http: { fetch(url:string, options?:{method:string; body?:string; headers?:Record<string,string>}): Promise<Response> };
-  websocket: { receive(url:string): Promise<string> };
-  storage: Record<'persistent'|'private'|'cache',IsolatedStore>;
-  secrets: { read(name:string): Promise<string> };
-  filesystem: { read(root:string,name:string): Promise<string>; create(root:string,name:string,value:string): Promise<null> };
-  program: { start(name:string,action:string):Promise<null>; stop(name:string,action:string):Promise<null>; run(name:string,action:string): Promise<string> };
-}
-
-export interface IsolatedDirectory {
-  storageKey?: string;
-  clients?: { key:string; label:string; roleKey?:string }[];
-  clientRoles?: { key:string; label:string }[];
-}
-export type IsolatedRequest =
-  | { action:'local'; operation:string; input:Record<string,unknown>; storageKey:string; callerKey:string; callerRoleKey?:string; features:string[] }
-  | { action:'migrate'; storageKey:string; method:string; features:[] }
-  | { action:'initialize'; storageKey:string; features:[] }
-  | { action:'canDisconnect'; storageKey:string; features:string[] }
-  | { action:'describe'; features:string[] }
-  | { action:'connect'|'callback'; methodId:string; config:Record<string,unknown>; features:string[];
-      settings:{clientId?:string;offlineAccess?:boolean}; state?:string; callbackUrl?:string; pending?:unknown; params?:Record<string,string> }
-  | { action:'authorize'; methodId:string; method:string; url:string; config:Record<string,unknown>;
-      credentials:Record<string,unknown>; features:string[]; settings:{clientId?:string;offlineAccess?:boolean}; force:boolean }
-  | { action:'collect'; checkpoint?:string; features:string[] }
-  | { action:'contract'; operation:string; input:Record<string,unknown>; idempotencyKey?:string; features:string[] }
-  | (IsolatedDirectory & { action:'render'; view:string; query:ViewValues; features:string[] })
-  | (IsolatedDirectory & { action:'command'; view:string; command:string; input:ViewValues; intentId:string; features:string[] })
-  | { action:'helper'; operation:string; input:unknown; features:[] }
-  | { action:'request'; uploadLength?:number; features:string[]; method:string; path:string; query:[string,string][]; target?:string };
-
 export interface PluginManifest {
-  /** Presence selects the isolated entry protocol. Missing declarations require explicit unrestricted approval. */
-  permissions?: {version:1; tenant?:true; tenantPage?:true; required:IsolatedPermission[]; optional?: {feature:string; reason:string; grants:IsolatedPermission[]}[]};
   kind?: 'contract';
   /** Data-only contract requirements, separate from executable dependencies. */
   contractDependencies?: ContractRequirement[];
@@ -167,10 +24,6 @@ export interface PluginManifest {
   description?: string;
   /** Entry module relative to the plugin directory. Defaults to index.ts, then index.js. */
   main?: string;
-  /** Additional relative source files included in the isolated module directory. */
-  modules?: string[];
-  /** Static GET operation descriptions for an isolated service. */
-  apiReference?: 'openapi.json';
   /** Ids of plugins whose exports this plugin uses via ctx.require(). */
   dependencies?: string[];
   /** Optional npm semver ranges, keyed by an id declared in dependencies. */
@@ -184,12 +37,10 @@ export interface PluginManifest {
 export interface Field {
   key: string;
   label: string;
-  type?: 'text' | 'secret' | 'url' | 'textarea' | 'select' | 'boolean' | 'credential-source' | 'folder';
+  type?: 'text' | 'secret' | 'url' | 'textarea' | 'select' | 'boolean' | 'credential-source';
   description?: string;
   placeholder?: string;
   required?: boolean;
-  /** Access level covering all listed options for a new connection. */
-  fullAccessValue?: string;
   default?: string | boolean;
   /** Compatible format for a credential-source picker. */
   credentialFormat?: string;
@@ -421,7 +272,7 @@ export interface AuthMethod {
    * The named boolean Connect field must be explicitly acknowledged on this request. */
   ownerBootstrap?: { acknowledgementField: string };
   /** Opt in for a browser on the host. freshLocal requires local Connect with a new profile. */
-  browserProfile?: { freshLocal?: boolean; verifyReconnectAccount?: boolean; legacyPath?(connection: Connection): string | undefined; browserPath?: string; browserFamily?: 'chrome' | 'edge' };
+  browserProfile?: { freshLocal?: boolean; legacyPath?(connection: Connection): string | undefined; browserPath?: string; browserFamily?: 'chrome' | 'edge' };
   /** Release pending plugin resources when a connect flow is cancelled or expires. */
   cancel?(pending: any): void | Promise<void>;
   /** Sharing API access never implies sharing credentials. Providers require an explicit peer credential grant. */
@@ -597,7 +448,7 @@ export interface ServiceDefinition {
   contracts?: ContractDefinition;
   /** Omitted by existing plugins; defaults to HTTP. */
   kind?: ConnectionKind;
-  /** Globally unique service identifier. */
+  /** Globally unique, e.g. "gmail". */
   id: string;
   name: string;
   description?: string;
@@ -781,49 +632,3 @@ export interface FilesystemRoot {
   limits: { inlineBytes: number; chunkBytes: number; maxObjectBytes: string };
 }
 export interface FilesystemUpload { transferId: string; state: 'staging' | 'committed' | 'aborted'; nextOffset: string; chunkBytes: number; expiresAt: string }
-
-
-export interface WebAccount {
-  audiences?:{backend:string;origin:string;scopes:string[]}[]
-  format:string
-  issuer:string
-  tokenPath:string
-  capturePaths:string[]
-  clients:{id:string;origins:string[]}[]
-  tenantClaim:string
-  subjectClaim:string
-  identity:{id:string; labels:string[]; query?:string}
-  scopes:string[]
-}
-
-
-export interface WebApiRoute {
-  exact?:true; prefixes:string[]; access?:string[]; read:string[]; write:string[]; send?:string[]; sendPaths?:string[]
-}
-type TransferPattern=(string|{prefix?:string;suffix?:string;owner?:true})[]
-type RelayRequest={path:string;method:'GET'|'POST'|'PUT'|'PATCH'|'DELETE'}
-export interface WebApi {
-  relay?:{
-    client:string;write:string;readPost:string[]
-    exchange:{origin:string;path:string;audience:string;header:string;value:string;result:string[];lifetime:string[]
-      subject:string;subjectPrefix:string;zone:string;server:string[];domain:string;credential:'authentication'|'authorization';prefix:string}
-    routes:(RelayRequest & {origin?:string;audience?:string;readPost?:true;query?:string[];fixed?:Record<string,string>
-      when?:string[];selfPrefix?:string;invoke?:RelayRequest[]})[]
-  }
-  mapper?:{
-    routes:{path:TransferPattern;action:'read'|'download'|'replace'|'create';fixed?:Record<string,string>;query?:string[]}[]
-    write:string[];redirects?:string[]
-    owner?:{path:string[];query:Record<string,string>;field:string;except:string[]}
-  }
-  download?:{service:string;label:string;request:TransferPattern;target:TransferPattern;redirects:string[];reference:string}
-  contracts?:ApiContractPolicy
-  service:string; backend:string; account:WebAccount; identityPath:string; identityScope:string
-  app?:{owner:string; authorizePath:string; devicePath:string; verification:string[]; tenant:string; scopes:string[]; products:string[]}
-  access:{value:string; label:string; scopes:string[]}[]
-  custom?:{oauth:string[]; linked:string[]}
-  implications:Record<string,string[]>
-  preview?:{path:string;field:string;maxBytes:number}
-  routes:WebApiRoute[]
-  fallback?:{backend:string; origin:string; path:string; scopes:string[]; routes:WebApiRoute[]}
-  reference?:string; alternatives?:string[]; headers?:string[]
-}

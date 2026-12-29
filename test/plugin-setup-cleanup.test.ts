@@ -1,4 +1,3 @@
-import { approveFixtures } from './support/approve-fixtures.ts';
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -58,7 +57,6 @@ test('a timed-out setup disposes its eventual instance without disposing a newer
   plugin('late', 'late');
   t.mock.timers.enable({ apis: ['setTimeout'] });
   try {
-    await approveFixtures();
     const loading = plugins.start();
     await entered;
     const oldPort = state.ports['late-late'];
@@ -69,7 +67,6 @@ test('a timed-out setup disposes its eventual instance without disposing a newer
     assert.match(plugins.get('late').error!, /setup timed out/);
     assert.equal(state.disposed['late-late'], undefined);
     plugin('late', 'active');
-    await approveFixtures();
     await plugins.reload(['late']);
     assert.equal(plugins.get('late').status, 'active');
     release();
@@ -86,7 +83,6 @@ test('a timed-out setup disposes its eventual instance without disposing a newer
 });
 test('service validation failure disposes the candidate and closes its listener', async () => {
   plugin('invalid', 'invalid');
-  await approveFixtures();
   await plugins.reload(['invalid']);
   assert.equal(plugins.get('invalid').status, 'error');
   assert.equal(state.disposed['invalid-invalid'], 1);

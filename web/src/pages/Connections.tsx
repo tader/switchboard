@@ -9,7 +9,7 @@ import { BookOpen, Code2, ExternalLink, FileKey, History, KeyRound, Laptop, Layo
 import { ConnectionSharing } from '../components/ConnectionSharing';
 import { api, sessionScope, type BrowserProfile, type Connection, type FlowResult, type PendingFlowResult, type Service } from '../api';
 import { useSession } from '../auth';
-import { FieldsForm, connectionValues } from '../components/forms';
+import { FieldsForm, initialValues } from '../components/forms';
 import {
   focusPageHeading, ErrorReportAction, Alert, Avatar, Badge, Button, Card, CopyField, Dialog, Empty, FormField, IconButton, Input, Menu, PageHeader, Select, ServiceIcon, Spinner, Table, useConfirm, useToast,
 } from '../components/ui';
@@ -29,7 +29,7 @@ export function Connections() {
   const [params, setParams] = useSearchParams();
   const connections = useResource(() => api<Connection[]>('/connections'));
   const services = useResource(() => api<Service[]>('/services'));
-  const [connect, setConnect] = useState<{ service?: Service; connection?: Connection; changeMethod?: boolean; independent?: boolean; retryError?: object } | null>(null);
+  const [connect, setConnect] = useState<{ service?: Service; connection?: Connection; independent?: boolean; retryError?: object } | null>(null);
   const [sharing, setSharing] = useState<Connection | null>(null);
   const [rename, setRename] = useState<Connection | null>(null);
   const [profileConnection, setProfileConnection] = useState<Connection | null>(null);
@@ -139,13 +139,12 @@ export function Connections() {
     { label: 'Share with peers', icon: <Server />, onSelect: () => setSharing(c) },
     { label: 'Browser profile', icon: <Laptop />, onSelect: () => setProfileConnection(c), hidden: c.readOnly || !c.browserProfile },
     { label: c.peer ? 'Rename locally' : 'Rename', icon: <Pencil />, onSelect: () => setRename(c), hidden: c.readOnly && !c.peer },
-    { label: 'Change sign-in method', icon: <RefreshCw />, onSelect: () => setConnect({ service, connection: c, changeMethod:true }), hidden: c.needsLocalMigration || c.readOnly || !service?.methods.some(m=>m.id !== c.methodId && !m.unavailable) },
-    { label: c.credential?.kind === 'static' ? 'Rotate shared credential' : 'Reconnect', icon: <RefreshCw />, onSelect: () => c.credential?.kind === 'static' ? navigate(`/credentials?credential=${c.credential.id}`) : setConnect({ service, connection: c }), hidden: c.needsLocalMigration || !service || c.readOnly },
+    { label: c.credential?.kind === 'static' ? 'Rotate shared credential' : 'Reconnect', icon: <RefreshCw />, onSelect: () => c.credential?.kind === 'static' ? navigate(`/credentials?credential=${c.credential.id}`) : setConnect({ service, connection: c }), hidden: !service || c.readOnly },
     { label: 'Reconnect on owning Switchboard', icon: <RefreshCw />, onSelect: () => setPeerSignIn(c), hidden: !c.peer },
     { label: 'Manage credentials', icon: <KeyRound />, onSelect: () => navigate(`/credentials?connection=${c.id}`), hidden: c.readOnly || !c.reusable },
     { label: 'Make independent', icon: <KeyRound />, onSelect: async () => { if (c.credential?.kind === 'oauth') setConnect({ service, connection: c, independent: true }); else { try { await api(`/connections/${c.id}/credential/independent`, { body: {} }); connections.reload(); } catch (e: any) { toast(e, 'error', 'Connections', e, undefined, `service:${c.serviceId}`); } } }, hidden: !c.credential || c.readOnly },
     'separator',
-    { label: c.peer ? 'Remove local connection' : 'Disconnect', icon: <Trash2 />, onSelect: () => remove(c), danger: true, hidden: c.needsLocalMigration || (c.readOnly && !c.canRemove) },
+    { label: c.peer ? 'Remove local connection' : 'Disconnect', icon: <Trash2 />, onSelect: () => remove(c), danger: true, hidden: c.readOnly && !c.canRemove },
   ]} />;
 
   const hasPeers = connections.data?.some(c => c.peer) ?? false;
@@ -223,7 +222,7 @@ export function Connections() {
                   <ConnectionPolicyStatus connection={c} service={service} unavailable={!!connections.error} />
                   {c.account?.label && c.account.label !== c.name && <div className="mt-0.5 truncate text-xs text-zinc-500" title={c.account.label}>{c.account.label}</div>}
                   {c.peer && <div className="mt-1 flex min-w-0 items-center gap-1.5 text-xs text-zinc-500 lg:hidden" title={`Peer: ${location}`}><Laptop className="size-3 shrink-0" aria-hidden="true" /><span className="truncate">{location}</span></div>}
-                  {c.status !== 'ok' && c.statusMessage && <div className={cx('mt-0.5 text-xs text-rose-600 dark:text-rose-400', !c.needsLocalMigration && 'truncate')} title={c.statusMessage}>{c.statusMessage}</div>}
+                  {c.status !== 'ok' && c.statusMessage && <div className="mt-0.5 truncate text-xs text-rose-600 dark:text-rose-400" title={c.statusMessage}>{c.statusMessage}</div>}
                   {reconnectButton(c, service, 'mt-1')}
                 </td>
                 {hasPeers && <td className="hidden lg:table-cell"><div className="flex min-w-0 items-center gap-2 text-xs text-zinc-500" title={c.peer ? `Peer: ${location}${c.peer.online ? '' : ' (offline)'}` : location}><LocationIcon className="size-3.5 shrink-0" aria-hidden="true" /><span className="truncate">{location}</span></div></td>}
@@ -261,7 +260,7 @@ export function Connections() {
                       <span className="truncate">{c.peer?.name ?? 'Local'}</span>
                     </span>
                     <span aria-hidden="true">·</span>
-                    <span className={c.needsLocalMigration ? 'whitespace-normal' : 'truncate'} title={c.status === 'ok' ? `${c.methodName} · ${c.lastUsedAt ? `Used ${ago(c.lastUsedAt).toLowerCase()}` : 'Not used yet'}` : c.statusMessage ?? undefined}>{c.status === 'ok' ? `${c.methodName} · ${c.lastUsedAt ? `Used ${ago(c.lastUsedAt).toLowerCase()}` : 'Not used yet'}` : <span className="text-rose-600 dark:text-rose-400">{c.statusMessage}</span>}</span>
+                    <span className="truncate" title={c.status === 'ok' ? `${c.methodName} · ${c.lastUsedAt ? `Used ${ago(c.lastUsedAt).toLowerCase()}` : 'Not used yet'}` : c.statusMessage ?? undefined}>{c.status === 'ok' ? `${c.methodName} · ${c.lastUsedAt ? `Used ${ago(c.lastUsedAt).toLowerCase()}` : 'Not used yet'}` : <span className="text-rose-600 dark:text-rose-400">{c.statusMessage}</span>}</span>
                   </div>
                 </div>
                 {reconnectButton(c, service)}
@@ -358,7 +357,7 @@ type Step =
 
 export function ConnectDialog({
   open, onClose, services, initial, onConnected,
-}: { open: boolean; onClose: () => void; services: Service[]; initial: { service?: Service; connection?: Connection; changeMethod?: boolean; independent?: boolean; credentialId?: string; retryError?: object }; onConnected: (c: Connection) => void }) {
+}: { open: boolean; onClose: () => void; services: Service[]; initial: { service?: Service; connection?: Connection; independent?: boolean; credentialId?: string; retryError?: object }; onConnected: (c: Connection) => void }) {
   const { info } = useSession();
   const [step, setStep] = useState<Step>({ kind: 'pick' });
   const [service, setService] = useState<Service | undefined>();
@@ -387,7 +386,7 @@ export function ConnectDialog({
     setService(s);
     const m = s.methods.find((x) => x.id === preferMethod) ?? s.methods.find((x) => !x.unavailable) ?? s.methods[0];
     setMethodId(m.id);
-    setValues({ ...connectionValues(m.fields, config), __redirectUri: m.id === initial.connection?.methodId ? initial.connection?.redirectUri ?? '' : '' });
+    setValues({ ...initialValues(m.fields, config), __redirectUri: m.id === initial.connection?.methodId ? initial.connection?.redirectUri ?? '' : '' });
     setError(''); setSignIn(undefined);
     setStep({ kind: 'form' });
   };
@@ -428,7 +427,6 @@ export function ConnectDialog({
   useEffect(() => { if (open) { setBrowserProfileId(''); setBrowserProfileName(''); api<BrowserProfile[]>('/browser-profiles').then(setProfiles).catch(() => setProfiles([])); } }, [open]);
   const method = service?.methods.find((m) => m.id === methodId);
 
-  const switching = !!reconnecting && !!method && method.id !== reconnecting.methodId;
   const usesDeviceCode = !!method?.deviceVerification;
   const account = reconnecting?.account?.label;
   const needsAuthorization = !credentialChoice || credentialChoice.needsConsent || credentialChoice.status !== 'ok';
@@ -443,7 +441,7 @@ export function ConnectDialog({
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!service || !method || starting.current || (initial.changeMethod && !switching)) return;
+    if (!service || !method || starting.current) return;
     starting.current = true;
     const currentAttempt = ++attempt.current;
     let navigating = false;
@@ -452,7 +450,7 @@ export function ConnectDialog({
     setError('');
     const { __name, __redirectUri, ...config } = values;
     try {
-      let credentialId = switching ? undefined : initial.credentialId ?? (credentialChoice?.kind === 'credential' ? credentialChoice.id : undefined);
+      let credentialId = initial.credentialId ?? (credentialChoice?.kind === 'credential' ? credentialChoice.id : undefined);
       if (credentialChoice?.kind === 'connection') {
         const source = await api<{ id: string }>('/credentials', { body: { connection: credentialChoice.id, name: `${credentialChoice.name} credentials` } });
         if (attempt.current !== currentAttempt) return;
@@ -558,7 +556,7 @@ export function ConnectDialog({
         ) : (
           <span className="flex items-center gap-2.5 [overflow-wrap:anywhere]">
             {service && <ServiceIcon icon={service.icon} name={service.name} size="sm" />}
-            {initial.changeMethod ? 'Change sign-in method' : reconnecting ? `Reconnect ${reconnecting.account?.label ?? reconnecting.name}` : `Connect ${service?.name}`}
+            {reconnecting ? `Reconnect ${reconnecting.account?.label ?? reconnecting.name}` : `Connect ${service?.name}`}
           </span>
         )
       }
@@ -580,7 +578,6 @@ export function ConnectDialog({
 
       {step.kind === 'form' && service && (
         <form onSubmit={submit} className="space-y-5">
-          {switching && <p className="text-sm">Sign in again with the same account. This keeps the connection name and replaces its sign-in details only after success. Linked connections may need to reconnect.{reconnecting.credential && ' Other connections keep their shared credential.'}</p>}
           {service.methods.length > 1 && (
             <div role="radiogroup" aria-label="Sign-in method" className="grid gap-2" onKeyDown={e => {
               const direction = ['ArrowDown', 'ArrowRight'].includes(e.key) ? 1 : ['ArrowUp', 'ArrowLeft'].includes(e.key) ? -1 : 0;
@@ -605,7 +602,7 @@ export function ConnectDialog({
                     setMethodId(m.id);
                     setCredentialChoice(null);
                     setRetry('');
-                    setValues({ ...connectionValues(m.fields, m.id === reconnecting?.methodId ? reconnecting.config : undefined), ...(reconnecting?.config.origin && m.fields.some(f=>f.key==='origin' && f.type==='text') ? {origin:reconnecting.config.origin} : {}), __redirectUri: m.id === reconnecting?.methodId ? reconnecting.redirectUri ?? '' : '' });
+                    setValues({ ...initialValues(m.fields, m.id === reconnecting?.methodId ? reconnecting.config : undefined), __redirectUri: m.id === reconnecting?.methodId ? reconnecting.redirectUri ?? '' : '' });
                     setError('');
                   }}
                   className={cx(
@@ -625,7 +622,7 @@ export function ConnectDialog({
                     {m.id === methodId && <span className="size-1.5 rounded-full bg-white" />}
                   </span>
                   <span className="min-w-0">
-                    <span className="block text-[13px] font-medium">{m.name}{initial.changeMethod && m.id === reconnecting?.methodId && ' · Current'}</span>
+                    <span className="block text-[13px] font-medium">{m.name}</span>
                     {(m.unavailable || m.description) && <span className="block text-xs text-zinc-500 dark:text-zinc-400">{m.unavailable ?? m.description}</span>}
                   </span>
                 </button>
@@ -651,7 +648,7 @@ export function ConnectDialog({
               ))}
             </div>
           )}
-          {method?.browserProfile && (switching ? <p className="text-sm">A new independent browser profile will be used.</p> : reconnecting ? <p className="text-[13px] text-zinc-600 dark:text-zinc-300">Reconnect uses the original Switchboard-managed profile, <b>{reconnecting.browserProfile?.name || reconnecting.browserProfile?.connections.map(c => c.name).join(', ') || 'this connection'}</b>.</p> : <div className="space-y-3">
+          {method?.browserProfile && (reconnecting ? <p className="text-[13px] text-zinc-600 dark:text-zinc-300">Reconnect uses the original Switchboard-managed profile, <b>{reconnecting.browserProfile?.name || reconnecting.browserProfile?.connections.map(c => c.name).join(', ') || 'this connection'}</b>.</p> : <div className="space-y-3">
             <FormField label="Switchboard-managed browser profile" htmlFor="browser-profile" description="Profiles keep saved sign-ins on this device and belong only to you.">
               <Select id="browser-profile" value={browserProfileId} onChange={e => { setBrowserProfileId(e.target.value); setBrowserProfileName(profiles.find(p => p.id === e.target.value)?.name ?? ''); }}>
                 <option value="">New independent profile</option>
@@ -663,11 +660,11 @@ export function ConnectDialog({
               <FormField label="Profile name (optional)" htmlFor="browser-profile-name"><Input id="browser-profile-name" value={browserProfileName} maxLength={100} placeholder="Work" onChange={e => setBrowserProfileName(e.target.value)} /></FormField>
             </>}
           </div>)}
-          {!switching && (reconnecting?.credential || initial.credentialId || credentialChoice?.needsConsent) && !initial.independent && <Alert tone="amber">Changes update the shared credential used by: {affected.join(', ') || reconnecting?.credential?.name || credentialChoice?.name || 'the selected credential'}.</Alert>}
+          {(reconnecting?.credential || initial.credentialId || credentialChoice?.needsConsent) && !initial.independent && <Alert tone="amber">Changes update the shared credential used by: {affected.join(', ') || reconnecting?.credential?.name || credentialChoice?.name || 'the selected credential'}.</Alert>}
           {initial.independent && <Alert tone="amber">A fresh authorization makes this connection independent. The shared credential remains available to the other connections.</Alert>}
-          {!switching && method?.reusable && !reconnecting?.credential && !initial.credentialId && <CredentialPicker connection={reconnecting?.id} service={service.id} method={method.id} config={values} value={credentialChoice} onChange={setCredentialChoice} />}
+          {method?.reusable && !reconnecting?.credential && !initial.credentialId && <CredentialPicker connection={reconnecting?.id} service={service.id} method={method.id} config={values} value={credentialChoice} onChange={setCredentialChoice} />}
           {credentialChoice && <p className="text-xs text-zinc-500">Use {credentialChoice.name} to authenticate to {String(values.site ?? values.baseUrl ?? service.name)}.{credentialChoice.needsConsent ? ' The provider will ask for additional permissions.' : ''}</p>}
-          {method && fields.length > 0 && <FieldsForm key={method.id} fieldSource={{ serviceId: service.id, methodId: method.id }} fields={credentialChoice ? fields.filter(field => field.type !== 'secret' && field.key !== 'username') : fields} values={values} onChange={setValues} idPrefix={`${service.id}-${method.id}`} />}
+          {method && fields.length > 0 && <FieldsForm key={method.id} fields={credentialChoice ? fields.filter(field => field.type !== 'secret' && field.key !== 'username') : fields} values={values} onChange={setValues} idPrefix={`${service.id}-${method.id}`} />}
           {error && <Alert site={signIn?.site ?? 'start'} failure={signIn?.failure ?? error}>{typeof error === 'string' ? error : undefined}</Alert>}
           <div className="flex items-center justify-between gap-2 pt-1">
             {!initial.service ? (
@@ -677,8 +674,8 @@ export function ConnectDialog({
             ) : (
               <span />
             )}
-            <Button type="submit" variant="primary" loading={busy} disabled={!method || !!method.unavailable || (initial.changeMethod && !switching)}>
-              {busy ? 'Starting sign-in…' : retry || (switching ? 'Switch method' : 'Continue')}
+            <Button type="submit" variant="primary" loading={busy} disabled={!method || !!method.unavailable}>
+              {busy ? 'Starting sign-in…' : retry || 'Continue'}
             </Button>
           </div>
         </form>
@@ -929,6 +926,7 @@ function ScriptsDialog({ connection: c, onClose }: { connection: Connection | nu
     </div>
   </Dialog>;
   const proxy = `${info.publicUrl}/proxy/${c.name}`;
+  const examplePath = c.serviceId === 'gmail' ? '/gmail/v1/users/me/profile' : c.serviceId === 'github' ? '/user' : '/';
   return (
     <Dialog open onClose={onClose} title="Use from scripts" description={`${c.account?.label ?? c.name} · ${c.serviceName}`} size="lg">
       <div className="space-y-5 text-[13px]">
@@ -939,8 +937,7 @@ function ScriptsDialog({ connection: c, onClose }: { connection: Connection | nu
             credentials server-side. Stored provider credentials are never returned to clients.
           </p>
           <CopyField value={proxy} />
-          <p>Set <code>API_PATH</code> to a GET endpoint without the leading slash.</p>
-          <CopyField multiline value={`curl -H "Authorization: Bearer $SWITCHBOARD_TOKEN" \\\n  "${proxy}/$API_PATH"`} />
+          <CopyField multiline value={`curl -H "Authorization: Bearer $SWITCHBOARD_TOKEN" \\\n  ${proxy}${examplePath}`} />
         </section>
         <p className="text-zinc-500 dark:text-zinc-400">
           Need a token?{' '}

@@ -1,6 +1,3 @@
-import type { Upload } from './plugins/sandbox/upload.ts';
-import { linkedSession, renewLinkedSession } from './plugins/sandbox/session-link.ts';
-import { localDispatch } from './plugins/sandbox/instance.ts';
 import { checkResponseTransport, canStream } from './public-transport.ts';
 import { observeOutput, type OutputSecret } from './activity-output.ts';
 import { authenticationFailed, authenticationRecovered } from './attention.ts';
@@ -148,7 +145,7 @@ function describeSent(method: string, before: { url: URL; headers: Headers }, af
   return { method, url: url.toString(), headers, authQuery, body: body ?? undefined, retried };
 }
 
-export async function execute(user: User, connectionRef: string, input: CallInput, signal?: AbortSignal, caller?: Caller, beforeSend?: () => void, binding?: string, upload?: Upload): Promise<Executed> {
+export async function execute(user: User, connectionRef: string, input: CallInput, signal?: AbortSignal, caller?: Caller, beforeSend?: () => void, binding?: string): Promise<Executed> {
   const method = (input.method || 'GET').toUpperCase();
   if (!/^[A-Z]+$/.test(method)) throw badRequest('Invalid HTTP method');
   const remoteRow = getConnectionRow(user.id, connectionRef);
@@ -166,9 +163,6 @@ export async function execute(user: User, connectionRef: string, input: CallInpu
     };
     beforeSend();
   }
-  if (upload && (remoteRow.peer_id || caller?.source !== 'proxy' || caller.peerId || !canStream() || input.body != null)) {
-    throw badRequest('Streaming uploads require direct proxy access');
-  }
   if (remoteRow.peer_id) {
     const result = await executeRemote(user, remoteRow, input, method, signal, caller, beforeSend, bound);
     if (bound) beforeSend?.();
@@ -177,11 +171,10 @@ export async function execute(user: User, connectionRef: string, input: CallInpu
   }
   const loaded = loadConnection(user.id, connectionRef);
   const { conn } = loaded;
-  if (upload && !localDispatch.has(loaded.service)) throw badRequest('Streaming uploads require an isolated service');
   const started = Date.now();
   try {
     const mode = bound ? (['GET', 'HEAD'].includes(method) ? 'read' : 'command') : undefined;
-    const ex = await executeLoaded(loaded, user, input, method, signal, beforeSend, mode, !bound && caller?.source === 'proxy' && !caller.peerId && canStream(), upload);
+    const ex = await executeLoaded(loaded, user, input, method, signal, beforeSend, mode);
     if (bound) beforeSend?.();
     await checkResponseTransport(ex.response);
     if (caller) {
@@ -195,7 +188,7 @@ export async function execute(user: User, connectionRef: string, input: CallInpu
         url: ex.sent.url,
         status: ex.response.status,
         durationMs: ex.durationMs,
-        requestSize: upload ? upload.length : ex.sent.body ? Buffer.byteLength(ex.sent.body as any) : 0,
+        requestSize: ex.sent.body ? Buffer.byteLength(ex.sent.body as any) : 0,
         responseSize: length ? Number(length) : null,
         responseType: ex.response.headers.get('content-type'),
         retried: ex.sent.retried,
@@ -206,12 +199,7 @@ export async function execute(user: User, connectionRef: string, input: CallInpu
     if (ex.auditId && !caller?.peerId && caller?.source !== 'plugin' && !one('SELECT peer_shadow FROM users WHERE id = ?', user.id)?.peer_shadow) {
       try {
         const secrets = captureSecrets.get(ex.response);
-        const rules=localDispatch.has(loaded.service) ? loaded.service.outputPreviews : undefined;
-        if (secrets && rules?.length) {
-          const projection=rules.find(rule=>rule.method===method && rule.origin+rule.path===ex.url.href &&
-            rule.authMethods.includes(conn.methodId));
-          if (projection) ex.response=observeOutput(ex.response,ex.auditId,user.id,secrets,projection);
-        } else if (secrets) ex.response = observeOutput(ex.response, ex.auditId, user.id, secrets);
+        if (secrets) ex.response = observeOutput(ex.response, ex.auditId, user.id, secrets);
       } catch { console.warn('Activity output capture omitted: could not initialize capture'); }
     }
     return ex;
@@ -302,7 +290,7 @@ export async function boundRequest(user: User, id: string, input: CallInput, sig
   return result.response;
 }
 
-async function executeLoaded(loaded: ReturnType<typeof loadConnection>, user: User, input: CallInput, method: string, signal?: AbortSignal, beforeSend?: () => void, boundMode?: 'read' | 'command', streaming = false, upload?: Upload): Promise<Executed> {
+async function executeLoaded(loaded: ReturnType<typeof loadConnection>, user: User, input: CallInput, method: string, signal?: AbortSignal, beforeSend?: () => void, boundMode?: 'read' | 'command'): Promise<Executed> {
   const { conn, service, method: auth } = loaded;
   const recovered = trackConnectionHealth(conn.id);
   const url = buildUrl(service, conn, input);
@@ -329,7 +317,6 @@ async function executeLoaded(loaded: ReturnType<typeof loadConnection>, user: Us
 
   const attempt = async (force: boolean) => {
     const req = { method, url: new URL(url), headers: new Headers(baseHeaders) };
-    let authorized = conn;
     const before = { url: new URL(url), headers: new Headers(baseHeaders) };
     await withLock(conn.id, async () => {
       beforeSend?.();
@@ -341,7 +328,6 @@ async function executeLoaded(loaded: ReturnType<typeof loadConnection>, user: Us
         if (boundMode) beforeSend?.();
         authenticationRecovered(conn.id);
         if (result && result.credentials !== undefined) saveCredentials(conn.id, result.credentials);
-        authorized = result && result.credentials !== undefined ? {...fresh,credentials:result.credentials} : fresh;
       } catch (e: any) {
         beforeSend?.();
         authenticationFailed(conn.id, e);
@@ -362,33 +348,13 @@ async function executeLoaded(loaded: ReturnType<typeof loadConnection>, user: Us
     const started = performance.now();
     let response: Response;
     try {
-      const isolated = localDispatch.get(service);
-      if (isolated && authorized.config.browserConnection && !authorized.config.browserPeer) {
-        await withLock(authorized.config.browserConnection,async()=>{
-          beforeSend?.()
-          await renewLinkedSession(user.id,service,authorized,loadConnection,method,
-            signal ?? AbortSignal.timeout(30_000),saveCredentials)
-        })
-        beforeSend?.()
-      }
-      const linked = isolated && (authorized.config.browserPeer
-        ? await (await import('./plugins/sandbox/peer-session.ts')).remoteSession(user.id,service,authorized,method,signal??AbortSignal.timeout(120000))
-        : linkedSession(user.id, service, authorized, loadConnection));
-      try {
-        if (linked?.cookie) for (const pair of linked.cookie.split('; ')) attemptSecrets.push({value:pair.slice(pair.indexOf('=')+1),kind:'secret'});
-        response = isolated ? await isolated(req.url, method, signal, {
-          headers:req.headers, streaming, upload, linked, methodId:authorized.methodId, user:user.id, connection:conn.id, origin:authorized.config.origin,
-          session:authorized.credentials?.session, values:authorized.config, body,
-          sharedToken:auth.reusable?.format==='isolated/bearer/v1' ? authorized.credentials.token :
-            auth.reusable?.format==='isolated/oauth/v1' ? req.headers.get('authorization')?.match(/^Bearer (.+)$/)?.[1] : undefined,
-        }) : await fetch(req.url, {
-          method,
-          headers: req.headers,
-          body: body as any,
-          redirect: 'manual',
-          signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(120_000)]) : AbortSignal.timeout(120_000),
-        });
-      } finally { linked?.close?.(); }
+      response = await fetch(req.url, {
+        method,
+        headers: req.headers,
+        body: body as any,
+        redirect: 'manual',
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(120_000)]) : AbortSignal.timeout(120_000),
+      });
     } catch (e: any) {
       if (e?.cause instanceof HttpError && e.cause.status === 503) throw e.cause;
       throw new HttpError(502, `Request to ${req.url.host} failed: ${e?.cause?.message ?? e?.message ?? e}`);
@@ -411,7 +377,7 @@ async function executeLoaded(loaded: ReturnType<typeof loadConnection>, user: Us
   };
 
   let result: Executed = await attempt(false);
-  if (!upload && boundMode !== 'command' && result.response.status === 401) {
+  if (boundMode !== 'command' && result.response.status === 401) {
     await result.response.body?.cancel();
     result = await attempt(true);
   }

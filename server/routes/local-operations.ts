@@ -1,5 +1,3 @@
-import { localOperations } from '../plugins/sandbox/local.ts';
-import { loadConnection } from '../connections.ts';
 import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import type { Env } from '../auth.ts';
@@ -18,8 +16,7 @@ const limit = 256 * 1024;
 type Reply = LocalResult | { status: 502 | 504; code: string };
 
 export function localCatalog(serviceId: string) {
-  const service = plugins.service(serviceId);
-  return service && (localOperations.get(service) ?? service.localOperations)?.map(({ id, summary, readOnly, inputSchema, outputSchema }) => ({
+  return plugins.service(serviceId)?.localOperations?.map(({ id, summary, readOnly, inputSchema, outputSchema }) => ({
     operationId: id,
     summary,
     readOnly,
@@ -49,7 +46,7 @@ export async function executeLocal(c: Context<Env>, id: string, operation: unkno
   if (!row) return unavailable;
   const registration = plugins.services.get(row.service_id);
   if (!registration) return unavailable;
-  const op = (localOperations.get(registration.service) ?? registration.service.localOperations)?.find((x) => x.id === operation);
+  const op = registration.service.localOperations?.find((x) => x.id === operation);
   if (!op) return unavailable;
   const started = Date.now(),
     user = c.get('user'),
@@ -82,9 +79,7 @@ export async function executeLocal(c: Context<Env>, id: string, operation: unkno
         throw new AccessChanged();
     }
     checkAccess();
-    const { conn } = loadConnection(user.id, id);
-    if (conn.id !== id || conn.bindingRevision !== row.binding_revision) throw new AccessChanged();
-    const validate = 'input' in op ? op : localValidator(op);
+    const validate = localValidator(op);
     if (Buffer.byteLength(JSON.stringify(input) ?? '') > limit || !validate.input(input)) {
       status = 400;
       return invalid;
@@ -94,7 +89,7 @@ export async function executeLocal(c: Context<Env>, id: string, operation: unkno
     );
     const value = await Promise.race([
       interrupted,
-      op.run(input as Record<string, unknown>, { user:user.id, conn, storageKey, callerKey, callerRoleKey, checkAccess, signal }),
+      op.run(input as Record<string, unknown>, { storageKey, callerKey, callerRoleKey, checkAccess, signal }),
     ]);
     checkAccess();
     const raw = JSON.stringify(value);

@@ -1,4 +1,3 @@
-import { approveFixtures } from './support/approve-fixtures.ts';
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -96,7 +95,6 @@ upstream.on('upgrade', (req, socket, head) => {
 before(async () => {
   fs.mkdirSync(path.join(dir, 'plugins'), { recursive: true });
   fs.cpSync(path.join(import.meta.dirname, 'fixtures/websocket-plugin'), path.join(dir, 'plugins/websocket-test'), { recursive: true });
-  await approveFixtures();
   await plugins.start();
   await new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', resolve));
   base = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`;

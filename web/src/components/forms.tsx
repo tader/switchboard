@@ -1,4 +1,3 @@
-import { FolderInput, type FolderFieldSource } from './FolderInput';
 import { useEffect, useState } from 'react';
 import { ChevronRight, X } from 'lucide-react';
 import { api } from '../api';
@@ -14,27 +13,6 @@ export function initialValues(fields: Field[], current: Record<string, any> = {}
     else v[f.key] = f.type === 'boolean' ? false : '';
   }
   return v;
-}
-
-// Only permission switches belong here. Settings such as device replacement and PKCE keep their own defaults.
-export function connectionPermission(f:Field) {
-  if (f.type === 'select') return !!f.fullAccessValue && !!f.options?.some(o=>o.value===f.fullAccessValue);
-  return f.type === 'boolean' && /^(?:(?:feature|share|list|create|modify|watch|relay)_.+|acceptBrowserNetwork|acceptForm|renewForm|acceptProgram|allowBrowser|background|events|consent|aliases)$/.test(f.key);
-}
-
-export function connectionValues(fields:Field[], current?:Record<string,any>) {
-  const values = initialValues(fields,current);
-  const relays = fields.filter(f => connectionPermission(f) && f.key.startsWith('relay_'));
-  for (const f of fields) {
-    if (!connectionPermission(f) || current?.[f.key] !== undefined) continue;
-    if (f.type === 'select') {
-      if (!current) values[f.key] = f.fullAccessValue;
-      continue;
-    }
-    if (f.key.startsWith('relay_') && relays.length > 1) continue;
-    if (!current || ['acceptBrowserNetwork','allowBrowser','acceptForm','acceptProgram','consent'].includes(f.key)) values[f.key] = true;
-  }
-  return values;
 }
 
 function AuthenticationSource({ id, format, value, required, onChange }: { id: string; format: string; value: string; required?: boolean; onChange(value: string): void }) {
@@ -54,11 +32,10 @@ function AuthenticationSource({ id, format, value, required, onChange }: { id: s
  * they are shown empty, and left empty they keep that value.
  */
 export function FieldsForm({
-  fields, values, onChange, secretsSet = [], idPrefix = 'f', fieldSource,
-}: { fields: Field[]; values: Record<string, any>; onChange: (v: Record<string, any>) => void; secretsSet?: string[]; idPrefix?: string; fieldSource?: FolderFieldSource }) {
-  const permissions = fieldSource ? fields.filter(connectionPermission) : [];
-  const basic = fields.filter(f => !f.advanced && !permissions.includes(f));
-  const advanced = fields.filter(f => f.advanced && !permissions.includes(f));
+  fields, values, onChange, secretsSet = [], idPrefix = 'f',
+}: { fields: Field[]; values: Record<string, any>; onChange: (v: Record<string, any>) => void; secretsSet?: string[]; idPrefix?: string }) {
+  const basic = fields.filter((f) => !f.advanced);
+  const advanced = fields.filter((f) => f.advanced);
   const hasAdvancedValue = advanced.some((f) => values[f.key] && values[f.key] !== f.default);
   const [showAdvanced, setShowAdvanced] = useState(hasAdvancedValue);
   const set = (k: string, v: any) => onChange({ ...values, [k]: v });
@@ -69,9 +46,6 @@ export function FieldsForm({
     const keep = f.type === 'secret' && secretsSet.includes(f.key);
     let control;
     switch (f.type) {
-      case 'folder':
-        control = <FolderInput id={id} fieldKey={f.key} source={fieldSource} value={value} required={f.required} onChange={v => set(f.key, v)} />;
-        break;
       case 'credential-source':
         control = <AuthenticationSource id={id} format={f.credentialFormat ?? ''} value={value} required={f.required} onChange={v => set(f.key, v)} />;
         break;
@@ -128,12 +102,6 @@ export function FieldsForm({
   return (
     <div className="space-y-4">
       {basic.map(render)}
-      {permissions.length > 0 && <details className="rounded-xl border border-zinc-200 p-3 dark:border-zinc-700">
-        <summary className="cursor-pointer text-[13px] font-medium">
-          Permissions · {permissions.filter(f=>f.type === 'select' ? values[f.key] === f.fullAccessValue : values[f.key]).length} of {permissions.length} fully enabled
-        </summary>
-        <div className="mt-4 space-y-4">{permissions.map(render)}</div>
-      </details>}
       {advanced.length > 0 && (
         <div>
           <button
